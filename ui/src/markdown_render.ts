@@ -166,7 +166,7 @@ function drawingEnd(lines: readonly string[], firstEnd: number): number {
  * numbers. A fallback font gives them another width, which would push the rest
  * of the row out of line, so each gets one cell, as in a terminal.
  */
-const CELL_RE = /(?!\p{Emoji_Presentation})[\u1d2c-\u1d7f\u2070-\u20cf\u2100-\u24ff\u25a0-\u27ff\u2900-\u297f\u2b00-\u2bff](?!\ufe0f)\ufe0e?/gu;
+const CELL_RE = /(?!\p{Emoji_Presentation})[\u1d2c-\u1d7f\u2070-\u20cf\u2100-\u24ff\u25a0-\u27ff\u2900-\u297f\u2b00-\u2bff\u{1d400}-\u{1d7ff}](?!\ufe0f)\ufe0e?/gu;
 /** Above this a block is plain text: neither highlighted nor split into cells. */
 const MAX_STYLED_CHARS = 32_768;
 

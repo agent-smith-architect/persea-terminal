@@ -12,8 +12,9 @@ export const TERMINAL_FONT_LABELS: Readonly<Record<TerminalFontChoice, string>> 
 });
 
 export const PERSEA_MONO_FAMILY = "Persea Mono";
-export const PERSEA_MONO_STACK = '"Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-export const SYSTEM_MONO_STACK = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+export const PERSEA_MONO_MATH_FAMILY = "Persea Mono Math";
+export const PERSEA_MONO_STACK = '"Persea Mono", "Persea Mono Math", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+export const SYSTEM_MONO_STACK = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Persea Mono Math", monospace';
 
 export function isTerminalFontChoice(value: unknown): value is TerminalFontChoice {
   return value === "persea-mono" || value === "system";

@@ -7,7 +7,7 @@
  */
 
 .persea-md {
-  --md-mono: "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --md-mono: "Persea Mono", "Persea Mono Math", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 /* --- Code ---------------------------------------------------------------- */

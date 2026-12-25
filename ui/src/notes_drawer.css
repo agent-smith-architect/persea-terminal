@@ -16,7 +16,7 @@
   --notes-warn-border: rgba(245, 158, 11, 0.42);
   --notes-warn-text: #fde68a;
   --notes-danger: #f87171;
-  --notes-font-mono: "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --notes-font-mono: "Persea Mono", "Persea Mono Math", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --notes-font-prose: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --notes-editor-size: 14px;
 }
