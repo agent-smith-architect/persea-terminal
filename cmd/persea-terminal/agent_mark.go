@@ -360,32 +360,81 @@ type paneMarkContext struct {
 	isEphemeral bool
 }
 
+const attachmentShadowSessionPrefix = "persea-attach-"
+
 func readPaneMarkContext(sock, paneID string, expectedUID uint32) (paneMarkContext, error) {
+	if !proto.ValidAgentPaneID(paneID) {
+		return paneMarkContext{}, fmt.Errorf("invalid tmux pane ID %q", paneID)
+	}
 	var nonce [6]byte
 	_, _ = rand.Read(nonce[:])
-	sep := "PMK" + hex.EncodeToString(nonce[:])
+	token := hex.EncodeToString(nonce[:])
+	rowSep := "PMKR" + token
+	colSep := "PMKC" + token
 	boundedOpt := fmt.Sprintf("#{?#{e|<:#{n:%s},%d},#{%s},}", proto.AgentMarkerOption, proto.MaxAgentMarkerBytes+1, proto.AgentMarkerOption)
-	format := "#{pane_pid}" + sep + "#{pane_tty}" + sep + boundedOpt + sep + "#{" + agentMarkEphemeralOpt + "}" + sep + "#{session_id}"
-	out, err := runLocalTmux(sock, expectedUID, "display-message", "-p", "-t", paneID, format)
+	// Query list-panes across all sessions and exclude Persea's linked
+	// `persea-attach-*` shadow sessions so #{session_id} and #{@persea_ephemeral}
+	// always resolve against the real owning user/ephemeral session even while
+	// a browser terminal is attached.
+	format := rowSep +
+		"#{pane_id}" + colSep +
+		"#{session_name}" + colSep +
+		"#{session_id}" + colSep +
+		"#{session_created}" + colSep +
+		"#{pane_pid}" + colSep +
+		"#{pane_tty}" + colSep +
+		boundedOpt + colSep +
+		"#{" + agentMarkEphemeralOpt + "}"
+	filter := fmt.Sprintf("#{==:#{pane_id},%s}", paneID)
+	out, err := runLocalTmux(sock, expectedUID, "list-panes", "-a", "-f", filter, "-F", format)
 	if err != nil {
 		return paneMarkContext{}, fmt.Errorf("query tmux pane %s: %w", paneID, err)
 	}
-	out = strings.TrimRight(out, "\r\n")
-	parts := strings.SplitN(out, sep, 5)
-	if len(parts) != 5 {
-		return paneMarkContext{}, errors.New("unexpected tmux pane context output")
+	var best paneMarkContext
+	var bestCreated int64
+	found := false
+	for _, chunk := range strings.Split(out, rowSep) {
+		if chunk == "" {
+			continue
+		}
+		line := strings.TrimRight(chunk, "\r\n")
+		parts := strings.SplitN(line, colSep, 8)
+		if len(parts) != 8 {
+			continue
+		}
+		if parts[0] != paneID {
+			continue
+		}
+		sessionName := parts[1]
+		if strings.HasPrefix(sessionName, attachmentShadowSessionPrefix) {
+			continue
+		}
+		sessionID := parts[2]
+		if sessionID == "" {
+			continue
+		}
+		created, _ := strconv.ParseInt(parts[3], 10, 64)
+		pid, err := strconv.Atoi(parts[4])
+		if err != nil || pid <= 0 {
+			return paneMarkContext{}, errors.New("invalid tmux pane_pid")
+		}
+		cand := paneMarkContext{
+			sessionID:   sessionID,
+			panePID:     pid,
+			paneTTY:     parts[5],
+			rawMarker:   parts[6],
+			isEphemeral: parts[7] == "1",
+		}
+		if !found || created < bestCreated || (created == bestCreated && cand.sessionID < best.sessionID) {
+			best = cand
+			bestCreated = created
+			found = true
+		}
 	}
-	pid, err := strconv.Atoi(parts[0])
-	if err != nil || pid <= 0 {
-		return paneMarkContext{}, errors.New("invalid tmux pane_pid")
+	if !found {
+		return paneMarkContext{}, fmt.Errorf("query tmux pane %s: owning session not found", paneID)
 	}
-	return paneMarkContext{
-		sessionID:   parts[4],
-		panePID:     pid,
-		paneTTY:     parts[1],
-		rawMarker:   parts[2],
-		isEphemeral: parts[3] == "1",
-	}, nil
+	return best, nil
 }
 
 // runFencedTmuxMutation performs an atomic compare-and-swap inside tmux's

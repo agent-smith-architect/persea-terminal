@@ -2707,3 +2707,80 @@ func TestAgentRegistryEphemeralVisitPromotionAndLegacyRoleScrub(t *testing.T) {
 		t.Fatalf("expected legacy role=ephemeral cleared on load, got ok=%v err=%v role=%q", ok, err, gotReloaded.Role)
 	}
 }
+
+func TestBuildAgentRefDescriptorCrossRealmRedactsPanePath(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	auth := proto.Authority{
+		Realm:          "local",
+		Server:         "default",
+		UID:            1000,
+		SelectorKind:   "socket_name",
+		SelectorValue:  "default",
+		BootID:         "boot-1",
+		ServerPID:      101,
+		ServerStart:    1000,
+		SessionID:      "$7",
+		SessionCreated: now.Unix() - 120,
+	}
+	rec := AgentRegistryRecord{
+		Handle:       "ag_redacted01",
+		Realm:        "local",
+		Kind:         "codex",
+		AgentID:      "conv-redact-1",
+		Alias:        "SecretWork",
+		LaunchCWD:    "/private/launch/dir",
+		Status:       "live",
+		LiveState:    proto.AgentStateWorking,
+		FirstSeenAt:  now.Add(-2 * time.Minute),
+		LastActiveAt: now,
+		VisitCount:   1,
+		Visits: []AgentVisitRecord{
+			{
+				Visit:        1,
+				Server:       "default",
+				Terminal:     "work",
+				Authority:    auth,
+				StartedAt:    now.Add(-2 * time.Minute),
+				LastActiveAt: now,
+				LaunchCWD:    "/private/launch/dir",
+			},
+		},
+	}
+	live := emptyLiveSessionLookup()
+	live.allComplete = true
+	ak := authorityKey(auth)
+	live.aliveByAuth[ak] = true
+	live.nameByAuth[ak] = "work"
+	live.panePathByAuth[ak] = "/private/live/subdir"
+	live.panePathLossyByAuth[ak] = true
+
+	// Same-realm descriptor keeps both LaunchCWD and live PanePath.
+	sameRealm := buildAgentRefDescriptor(rec, live, nil, nil, nil, now, false)
+	if sameRealm.LaunchCWD != "/private/launch/dir" {
+		t.Fatalf("same-realm descriptor lost launch_cwd: %+v", sameRealm)
+	}
+	if len(sameRealm.CurrentTerminals) != 1 || sameRealm.CurrentTerminals[0].PanePath != "/private/live/subdir" || !sameRealm.CurrentTerminals[0].PanePathLossy {
+		t.Fatalf("same-realm descriptor lost pane_path: %+v", sameRealm.CurrentTerminals)
+	}
+
+	// Cross-realm descriptor (omitLaunchPaths=true) must redact LaunchCWD AND PanePath/PanePathLossy everywhere.
+	crossRealm := buildAgentRefDescriptor(rec, live, nil, nil, nil, now, true)
+	raw, err := json.Marshal(crossRealm)
+	if err != nil {
+		t.Fatalf("marshal cross-realm descriptor: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "/private/launch/dir") || strings.Contains(text, "/private/live/subdir") || strings.Contains(text, "pane_path") {
+		t.Fatalf("cross-realm descriptor leaked paths: %s", text)
+	}
+	if len(crossRealm.CurrentTerminals) != 1 || crossRealm.CurrentTerminals[0].PanePath != "" || crossRealm.CurrentTerminals[0].PanePathLossy {
+		t.Fatalf("cross-realm CurrentTerminals retained pane_path: %+v", crossRealm.CurrentTerminals)
+	}
+	if crossRealm.LastTerminal == nil || crossRealm.LastTerminal.PanePath != "" || crossRealm.LastTerminal.PanePathLossy {
+		t.Fatalf("cross-realm LastTerminal retained pane_path: %+v", crossRealm.LastTerminal)
+	}
+	if len(crossRealm.Terminals) != 1 || crossRealm.Terminals[0].PanePath != "" || crossRealm.Terminals[0].PanePathLossy {
+		t.Fatalf("cross-realm Terminals retained pane_path: %+v", crossRealm.Terminals)
+	}
+}

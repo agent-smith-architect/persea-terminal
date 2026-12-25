@@ -986,9 +986,20 @@ func buildAgentRefDescriptor(
 			}
 		}
 	}
+	terminals := append([]publicAgentTerminal(nil), view.Terminals...)
+	if omitLaunchPaths {
+		for i := range curTerms {
+			curTerms[i].PanePath = ""
+			curTerms[i].PanePathLossy = false
+		}
+		for i := range terminals {
+			terminals[i].PanePath = ""
+			terminals[i].PanePathLossy = false
+		}
+	}
 	var lastTerm *publicAgentTerminal
-	if len(view.Terminals) > 0 {
-		cp := view.Terminals[0]
+	if len(terminals) > 0 {
+		cp := terminals[0]
 		lastTerm = &cp
 	}
 	curWS := view.CurrentWorkspaces
@@ -996,7 +1007,7 @@ func buildAgentRefDescriptor(
 		curWS = []AgentWorkspaceRef{}
 	}
 	launchCWD := rec.LaunchCWD
-	visits := view.Visits
+	visits := append([]publicAgentVisit(nil), view.Visits...)
 	if omitLaunchPaths {
 		launchCWD = ""
 		for i := range visits {
@@ -1023,7 +1034,7 @@ func buildAgentRefDescriptor(
 		Lineage:           view.Lineage,
 		CurrentTerminals:  curTerms,
 		LastTerminal:      lastTerm,
-		Terminals:         view.Terminals,
+		Terminals:         terminals,
 		CurrentWorkspaces: curWS,
 		Workspaces:        view.Workspaces,
 		LastWorkspace:     view.LastWorkspace,

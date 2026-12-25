@@ -1110,3 +1110,84 @@ func TestEphemeralInventoryIsolationAndBusyReaperGuard(t *testing.T) {
 		t.Fatalf("busy ephemeral shell was destroyed during reap: %v", err)
 	}
 }
+
+func TestEphemeralCreateSourceUsesForegroundProcessCWD(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux foreground cwd check")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+	baseDir := t.TempDir()
+	shellDir := filepath.Join(baseDir, "shell")
+	agentDir := filepath.Join(baseDir, "agent")
+	if err := os.MkdirAll(shellDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Resolve symlinks (e.g. /tmp -> /private/tmp or bind mounts) so exact path checks match /proc/*/cwd.
+	if realShell, err := filepath.EvalSymlinks(shellDir); err == nil {
+		shellDir = realShell
+	}
+	if realAgent, err := filepath.EvalSymlinks(agentDir); err == nil {
+		agentDir = realAgent
+	}
+
+	// Start an interactive shell with job control in shellDir, then launch a foreground
+	// child in agentDir so the shell's /proc/<pane_pid>/cwd remains shellDir while
+	// the foreground process group (TPGID) has cwd == agentDir.
+	h.disposable.run("new-session", "-d", "-s", "fgsrc", "-c", shellDir, "bash", "--norc", "--noprofile", "-i")
+	h.disposable.run("send-keys", "-t", "=fgsrc:", "(cd '"+agentDir+"' && exec sleep 60)", "Enter")
+
+	inv := callBrokerControl(t, func(w *lockedWriter) { h.server.inventory(w) })
+	var srcAuth proto.Authority
+	for _, s := range inv.Servers[0].Sessions {
+		if s.Name == "fgsrc" {
+			srcAuth = s.Authority
+		}
+	}
+	if srcAuth.SessionID == "" {
+		t.Fatalf("source session fgsrc missing from inventory: %+v", inv.Servers[0].Sessions)
+	}
+	pidStr, ok := sessionField(h.tmuxServer, srcAuth.SessionID, "#{pane_pid}")
+	if !ok {
+		t.Fatal("failed to query fgsrc pane_pid")
+	}
+	panePID := 0
+	for _, r := range strings.TrimSpace(pidStr) {
+		if r >= '0' && r <= '9' {
+			panePID = panePID*10 + int(r-'0')
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := resolvePaneForegroundCWD(panePID); got == agentDir {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for foreground process cwd=%q (got %q)", agentDir, resolvePaneForegroundCWD(panePID))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Confirm login shell itself stayed in shellDir (proving foreground TPGID was actually used).
+	if shellCWD, err := os.Readlink(filepath.Join("/proc", strings.TrimSpace(pidStr), "cwd")); err != nil || shellCWD != shellDir {
+		t.Fatalf("test setup did not keep login shell in %q (got %q, err=%v)", shellDir, shellCWD, err)
+	}
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{
+			Type:            proto.ControlEphemeralCreate,
+			ServerLabel:     "main",
+			SourceAuthority: &srcAuth,
+		})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create with foreground source failed: %+v", resp)
+	}
+	if !resp.Ephemeral.SourceApplied {
+		t.Fatalf("expected source_applied=true, got %+v", resp.Ephemeral)
+	}
+	if resp.Ephemeral.PanePath != agentDir {
+		t.Fatalf("ephemeral shell opened in %q, want foreground cwd %q", resp.Ephemeral.PanePath, agentDir)
+	}
+}

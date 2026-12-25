@@ -67,3 +67,7 @@ func discoverSinglePaneAgent(context.Context, agentDiscoveryEnv, string, int, st
 func reconcileHookedAgentPane(context.Context, agentDiscoveryEnv, string, int, string, int, uint64) (discoveredAgent, discoveryOutcome) {
 	return discoveredAgent{}, discoveryNotPresent
 }
+
+func resolvePaneForegroundCWD(int) string {
+	return ""
+}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"persea-terminal/internal/proto"
 )
@@ -468,5 +469,80 @@ func TestAgentMarkOnEphemeralSessionDoesNotStampStickyEphemeralRole(t *testing.T
 	m, ok := proto.DecodeAgentMarker([]byte(raw))
 	if !ok || m.ID != "conv-ephem-1" || m.Role != "" {
 		t.Fatalf("ephemeral session mark must not stamp role=ephemeral, got raw=%q decoded=%+v", raw, m)
+	}
+}
+
+func TestReadPaneMarkContextIgnoresLinkedAttachShadowSession(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmp, err := os.MkdirTemp("", "ptmark-shadow-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	sock := filepath.Join(tmp, "tmux.sock")
+
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("tmux", append([]string{"-S", sock, "-f", "/dev/null"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	workName := "work"
+	ephemName := "persea-ephem-abcdef0123456789"
+	run("new-session", "-d", "-s", workName, "sleep 30")
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock, "kill-server").Run() })
+	run("new-session", "-d", "-s", ephemName, "sleep 30")
+	run("set-option", "-t", "="+ephemName+":", "@persea_ephemeral", "1")
+
+	workMeta := strings.Split(run("display-message", "-p", "-t", "="+workName+":", "#{session_id}\t#{session_created}\t#{window_id}\t#{pane_id}"), "\t")
+	ephemMeta := strings.Split(run("display-message", "-p", "-t", "="+ephemName+":", "#{session_id}\t#{session_created}\t#{window_id}\t#{pane_id}"), "\t")
+	workCreated, _ := strconv.ParseInt(workMeta[1], 10, 64)
+	ephemCreated, _ := strconv.ParseInt(ephemMeta[1], 10, 64)
+	latestCreated := workCreated
+	if ephemCreated > latestCreated {
+		latestCreated = ephemCreated
+	}
+	for time.Now().Unix() <= latestCreated {
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	linkShadow := func(shadowName, winID string) {
+		run("new-session", "-d", "-s", shadowName, "sleep 30")
+		run("link-window", "-s", winID, "-t", shadowName+":1")
+		run("kill-window", "-t", shadowName+":0")
+		run("move-window", "-s", shadowName+":1", "-t", shadowName+":0")
+	}
+	linkShadow("persea-attach-1111111111111111", workMeta[2])
+	linkShadow("persea-attach-2222222222222222", ephemMeta[2])
+
+	// Verify bare -t %pane reproduces the shadow-session resolution bug.
+	if gotBare := run("display-message", "-p", "-t", workMeta[3], "#{session_id}"); gotBare == workMeta[0] {
+		t.Fatalf("test setup did not reproduce linked shadow resolution on %s (got %s)", workMeta[3], gotBare)
+	}
+	if gotBare := run("display-message", "-p", "-t", ephemMeta[3], "#{session_id}"); gotBare == ephemMeta[0] {
+		t.Fatalf("test setup did not reproduce linked shadow resolution on %s (got %s)", ephemMeta[3], gotBare)
+	}
+
+	uid := uint32(os.Getuid())
+	workCtx, err := readPaneMarkContext(sock, workMeta[3], uid)
+	if err != nil {
+		t.Fatalf("readPaneMarkContext(work) failed: %v", err)
+	}
+	if workCtx.sessionID != workMeta[0] || workCtx.isEphemeral {
+		t.Fatalf("work pane resolved wrong session/ephemeral: got %+v want sessionID=%s isEphemeral=false", workCtx, workMeta[0])
+	}
+
+	ephemCtx, err := readPaneMarkContext(sock, ephemMeta[3], uid)
+	if err != nil {
+		t.Fatalf("readPaneMarkContext(ephem) failed: %v", err)
+	}
+	if ephemCtx.sessionID != ephemMeta[0] || !ephemCtx.isEphemeral {
+		t.Fatalf("ephemeral pane resolved wrong session/ephemeral: got %+v want sessionID=%s isEphemeral=true", ephemCtx, ephemMeta[0])
 	}
 }

@@ -92,7 +92,7 @@ func TestGuardedSnapshotsSucceedWithLinkedShadowSessionAndRejectOtherSessionPane
 	// Sanity check: confirm tmux resolves bare `-t activePane` to the newer
 	// shadow session (reproducing the exact production failure mode).
 	if gotBare := d.run("display-message", "-p", "-t", activePane, "#{session_id}"); gotBare == workAuth.SessionID {
-		t.Logf("note: tmux resolved bare pane to original session %s", gotBare)
+		t.Fatalf("test setup failed to reproduce linked shadow session resolution: bare -t %s resolved to original session %s", activePane, gotBare)
 	}
 
 	marker := `{"v":1,"kind":"codex","id":"11111111-2222-3333-4444-555555555555","gen":"100-200-abcd"}`
