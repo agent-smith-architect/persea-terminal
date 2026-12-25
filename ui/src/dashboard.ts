@@ -1530,6 +1530,9 @@ export class Dashboard {
     const subagentsToggle = toggleRow("Include sub-agents", (checked) => {
       writeAgentPreferences({ ...this.agentPrefs, showSubagents: checked });
     });
+    const compactCodexToggle = toggleRow("Compact Codex calls in Reader Split", (checked) => {
+      writeAgentPreferences({ ...this.agentPrefs, compactCodexCalls: checked });
+    });
     const notifStatus = element("span", "dashboard-agents-settings__status");
     notifStatus.setAttribute("role", "status");
     notifStatus.setAttribute("aria-live", "polite");
@@ -1571,7 +1574,7 @@ export class Dashboard {
         assignText(notifStatus, "Could not request notification permission.");
       });
     });
-    togglesGrid.append(enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label, notifToggle.label);
+    togglesGrid.append(enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label, compactCodexToggle.label, notifToggle.label);
 
     const providersWrap = element("div", "dashboard-agent-providers");
     const providersHeading = element("span", "dashboard-appearance__caption", "Enabled agent harnesses");
@@ -1664,6 +1667,7 @@ export class Dashboard {
       defaultAgentsToggle.input.disabled = !prefs.enabled;
       subagentsToggle.input.checked = prefs.showSubagents;
       subagentsToggle.input.disabled = !prefs.enabled;
+      compactCodexToggle.input.checked = prefs.compactCodexCalls;
       notifToggle.input.checked = prefs.browserNotifications;
       notifToggle.input.disabled = !prefs.enabled;
       for (const [provider, input] of launchInputs) {
@@ -2431,7 +2435,7 @@ export class Dashboard {
       preserveFocus(() => this.renderWorkspaces());
       this.syncAgentWorkspaceFilterOptions();
       if (this.inventory) preserveFocus(() => this.render(this.inventory!));
-      if (!this.agentsPanel.hidden) preserveFocus(() => this.renderAgentsSection());
+      if (!this.agentsPanel.hidden) preserveFocus(() => this.renderAgentsSection(true));
       this.syncStartupWorkspaceOptions?.();
       this.maybeRedirectStartWorkspace();
       if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
@@ -3509,7 +3513,7 @@ export class Dashboard {
     this.aliasArchive.hidden = inventory.detachedAliases.length === 0;
     this.updateCreateTargets(inventory);
     this.newSession.hidden = this.sessionsPanel.hidden || this.createTargets.size === 0;
-    this.view = view; this.inventory = inventory; this.workspaceInventory = inventory; this.renderLanding(); this.syncAgentsNavAttention(); this.applyPresentation(); if (!this.agentsPanel.hidden) preserveFocus(() => this.renderAgentsSection()); if (this.workspaceCreate) this.updateWorkspaceCardsAvailability();
+    this.view = view; this.inventory = inventory; this.workspaceInventory = inventory; this.renderLanding(); this.syncAgentsNavAttention(); this.applyPresentation(); if (!this.agentsPanel.hidden) preserveFocus(() => this.renderAgentsSection(true)); if (this.workspaceCreate) this.updateWorkspaceCardsAvailability();
   }
 
   // --- session memory landing -----------------------------------------------------------
@@ -4728,7 +4732,7 @@ export class Dashboard {
       if (this.host.kind === "overlay") {
         const host = this.host;
         if (host.activeSessionScopes().has(session.draftScope)) {
-          const focusBtn = element("button", "action session-open-action action-overlay-focus", "Focus pane");
+          const focusBtn = element("button", "action session-overlay-ws-btn action-overlay-focus", "Focus pane");
           focusBtn.type = "button";
           focusBtn.dataset.overlayAction = "focus";
           focusBtn.title = `Focus ${session.name} in this workspace`;
@@ -4737,16 +4741,8 @@ export class Dashboard {
             if (host.onFocusActiveSession(currentSession())) host.onClose();
           });
           open.append(focusBtn);
-          if (unified.state === "open" && unified.detail === "rotation_deferred_alt_screen") {
-            const reason = "Journal rotation is deferred while a full-screen app is active.";
-            assignText(status, reason);
-            status.title = reason;
-            status.setAttribute("aria-label", reason);
-          }
-          return;
-        }
-        if (host.canAddSessionPane(session)) {
-          const addBtn = element("button", "action session-overlay-add", "+ Add pane");
+        } else if (host.canAddSessionPane(session)) {
+          const addBtn = element("button", "action session-overlay-ws-btn session-overlay-add", "+ Add pane");
           addBtn.type = "button";
           addBtn.dataset.overlayAction = "add";
           addBtn.title = `Add ${session.name} as a pane in this workspace`;
@@ -4755,6 +4751,10 @@ export class Dashboard {
             if (host.onAddSessionPane(currentSession())) host.onClose();
           });
           open.append(addBtn);
+        } else {
+          const spacer = element("span", "session-overlay-ws-spacer");
+          spacer.setAttribute("aria-hidden", "true");
+          open.append(spacer);
         }
       }
       open.append(this.createOpenAction(session, unified.state, status, currentSession));
@@ -5196,16 +5196,9 @@ export class Dashboard {
         this.collapsedAgentPastDrawersDuringFilter.clear();
       }
       if (target.terminal !== undefined) {
+        this.resetAgentFilters();
         this.agentTerminalFilter = target.terminal;
-        this.agentTerminalIncarnationFilter = undefined;
-        this.agentIncarnationRecords.clear();
-        this.agentIncarnationLoadedScope = "";
-        this.agentWorkspaceFilterId = "";
-        this.agentWorkspaceFilterSelect.value = "";
         this.agentStatusFilter = "all";
-        this.agentSearchQuery = "";
-        this.agentSearchInput.value = "";
-        this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
       }
       if (target.agent && validAgentHandle(target.agent)) {
         this.pendingAgentFocusHandle = target.agent;
@@ -5245,7 +5238,7 @@ export class Dashboard {
     }
   }
 
-  private async refreshAgentLineage(force = false): Promise<void> {
+  private async refreshAgentLineage(force = false, fromPoll = false): Promise<void> {
     if (this.destroyed) return;
     if (this.agentLineageLoading && !force) return;
     const serial = ++this.agentLineageSerial;
@@ -5270,14 +5263,14 @@ export class Dashboard {
       this.agentLineageError = "";
       this.agentLineageLoading = false;
       if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
-        this.renderAgentsSection();
+        this.renderAgentsSection(fromPoll);
       }
     } catch {
       if (serial !== this.agentLineageSerial || this.destroyed) return;
       this.agentLineageLoading = false;
       this.agentLineageError = "Lineage could not be loaded. Check the connection and try again.";
       if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
-        this.renderAgentsSection();
+        this.renderAgentsSection(fromPoll);
       }
     } finally {
       if (serial === this.agentLineageSerial) this.agentLineageLoading = false;
@@ -5399,7 +5392,8 @@ export class Dashboard {
       const currentKey = this.currentAgentFilterKey();
       const hasActiveFilter = this.agentSearchQuery.trim() !== ""
         || this.agentWorkspaceFilterId !== ""
-        || this.agentTerminalFilter !== "";
+        || this.agentTerminalFilter !== ""
+        || this.agentFolderFilter !== "";
       if (!hasActiveFilter || this.agentFilteredRecordsKey !== currentKey) {
         this.agentFilteredPastRecords.clear();
         this.agentFilteredRecordsKey = "";
@@ -5416,15 +5410,28 @@ export class Dashboard {
       this.agentRegistryError = "";
       this.terminalAgentsCache.clear();
       this.syncAgentSettings?.();
-      if (this.agentViewMode === "lineage") void this.refreshAgentLineage(true);
-      if (!this.agentsPanel.hidden) this.renderAgentsSection();
+      if (this.agentViewMode === "lineage") void this.refreshAgentLineage(true, true);
+      if (!this.agentsPanel.hidden) this.renderAgentsSection(true);
     } catch {
       if (serial !== this.agentRegistrySerial || this.destroyed) return;
       this.agentRegistryError = "Agent history is temporarily unavailable.";
-      if (!this.agentsPanel.hidden) this.renderAgentsSection();
+      if (!this.agentsPanel.hidden) this.renderAgentsSection(true);
     } finally {
       if (serial === this.agentRegistrySerial) this.agentRegistryLoading = false;
     }
+  }
+
+  private resetAgentFilters(): void {
+    this.agentSearchInput.value = "";
+    this.agentSearchQuery = "";
+    this.agentWorkspaceFilterId = "";
+    this.agentWorkspaceFilterSelect.value = "";
+    this.agentTerminalFilter = "";
+    this.agentFolderFilter = "";
+    this.agentTerminalIncarnationFilter = undefined;
+    this.agentIncarnationRecords.clear();
+    this.agentIncarnationLoadedScope = "";
+    this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
   }
 
   private currentAgentFilterKey(): string {
@@ -5432,6 +5439,7 @@ export class Dashboard {
       this.agentSearchQuery.trim().toLowerCase(),
       this.agentWorkspaceFilterId,
       this.agentTerminalFilter,
+      this.agentFolderFilter,
       this.agentTerminalIncarnationFilter?.draftScope ?? "",
     ]);
   }
@@ -6157,7 +6165,7 @@ export class Dashboard {
     return true;
   }
 
-  private renderAgentsSection(): void {
+  private renderAgentsSection(fromPoll = false): void {
     this.syncAgentWorkspaceFilterOptions();
     const nowMs = Date.now();
     const { live: allLive, unverified: allUnverified, past: allPast, totalLiveSubagents, totalPast } = this.buildAgentEntries(nowMs);
@@ -6299,7 +6307,7 @@ export class Dashboard {
       || this.agentTerminalIncarnationFilter !== undefined;
 
     if (this.agentViewMode === "lineage") {
-      this.renderAgentLineageSection(allLive, [...allUnverified, ...allPast], includeSubagents, queryLower, hasFilter, nowMs);
+      this.renderAgentLineageSection(allLive, [...allUnverified, ...allPast], includeSubagents, queryLower, hasFilter, nowMs, fromPoll);
       return;
     }
 
@@ -6911,15 +6919,7 @@ export class Dashboard {
         const clearBtn = element("button", undefined, "Clear filter");
         clearBtn.type = "button";
         clearBtn.addEventListener("click", () => {
-          this.agentSearchInput.value = "";
-          this.agentSearchQuery = "";
-          this.agentWorkspaceFilterId = "";
-          this.agentWorkspaceFilterSelect.value = "";
-          this.agentTerminalFilter = "";
-          this.agentTerminalIncarnationFilter = undefined;
-          this.agentIncarnationRecords.clear();
-          this.agentIncarnationLoadedScope = "";
-          this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+          this.resetAgentFilters();
           this.renderAgentsSection();
           this.agentSearchInput.focus({ preventScroll: true });
         });
@@ -7169,10 +7169,8 @@ export class Dashboard {
       earlierChip.title = `Show ${count} earlier ${count === 1 ? "agent" : "agents"} in ${label}`;
       earlierChip.setAttribute("aria-label", `Show ${count} earlier ${count === 1 ? "agent" : "agents"} in ${label}`);
       earlierChip.addEventListener("click", () => {
+        this.resetAgentFilters();
         this.agentTerminalIncarnationFilter = Object.freeze({ draftScope: scope, label });
-        this.agentTerminalFilter = "";
-        this.agentWorkspaceFilterId = "";
-        this.agentWorkspaceFilterSelect.value = "";
         this.agentStatusFilter = "all";
         this.renderAgentsSection();
         void this.loadTerminalIncarnationAgents(scope);
@@ -7816,6 +7814,7 @@ export class Dashboard {
     queryLower: string,
     hasFilter: boolean,
     nowMs: number,
+    fromPoll = false,
   ): void {
     const enabledRecords = this.agentLineageRecords.filter((rec) => isAgentProviderEnabled(rec.provider.kind, this.agentPrefs));
     const entryByHandle = new Map<string, UnifiedAgentEntry>();
@@ -7860,7 +7859,7 @@ export class Dashboard {
       }
     }
 
-    if (!this.pendingLineageFocusHandle && this.agentListContainer.querySelector(".lineage-more-menu:not([hidden])")) {
+    if (fromPoll && !this.pendingLineageFocusHandle && this.agentListContainer.querySelector(".lineage-more-menu:not([hidden])")) {
       return;
     }
 

@@ -1904,7 +1904,7 @@ export class SessionSwitcherView {
       alias: patched?.alias ?? occ.alias,
       title: patched?.title ?? occ.title,
       providerKind: occ.kind,
-      launchCwd: occ.launchCwd || session.panePath,
+      launchCwd: occ.launchCwd,
       terminalName: session.aliases[0]?.displayAlias || session.name,
     });
     const initialLineage = patched?.lineage ?? occ.lineage;

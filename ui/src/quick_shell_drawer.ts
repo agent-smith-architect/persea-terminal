@@ -1476,11 +1476,6 @@ export class QuickShellDrawer {
     return active.instance.controller.stageComposerText(text, opts);
   }
 
-  /**
-   * Opens the Quick Shell drawer and selects the ephemeral shell matching
-   * `draftScope` (moving it into the current workspace scope if needed). When
-   * `opts.openKeep` is set, opens that tab's Keep/Promote bar directly.
-   */
   private visibleAgentFor(shell: EphemeralShellSummary | undefined): SessionAgentOccupant | null {
     return isAgentOccupantEnabled(shell?.agent, this.agentPrefs) ? (shell?.agent ?? null) : null;
   }
@@ -1534,6 +1529,11 @@ export class QuickShellDrawer {
     });
   }
 
+  /**
+   * Opens the Quick Shell drawer and selects the ephemeral shell matching
+   * `draftScope` (moving it into the current workspace scope if needed). When
+   * `opts.openKeep` is set, opens that tab's Keep/Promote bar directly.
+   */
   async focusShellByDraftScope(
     draftScope: string,
     opts?: Readonly<{ openKeep?: boolean; beforeFocus?: () => void }>,
@@ -1542,14 +1542,24 @@ export class QuickShellDrawer {
     opts?.beforeFocus?.();
     await this.open({ autoCreate: false });
     if (this.disposed) return false;
-    let entry = this.entries.find((e) => e.id === draftScope);
-    if (!entry) {
+    const locate = async (): Promise<QuickShellEntry | undefined> => {
+      const local = this.entries.find((e) => e.id === draftScope);
+      if (local) return local;
       const other = this.otherScopeShells.find((s) => s.draftScope === draftScope);
       if (other) {
         await this.moveOtherShellHere(other);
-        if (this.disposed) return false;
-        entry = this.entries.find((e) => e.id === draftScope);
+        if (this.disposed) return undefined;
+        return this.entries.find((e) => e.id === draftScope);
       }
+      return undefined;
+    };
+    let entry = await locate();
+    if (!entry && !this.disposed) {
+      // If open() took the fast path (another shell was already attached here),
+      // discovery may still be stale for a shell launched on another device.
+      await this.refreshDiscovery();
+      if (this.disposed) return false;
+      entry = await locate();
     }
     if (!entry) {
       if (this.entries.length === 0) {
@@ -2809,7 +2819,7 @@ export class QuickShellDrawer {
       this.emitState();
       return;
     }
-    if (opts?.autoCreate === false) {
+    if (opts?.autoCreate === false || !this.openState) {
       this.syncControls();
       this.emitState();
       return;
@@ -2821,6 +2831,11 @@ export class QuickShellDrawer {
   minimize(restoreFocus = true): void {
     if (this.disposed || !this.openState) return;
     this.pendingInitialFocus = false;
+    if (this.attachAbort) {
+      this.attachAbort.abort();
+      this.attachAbort = undefined;
+      this.attachTargetId = undefined;
+    }
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, false);
     }
@@ -4317,6 +4332,11 @@ export class QuickShellDrawer {
   private closeAndReset(restoreFocus?: boolean): void {
     const shouldRestore = restoreFocus ?? (this.openState || this.containsFocus());
     this.pendingInitialFocus = false;
+    if (this.attachAbort) {
+      this.attachAbort.abort();
+      this.attachAbort = undefined;
+      this.attachTargetId = undefined;
+    }
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, false);
     }

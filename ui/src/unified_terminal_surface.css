@@ -66,6 +66,7 @@
   grid-template-rows: auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
+  container-type: inline-size;
   background: var(--persea-terminal-bg, #111318);
   color: var(--persea-terminal-fg, #f3f4f6);
   overflow: hidden;
@@ -74,8 +75,10 @@
 .persea-unified-reader__divider[hidden] { display: none; }
 .persea-unified-reader__bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
+  column-gap: 0.4rem;
+  row-gap: 0.25rem;
   min-height: 30px;
   padding: 0.2rem 0.5rem;
   border-bottom: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 18%, var(--persea-chrome-bg, #1b1e25));
@@ -92,12 +95,17 @@
 }
 .persea-unified-reader__controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 0.25rem;
   margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .persea-unified-reader__btn {
   box-sizing: border-box;
+  flex-shrink: 0;
   min-height: 24px;
   min-width: 24px;
   padding: 0.1rem 0.45rem;
@@ -107,6 +115,11 @@
   color: var(--persea-chrome-fg, #f3f4f6);
   font: 600 0.72rem/1.1 system-ui, sans-serif;
   cursor: pointer;
+}
+@container (max-width: 360px) {
+  .persea-unified-reader__bar { padding: 0.2rem 0.35rem; column-gap: 0.25rem; }
+  .persea-unified-reader__controls { gap: 0.2rem; }
+  .persea-unified-reader__btn { padding: 0.1rem 0.32rem; font-size: 0.7rem; }
 }
 .persea-unified-reader__btn:hover:not(:disabled) { border-color: var(--persea-accent, #8fc7ff); }
 .persea-unified-reader__btn:disabled { opacity: 0.45; cursor: not-allowed; }

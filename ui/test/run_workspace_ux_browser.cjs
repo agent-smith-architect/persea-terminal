@@ -5870,10 +5870,41 @@ async function main() {
       await themeSelect.selectOption("default");
       await page.waitForFunction(() => document.body.dataset.wsTheme === "default", undefined, { timeout: 5000 });
 
-      // Session actions: Focus pane on active ws01; + Add pane on ws05.
+      // Session actions: Focus pane on active ws01; + Add pane on ws05; both keep Open ↗ and align columns!
       await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
       const ws01FocusBtn = page.locator('.ws-dashboard-overlay .session-card[data-in-active-workspace="true"] button[data-overlay-action="focus"]').first();
       await ws01FocusBtn.waitFor({ state: "visible", timeout: 5000 });
+      const alignMetrics = await page.evaluate(() => {
+        const cards = [...document.querySelectorAll(".ws-dashboard-overlay .session-card")];
+        const activeCard = cards.find((c) => c.dataset.inActiveWorkspace === "true");
+        const inactiveCard = cards.find((c) => c.dataset.inActiveWorkspace !== "true" && c.querySelector('button[data-overlay-action="add"]'));
+        const measure = (card) => {
+          if (!card) return null;
+          const rectOf = (sel) => {
+            const el = card.querySelector(sel);
+            return el ? el.getBoundingClientRect().toJSON() : null;
+          };
+          return {
+            preview: rectOf(".session-preview-toggle"),
+            pin: rectOf(".session-pin"),
+            info: rectOf(".session-disclosure"),
+            wsBtn: rectOf(".session-overlay-ws-btn"),
+            open: rectOf(".session-open > .session-open-action"),
+          };
+        };
+        return { active: measure(activeCard), inactive: measure(inactiveCard) };
+      });
+      assert.ok(alignMetrics.active && alignMetrics.inactive, `missing overlay session rows: ${JSON.stringify(alignMetrics)}`);
+      assert.ok(alignMetrics.active.open && alignMetrics.inactive.open, `both active and inactive overlay rows must keep Open ↗: ${JSON.stringify(alignMetrics)}`);
+      for (const col of ["pin", "info", "wsBtn", "open"]) {
+        const a = alignMetrics.active[col];
+        const b = alignMetrics.inactive[col];
+        assert.ok(a && b, `missing ${col} button in alignment check: ${JSON.stringify(alignMetrics)}`);
+        assert.ok(
+          Math.abs(a.left - b.left) <= 1.5 && Math.abs(a.right - b.right) <= 1.5,
+          `overlay ${col} column misaligned between active (${a.left}..${a.right}) and inactive (${b.left}..${b.right}) rows`,
+        );
+      }
       await ws01FocusBtn.click();
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
 

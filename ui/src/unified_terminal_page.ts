@@ -2069,6 +2069,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return this.activateResolvedLink(item, clientX);
       },
       onPreview: (text, lead) => this.showFormattedPreview(text, lead),
+      defaultCompact: () => readAgentPreferences().compactCodexCalls,
     });
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;

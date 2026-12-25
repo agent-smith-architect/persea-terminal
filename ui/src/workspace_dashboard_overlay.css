@@ -137,18 +137,66 @@
   border-color: color-mix(in srgb, var(--dashboard-accent) 50%, var(--dashboard-border));
 }
 
+.dashboard--overlay .session-overlay-ws-btn,
+.dashboard--overlay .session-overlay-ws-spacer {
+  flex: 0 0 6.75rem;
+  width: 6.75rem;
+  min-width: 6.75rem;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.dashboard--overlay .session-overlay-ws-spacer {
+  display: inline-block;
+  min-height: 44px;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .dashboard--overlay .session-overlay-add {
-  min-width: auto;
   padding: 0.45rem 0.65rem;
   font-size: 0.82rem;
   font-weight: 600;
-  border-color: color-mix(in srgb, var(--dashboard-accent) 45%, var(--dashboard-border));
-  background: color-mix(in srgb, var(--dashboard-accent) 12%, var(--dashboard-chrome));
+  border-color: var(--dashboard-border);
+  background: transparent;
+  color: var(--dashboard-fg);
+}
+
+.dashboard--overlay .session-overlay-add:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--dashboard-accent) 60%, var(--dashboard-border));
+  background: color-mix(in srgb, var(--dashboard-accent) 10%, var(--dashboard-chrome));
 }
 
 .dashboard--overlay .action-overlay-focus {
+  padding: 0.45rem 0.65rem;
+  font-size: 0.82rem;
+  font-weight: 600;
   border-color: var(--dashboard-accent);
-  background: color-mix(in srgb, var(--dashboard-accent) 18%, var(--dashboard-chrome));
+  background: color-mix(in srgb, var(--dashboard-accent) 22%, var(--dashboard-chrome));
+  color: var(--dashboard-fg);
+}
+
+.dashboard--overlay .session-open > .session-open-action:not(.action-overlay-focus) {
+  flex: 0 0 5.75rem;
+  width: 5.75rem;
+  min-width: 5.75rem;
+  white-space: nowrap;
+}
+
+@container (max-width: 30rem) {
+  .dashboard--overlay .session-overlay-ws-btn {
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 44px;
+  }
+  .dashboard--overlay .session-overlay-ws-spacer {
+    display: none;
+  }
+  .dashboard--overlay .session-open > .session-open-action:not(.action-overlay-focus) {
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 44px;
+  }
 }
 
 .dashboard--overlay .workspace-panel__item[data-ws-active-in-overlay="true"] {

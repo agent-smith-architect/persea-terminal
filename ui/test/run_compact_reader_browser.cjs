@@ -306,12 +306,38 @@ async function run() {
     const preSplitFontPx = await page.evaluate(() => Number.parseFloat(getComputedStyle(document.querySelector(".xterm-rows")).fontSize));
     const snapBefore = await snapshot();
 
-    // 1. Open Reader Split via Quick Actions -> Compact MUST be off by default!
+    // 1. Open Reader Split via Quick Actions -> Compact MUST be ON by default when foldable calls exist!
     await page.locator(".persea-unified-quick-actions").click();
     await page.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
     await page.locator(".persea-unified-reader").waitFor({ state: "visible" });
 
-    // Wait for auto-fit in side-by-side split to settle.
+    // Scroll Reader to top and verify Compact folded call #1 immediately on open.
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-reader__scroll");
+      scroller.scrollTop = 0;
+    });
+    await eventually(async () => {
+      const state = await page.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        const stage = document.querySelector(".persea-unified-stage");
+        const compactBtn = document.querySelector(".persea-unified-reader__compact");
+        return {
+          orient: stage?.dataset.readerSplit,
+          compactPressed: compactBtn?.getAttribute("aria-pressed"),
+          compactAttr: reader?.dataset.compact,
+          chipCount: document.querySelectorAll(".persea-unified-reader__fold-chip").length,
+          readerText: reader?.textContent || "",
+        };
+      });
+      assert.equal(state.orient, "top", "default-ON Compact with foldable calls must open in top orientation");
+      assert.equal(state.compactPressed, "true", "Compact must be ON by default");
+      assert.equal(state.compactAttr, "true", "data-compact must be true by default");
+      assert.ok(state.chipCount > 0, "fold chips must appear immediately when Compact defaults ON");
+      assert.ok(!state.readerText.includes("HIDDEN_CALL1_LINE_B"), "call #1 hidden rows must fold by default");
+    });
+
+    // Toggle Compact OFF -> restores side-by-side orientation and raw call #1 lines!
+    await page.locator(".persea-unified-reader__compact").click();
     await eventually(async () => {
       const state = await page.evaluate(() => {
         const reader = document.querySelector(".persea-unified-reader");
@@ -326,9 +352,9 @@ async function run() {
           liveFont,
         };
       });
-      assert.equal(state.orient, "left", "desktop Reader Split starts side-by-side");
-      assert.equal(state.compactPressed, "false", "Compact must be OFF by default");
-      assert.equal(state.compactAttr, undefined, "data-compact must be absent by default");
+      assert.equal(state.orient, "left", "toggling Compact OFF restores desktop side-by-side split");
+      assert.equal(state.compactPressed, "false", "Compact must be OFF after toggling off");
+      assert.equal(state.compactAttr, undefined, "data-compact must be absent when OFF");
       assert.equal(state.chipCount, 0, "zero fold chips when Compact is OFF");
       assert.ok(state.liveFont < preSplitFontPx - 0.5, `expected side-by-side live auto-fit (${state.liveFont}) < pre-split (${preSplitFontPx})`);
     });
@@ -340,7 +366,7 @@ async function run() {
     });
     await page.waitForFunction(() => (document.querySelector(".persea-unified-reader")?.textContent || "").includes("HIDDEN_CALL1_LINE_B"));
 
-    // 2. Toggle Compact ON!
+    // 2. Toggle Compact back ON!
     await page.locator(".persea-unified-reader__compact").click();
 
     await eventually(async () => {
@@ -824,6 +850,94 @@ async function run() {
     } finally {
       await page.mouse.up();
     }
+
+    // 9b. v0.1.117 regressions:
+    // (a) Slow upward scroll (< 1 row, e.g. 8px) must leave Live and NOT snap back!
+    await page.locator(".persea-unified-reader__live").click();
+    await eventually(async () => {
+      const pressed = await page.locator(".persea-unified-reader__live").getAttribute("aria-pressed");
+      assert.equal(pressed, "true", "Live must be active before slow upward scroll");
+    });
+    const slowUpBefore = await page.evaluate(() => document.querySelector(".persea-unified-reader__scroll").scrollTop);
+    assert.ok(slowUpBefore > 50, `expected non-trivial scrollTop before slow scroll, got ${slowUpBefore}`);
+    for (let step = 0; step < 6; step += 1) {
+      await page.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-reader__scroll");
+        scroller.scrollTop = Math.max(0, scroller.scrollTop - 8);
+      });
+      await delay(30);
+    }
+    const slowUpAfter = await page.evaluate(() => ({
+      scrollTop: document.querySelector(".persea-unified-reader__scroll").scrollTop,
+      livePressed: document.querySelector(".persea-unified-reader__live")?.getAttribute("aria-pressed"),
+    }));
+    assert.equal(slowUpAfter.livePressed, "false", "slow 8px upward scrolls must leave Live");
+    assert.ok(
+      slowUpAfter.scrollTop <= slowUpBefore - 36,
+      `slow upward scroll lost distance: before=${slowUpBefore} after=${slowUpAfter.scrollTop}`,
+    );
+
+    // (b) Streaming new output while parked scrolled-up in Compact must NOT cancel scroll steps in WebKit!
+    const streamScrollStart = slowUpAfter.scrollTop;
+    for (let step = 0; step < 8; step += 1) {
+      await control({ writeLive: utf8ToLatin1(`STREAM_TICK_${step}\r\n`) });
+      await page.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-reader__scroll");
+        scroller.scrollTop = Math.max(0, scroller.scrollTop - 24);
+      });
+      await delay(35);
+    }
+    const streamScrollEnd = await page.evaluate(() => document.querySelector(".persea-unified-reader__scroll").scrollTop);
+    assert.ok(
+      streamScrollEnd <= Math.max(0, streamScrollStart - 160),
+      `Compact Reader lost upward scroll while streaming: start=${streamScrollStart} end=${streamScrollEnd}`,
+    );
+
+    // (c) At 320px narrow width with text selected (Copy + Preview visible), Close (×) must stay inside viewport!
+    await page.setViewportSize({ width: 320, height: 640 });
+    await delay(80);
+    await page.locator(".persea-unified-reader__live").click();
+    await eventually(async () => {
+      const t = await page.evaluate(() => document.querySelector(".persea-unified-reader")?.textContent || "");
+      assert.ok(t.includes("STREAM_TICK_7"), "stream tail visible at 320px");
+    });
+    const narrowPt = await pointOnReaderRow(page, "STREAM_TICK_7", false);
+    await page.mouse.click(narrowPt.x, narrowPt.y, { clickCount: 3 });
+    await eventually(async () => {
+      const box = await page.evaluate(() => {
+        const closeBtn = document.querySelector(".persea-unified-reader__close");
+        const copyBtn = document.querySelector(".persea-unified-reader__copy");
+        const previewBtn = document.querySelector(".persea-unified-reader__preview");
+        return {
+          closeRect: closeBtn?.getBoundingClientRect().toJSON(),
+          copyDisabled: copyBtn?.disabled,
+          previewHidden: previewBtn?.hidden,
+        };
+      });
+      assert.equal(box.copyDisabled, false, "selection must enable Copy at 320px");
+      assert.equal(box.previewHidden, false, "selection must show Preview at 320px");
+      assert.ok(box.closeRect && box.closeRect.right <= 320.5 && box.closeRect.left >= 0, `Close button clipped at 320px: ${JSON.stringify(box.closeRect)}`);
+    });
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await delay(80);
+
+    // (d) Disabling compactCodexCalls preference makes Reader Split reopen with Compact OFF!
+    await page.locator(".persea-unified-reader__close").click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      localStorage.setItem("persea-terminal.agent-prefs.v1", JSON.stringify({ compactCodexCalls: false }));
+    });
+    await page.locator(".persea-unified-quick-actions").click();
+    await page.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "visible" });
+    await eventually(async () => {
+      const state = await page.evaluate(() => ({
+        compactPressed: document.querySelector(".persea-unified-reader__compact")?.getAttribute("aria-pressed"),
+        orient: document.querySelector(".persea-unified-stage")?.dataset.readerSplit,
+      }));
+      assert.equal(state.compactPressed, "false", "Compact must start OFF when compactCodexCalls=false");
+      assert.equal(state.orient, "left", "desktop split stays side-by-side when Compact is OFF");
+    });
 
     // 10. Zero extra WebSockets, zero RESIZE_REQUEST/refits, zero console/page/CSP errors!
     const snapAfter = await snapshot();

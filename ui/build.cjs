@@ -152,6 +152,9 @@ const notices = [
   "=== JetBrains Mono (SIL Open Font License 1.1) ===",
   fs.readFileSync(path.join(__dirname, "src", "fonts", "OFL-JetBrainsMono.txt"), "utf8").trim(),
   "",
+  "=== DejaVu Fonts (Persea Mono Math fallback subsets) ===",
+  fs.readFileSync(path.join(__dirname, "src", "fonts", "LICENSE-DejaVu.txt"), "utf8").trim(),
+  "",
 ].join("\n");
 fs.writeFileSync(path.join(output, "THIRD_PARTY_NOTICES.txt"), notices);
 // These contain only release assets. HTML receives a per-response nonce and
