@@ -1,4 +1,5 @@
 import type { IBuffer, IBufferLine, IBufferRange } from "@xterm/xterm";
+import type { FoldProjection } from "./terminal_call_folds";
 import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
 import type { LinkSegment } from "./terminal_links";
 import type { SearchHighlightSegment } from "./terminal_search";
@@ -209,6 +210,12 @@ export type HistoryBackdropSyncParams = Readonly<{
    * until resumed.
    */
   pauseMutableRefresh?: boolean;
+  /**
+   * Optional Reader-only fold projection translating visible row indices to
+   * source buffer rows. Main view always omits this (`undefined`) for zero
+   * scanning, projection, or layout overhead.
+   */
+  foldProjection?: FoldProjection;
 }>;
 
 type RenderedRow = {
@@ -261,6 +268,8 @@ export class TerminalHistoryBackdrop {
   private activeSearchSegments?: readonly SearchHighlightSegment[];
   private lastLinkKey = "";
   private activeLinkSegments?: readonly LinkSegment[];
+  private activeFoldProjection?: FoldProjection;
+  private lastFoldRevision = -1;
   private lastMutableFromAbs = Number.POSITIVE_INFINITY;
 
   constructor(options?: Readonly<{ accessible?: boolean }>) {
@@ -287,15 +296,22 @@ export class TerminalHistoryBackdrop {
     this.rowsLayer = rowsLayer;
   }
 
+  getVisibleRange(): Readonly<{ first: number; end: number }> {
+    return Object.freeze({ first: this.visibleFirst, end: this.visibleEnd });
+  }
+
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
     this.lastSearchKey = "";
     this.lastLinkKey = "";
+    this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     for (const entry of this.rendered.values()) {
       entry.element.remove();
       entry.element.replaceChildren();
+      delete entry.element.dataset.sourceRow;
+      delete entry.element.dataset.foldCollapsed;
       if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
     }
     this.rendered.clear();
@@ -315,20 +331,32 @@ export class TerminalHistoryBackdrop {
     this.lastLinkKey = "";
     this.activeSearchSegments = undefined;
     this.activeLinkSegments = undefined;
+    this.activeFoldProjection = undefined;
+    this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
   }
 
   sync(params: HistoryBackdropSyncParams): void {
-    const { historyRows, cols, cellHeight, cellWidth, rowZeroY } = params;
+    const proj = params.foldProjection;
+    const { cols, cellHeight, cellWidth, rowZeroY } = params;
+    const historyRows = proj ? proj.visibleCount : params.historyRows;
     if (historyRows <= 0 || cols <= 0 || !(cellHeight > 0) || !(cellWidth > 0)) {
       this.hide();
       return;
     }
 
+    if (proj === undefined && this.lastFoldRevision !== -1) {
+      this.invalidate();
+    }
+    this.activeFoldProjection = proj;
+    this.lastFoldRevision = proj ? proj.revision : -1;
+
     const signature = `${cols}|${params.themeKey}|${params.drawBoldBright ? 1 : 0}|${params.fontSizePx}|${cellWidth.toFixed(3)}|${params.letterSpacing}|${params.fontFamily}`;
     if (signature !== this.lastSignature) {
       this.invalidate();
       this.lastSignature = signature;
+      this.activeFoldProjection = proj;
+      this.lastFoldRevision = proj ? proj.revision : -1;
     }
 
     if (this.element.hidden) this.element.hidden = false;
@@ -384,64 +412,139 @@ export class TerminalHistoryBackdrop {
     this.visibleFirst = first;
     this.visibleEnd = end;
 
-    const minAbs = params.evictionOffset + first;
-    const maxAbs = params.evictionOffset + end;
-
-    for (const [absId, entry] of this.rendered) {
-      if (absId < minAbs || absId >= maxAbs) {
-        entry.element.remove();
-        entry.element.replaceChildren();
-        if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
-        this.rendered.delete(absId);
-      }
-    }
-
+    const sourceTotal = proj ? proj.sourceCount : historyRows;
     const mutableFrom = params.mutableFrom !== undefined
-      ? Math.max(0, Math.min(historyRows, params.mutableFrom))
-      : historyRows;
+      ? Math.max(0, Math.min(sourceTotal, params.mutableFrom))
+      : sourceTotal;
     const nextMutableFromAbs = params.evictionOffset + mutableFrom;
     const pauseMutable = params.pauseMutableRefresh === true;
 
     const typography: CellTypography = { fontFamily: params.fontFamily, fontSizePx: params.fontSizePx, cellWidthPx: cellWidth };
     const toAppend = document.createDocumentFragment();
-    for (let row = first; row < end; row += 1) {
-      const absId = params.evictionOffset + row;
-      const existing = this.rendered.get(absId);
-      if (existing) {
-        if (existing.bufferRow !== row || heightChanged) {
-          existing.bufferRow = row;
-          existing.element.dataset.row = String(row);
-          existing.element.style.transform = `translateY(${row * cellHeight}px)`;
-          existing.element.style.height = `${cellHeight}px`;
-          existing.element.style.lineHeight = `${cellHeight}px`;
-        }
-        const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
-        const inLiveRegion = row >= mutableFrom;
-        if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
-          const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
-          const nextKey = runsContentKey(runs);
-          if (existing.contentKey !== nextKey) {
-            renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-            existing.contentKey = nextKey;
-          }
-          if (crossedIntoHistory && !inLiveRegion) {
-            // Now permanently immutable scrollback; drop mutable comparison key.
-            existing.contentKey = undefined;
-          }
-        }
-        continue;
+
+    if (proj) {
+      const visibleAbsIds = new Set<number>();
+      for (let visRow = first; visRow < end; visRow += 1) {
+        visibleAbsIds.add(params.evictionOffset + proj.sourceRow(visRow));
       }
-      const element = this.pool.pop() ?? document.createElement("div");
-      element.className = "persea-unified-history__row";
-      element.dataset.row = String(row);
-      element.style.transform = `translateY(${row * cellHeight}px)`;
-      element.style.height = `${cellHeight}px`;
-      element.style.lineHeight = `${cellHeight}px`;
-      const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
-      renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-      const contentKey = row >= mutableFrom ? runsContentKey(runs) : undefined;
-      this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
-      toAppend.append(element);
+      for (const [absId, entry] of this.rendered) {
+        if (!visibleAbsIds.has(absId)) {
+          entry.element.remove();
+          entry.element.replaceChildren();
+          delete entry.element.dataset.sourceRow;
+          delete entry.element.dataset.foldCollapsed;
+          if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
+          this.rendered.delete(absId);
+        }
+      }
+      for (let visRow = first; visRow < end; visRow += 1) {
+        const srcRow = proj.sourceRow(visRow);
+        const absId = params.evictionOffset + srcRow;
+        const foldHere = proj.foldAt(visRow);
+        const isCollapsedInvocation = foldHere !== undefined && !foldHere.expanded;
+        const existing = this.rendered.get(absId);
+        if (existing) {
+          if (existing.bufferRow !== visRow || heightChanged) {
+            existing.bufferRow = visRow;
+            existing.element.dataset.row = String(visRow);
+            existing.element.style.transform = `translateY(${visRow * cellHeight}px)`;
+            existing.element.style.height = `${cellHeight}px`;
+            existing.element.style.lineHeight = `${cellHeight}px`;
+          }
+          if (existing.element.dataset.sourceRow !== String(srcRow)) {
+            existing.element.dataset.sourceRow = String(srcRow);
+          }
+          if (isCollapsedInvocation) {
+            existing.element.dataset.foldCollapsed = "true";
+          } else if (existing.element.dataset.foldCollapsed !== undefined) {
+            delete existing.element.dataset.foldCollapsed;
+          }
+          const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
+          const inLiveRegion = srcRow >= mutableFrom;
+          if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
+            const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+            const nextKey = runsContentKey(runs);
+            if (existing.contentKey !== nextKey) {
+              renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+              existing.contentKey = nextKey;
+            }
+            if (crossedIntoHistory && !inLiveRegion) {
+              existing.contentKey = undefined;
+            }
+          }
+          continue;
+        }
+        const element = this.pool.pop() ?? document.createElement("div");
+        element.className = "persea-unified-history__row";
+        element.dataset.row = String(visRow);
+        element.dataset.sourceRow = String(srcRow);
+        if (isCollapsedInvocation) element.dataset.foldCollapsed = "true";
+        else delete element.dataset.foldCollapsed;
+        element.style.transform = `translateY(${visRow * cellHeight}px)`;
+        element.style.height = `${cellHeight}px`;
+        element.style.lineHeight = `${cellHeight}px`;
+        const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+        renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+        const contentKey = srcRow >= mutableFrom ? runsContentKey(runs) : undefined;
+        this.rendered.set(absId, { element, bufferRow: visRow, ...(contentKey !== undefined ? { contentKey } : {}) });
+        toAppend.append(element);
+      }
+    } else {
+      const minAbs = params.evictionOffset + first;
+      const maxAbs = params.evictionOffset + end;
+
+      for (const [absId, entry] of this.rendered) {
+        if (absId < minAbs || absId >= maxAbs) {
+          entry.element.remove();
+          entry.element.replaceChildren();
+          delete entry.element.dataset.sourceRow;
+          delete entry.element.dataset.foldCollapsed;
+          if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
+          this.rendered.delete(absId);
+        }
+      }
+
+      for (let row = first; row < end; row += 1) {
+        const absId = params.evictionOffset + row;
+        const existing = this.rendered.get(absId);
+        if (existing) {
+          if (existing.bufferRow !== row || heightChanged) {
+            existing.bufferRow = row;
+            existing.element.dataset.row = String(row);
+            existing.element.style.transform = `translateY(${row * cellHeight}px)`;
+            existing.element.style.height = `${cellHeight}px`;
+            existing.element.style.lineHeight = `${cellHeight}px`;
+          }
+          const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
+          const inLiveRegion = row >= mutableFrom;
+          if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
+            const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
+            const nextKey = runsContentKey(runs);
+            if (existing.contentKey !== nextKey) {
+              renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+              existing.contentKey = nextKey;
+            }
+            if (crossedIntoHistory && !inLiveRegion) {
+              // Now permanently immutable scrollback; drop mutable comparison key.
+              existing.contentKey = undefined;
+            }
+          }
+          continue;
+        }
+        const element = this.pool.pop() ?? document.createElement("div");
+        element.className = "persea-unified-history__row";
+        element.dataset.row = String(row);
+        delete element.dataset.sourceRow;
+        delete element.dataset.foldCollapsed;
+        element.style.transform = `translateY(${row * cellHeight}px)`;
+        element.style.height = `${cellHeight}px`;
+        element.style.lineHeight = `${cellHeight}px`;
+        const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
+        renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+        const contentKey = row >= mutableFrom ? runsContentKey(runs) : undefined;
+        this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
+        toAppend.append(element);
+      }
     }
     if (toAppend.childNodes.length > 0) this.rowsLayer.append(toAppend);
     if (!pauseMutable) {
@@ -468,12 +571,14 @@ export class TerminalHistoryBackdrop {
       }
       return;
     }
-    const visible: SearchHighlightSegment[] = [];
+    const proj = this.activeFoldProjection;
+    const visible: Array<{ row: number; startCol: number; endCol: number; active: boolean }> = [];
     for (const seg of this.activeSearchSegments) {
-      if (seg.row < this.visibleFirst || seg.row >= this.visibleEnd || seg.row >= this.lastHistoryRows) continue;
+      const visRow = proj ? proj.visibleRow(seg.row) : seg.row;
+      if (visRow === undefined || visRow < this.visibleFirst || visRow >= this.visibleEnd || visRow >= this.lastHistoryRows) continue;
       const startCol = Math.max(0, Math.min(this.lastCols, seg.startCol));
       const endCol = Math.max(startCol, Math.min(this.lastCols, seg.endCol));
-      if (endCol > startCol) visible.push({ row: seg.row, startCol, endCol, active: seg.active });
+      if (endCol > startCol) visible.push({ row: visRow, startCol, endCol, active: seg.active });
     }
     if (visible.length === 0) {
       if (this.lastSearchKey !== "") {
@@ -482,7 +587,7 @@ export class TerminalHistoryBackdrop {
       }
       return;
     }
-    const key = `${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}:${s.active ? 1 : 0}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+    const key = `${this.lastFoldRevision}|${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}:${s.active ? 1 : 0}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
     if (key === this.lastSearchKey) return;
     this.lastSearchKey = key;
 
@@ -515,12 +620,14 @@ export class TerminalHistoryBackdrop {
       }
       return;
     }
+    const proj = this.activeFoldProjection;
     const visible: LinkSegment[] = [];
     for (const seg of this.activeLinkSegments) {
-      if (seg.row < this.visibleFirst || seg.row >= this.visibleEnd || seg.row >= this.lastHistoryRows) continue;
+      const visRow = proj ? proj.visibleRow(seg.row) : seg.row;
+      if (visRow === undefined || visRow < this.visibleFirst || visRow >= this.visibleEnd || visRow >= this.lastHistoryRows) continue;
       const startCol = Math.max(0, Math.min(this.lastCols, seg.startCol));
       const endCol = Math.max(startCol, Math.min(this.lastCols, seg.endCol));
-      if (endCol > startCol) visible.push({ row: seg.row, startCol, endCol });
+      if (endCol > startCol) visible.push({ row: visRow, startCol, endCol });
     }
     if (visible.length === 0) {
       if (this.lastLinkKey !== "") {
@@ -529,7 +636,7 @@ export class TerminalHistoryBackdrop {
       }
       return;
     }
-    const key = `${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+    const key = `${this.lastFoldRevision}|${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
     if (key === this.lastLinkKey) return;
     this.lastLinkKey = key;
 
@@ -557,6 +664,38 @@ export class TerminalHistoryBackdrop {
       || (selection.start.y === selection.end.y && selection.start.x <= selection.end.x);
     const start = forward ? selection.start : selection.end;
     const end = forward ? selection.end : selection.start;
+    const proj = this.activeFoldProjection;
+    if (proj) {
+      const visFrom = this.visibleFirst;
+      const visTo = Math.min(this.visibleEnd - 1, this.lastHistoryRows - 1);
+      if (visFrom > visTo) {
+        if (this.lastSelectionKey !== "") {
+          this.selectionLayer.replaceChildren();
+          this.lastSelectionKey = "";
+        }
+        return;
+      }
+      const key = `p:${proj.revision}|${start.x},${start.y}:${end.x},${end.y}|${visFrom}-${visTo}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+      if (key === this.lastSelectionKey) return;
+      this.lastSelectionKey = key;
+
+      const fragment = document.createDocumentFragment();
+      for (let visRow = visFrom; visRow <= visTo; visRow += 1) {
+        const srcRow = proj.sourceRow(visRow);
+        if (srcRow < start.y || srcRow > end.y) continue;
+        const colFrom = srcRow === start.y ? Math.max(0, Math.min(this.lastCols, start.x)) : 0;
+        const colTo = srcRow === end.y ? Math.max(colFrom, Math.min(this.lastCols, end.x)) : this.lastCols;
+        if (colTo <= colFrom) continue;
+        const bar = document.createElement("div");
+        bar.className = "persea-unified-history__sel";
+        bar.style.transform = `translate(${colFrom * this.lastCellWidth}px, ${visRow * this.lastCellHeight}px)`;
+        bar.style.width = `${(colTo - colFrom) * this.lastCellWidth}px`;
+        bar.style.height = `${this.lastCellHeight}px`;
+        fragment.append(bar);
+      }
+      this.selectionLayer.replaceChildren(fragment);
+      return;
+    }
     const fromRow = Math.max(this.visibleFirst, start.y);
     const toRow = Math.min(this.visibleEnd - 1, this.lastHistoryRows - 1, end.y);
     if (fromRow > toRow) {

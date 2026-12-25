@@ -2032,6 +2032,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         this.scheduleAutoFitFont();
       },
+      onOrientationChanged: () => {
+        this.clearLinkInteractions();
+        this.scheduleAutoFitFont();
+      },
+      onProjectionChanged: () => {
+        this.clearLinkInteractions();
+      },
       copyRich: async (plain, html) => {
         const result = await this.copyToClips(plain, html);
         return result.local;
