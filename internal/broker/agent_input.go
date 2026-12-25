@@ -117,10 +117,11 @@ func tmuxDoubleQuote(s string) string {
 // Security properties:
 //  1. Input bytes travel strictly over the private stdin pipe (`source-file -`),
 //     never in `/proc/<pid>/cmdline`.
-//  2. Outer `if-shell -t %pane` verifies host boot_id, tmux server PID/start
-//     time, UID, and session creation time.
-//  3. Synchronous C-level `if-shell -F -t %pane` re-verifies that the pane
-//     still belongs to the exact session_id/session_created and is the active
+//  2. Outer `if-shell -t =<session_id>:` verifies host boot_id, tmux server
+//     PID/start time, UID, and session creation time on the exact user session
+//     (never a linked `persea-attach-*` shadow session).
+//  3. Synchronous C-level `if-shell -F -t =<session_id>:` re-verifies that the
+//     exact session_id/session_created still own `paneID` as their active
 //     window/pane right before sending (closing any race if a pane moved while
 //     the outer shell job ran).
 //  4. Synchronous C-level `if-shell -F -t %pane` rejects synchronize-panes,
@@ -163,11 +164,16 @@ func guardedAgentInputScript(
 	okFormat := okSentinel + "\t#{alternate_on}\t#{pane_current_command}"
 	cmds = append(cmds, fmt.Sprintf("display-message -p -t %s -F '%s'", paneID, okFormat))
 
+	sessionTarget := "=" + want.SessionID + ":"
+	// Target the exact session incarnation (never bare `%pane`, whose
+	// `#{session_id}`/`#{session_created}` expand to a newer linked
+	// `persea-attach-*` shadow session). At `-t =<SessionID>:`, tmux resolves
+	// that session's active window and active pane, so `#{==:#{pane_id},%pane}`
+	// atomically verifies session ownership AND active window/pane state.
 	sessionCond := joinTmuxAnd([]string{
 		fmt.Sprintf("#{==:#{session_id},%s}", want.SessionID),
 		fmt.Sprintf("#{==:#{session_created},%s}", strconv.FormatInt(want.SessionCreated, 10)),
-		"#{==:#{window_active},1}",
-		"#{==:#{pane_active},1}",
+		fmt.Sprintf("#{==:#{pane_id},%s}", paneID),
 	})
 
 	guardClauses := []string{
@@ -187,12 +193,12 @@ func guardedAgentInputScript(
 
 	var script strings.Builder
 	script.WriteString("if-shell -t ")
-	script.WriteString(paneID)
+	script.WriteString(sessionTarget)
 	script.WriteByte(' ')
 	script.WriteString(tmuxDoubleQuote(incarnationCondition(want)))
 	script.WriteString(" {\n")
 	script.WriteString("  if-shell -F -t ")
-	script.WriteString(paneID)
+	script.WriteString(sessionTarget)
 	script.WriteString(" '")
 	script.WriteString(sessionCond)
 	script.WriteString("' {\n")
