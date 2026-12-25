@@ -698,9 +698,9 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	if rawRole == "" {
 		rawRole = strings.TrimSpace(os.Getenv(agentMarkRoleEnvVar))
 	}
-	if rawRole == "" && pctx.isEphemeral {
-		rawRole = proto.AgentRoleEphemeral
-	}
+	// Ephemeral shell membership is tracked on the terminal visit by the front
+	// door rather than stamped as an agent role, so promoting a Quick Shell
+	// never leaves a sticky "ephemeral" role on the conversation.
 	normRole, ok := proto.NormalizeAgentRole(rawRole)
 	if !ok {
 		return fail(fmt.Errorf("invalid --role %q (allowed: primary, subagent, worker, ephemeral)", rawRole))

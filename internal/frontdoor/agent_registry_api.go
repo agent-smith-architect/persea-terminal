@@ -33,15 +33,18 @@ type publicAgentProvider struct {
 }
 
 type publicAgentTerminal struct {
-	Realm       string `json:"realm"`
-	Server      string `json:"server"`
-	Name        string `json:"name"`
-	Alias       string `json:"alias,omitempty"`
-	DraftScope  string `json:"draft_scope,omitempty"`
-	Visits      int    `json:"visits"`
-	FirstSeenAt int64  `json:"first_seen_at"`
-	LastSeenAt  int64  `json:"last_seen_at"`
-	Alive       bool   `json:"alive"`
+	Realm         string `json:"realm"`
+	Server        string `json:"server"`
+	Name          string `json:"name"`
+	Alias         string `json:"alias,omitempty"`
+	Ephemeral     bool   `json:"ephemeral,omitempty"`
+	PanePath      string `json:"pane_path,omitempty"`
+	PanePathLossy bool   `json:"pane_path_lossy,omitempty"`
+	DraftScope    string `json:"draft_scope,omitempty"`
+	Visits        int    `json:"visits"`
+	FirstSeenAt   int64  `json:"first_seen_at"`
+	LastSeenAt    int64  `json:"last_seen_at"`
+	Alive         bool   `json:"alive"`
 }
 
 type publicAgentWorkspace struct {
@@ -61,6 +64,7 @@ type publicAgentVisit struct {
 	Server       string              `json:"server"`
 	Terminal     string              `json:"terminal"`
 	Alias        string              `json:"alias,omitempty"`
+	Ephemeral    bool                `json:"ephemeral,omitempty"`
 	StartedAt    string              `json:"started_at"`
 	LastActiveAt string              `json:"last_active_at"`
 	EndedAt      *string             `json:"ended_at,omitempty"`
@@ -75,12 +79,15 @@ type publicAgentCommands struct {
 }
 
 type publicAgentLiveView struct {
-	State      string `json:"state"`
-	Presence   string `json:"presence"`
-	DraftScope string `json:"draft_scope,omitempty"`
-	Server     string `json:"server,omitempty"`
-	Terminal   string `json:"terminal,omitempty"`
-	Visit      uint32 `json:"visit,omitempty"`
+	State         string `json:"state"`
+	Presence      string `json:"presence"`
+	DraftScope    string `json:"draft_scope,omitempty"`
+	Server        string `json:"server,omitempty"`
+	Terminal      string `json:"terminal,omitempty"`
+	Ephemeral     bool   `json:"ephemeral,omitempty"`
+	PanePath      string `json:"pane_path,omitempty"`
+	PanePathLossy bool   `json:"pane_path_lossy,omitempty"`
+	Visit         uint32 `json:"visit,omitempty"`
 }
 
 type publicAgentLineageParent struct {
@@ -312,24 +319,33 @@ func (s *Server) observeRealmAgentInventory(
 				completeServers[bs.Label] = true
 			}
 		}
-		for _, ss := range bs.Sessions {
-			if !ss.Authority.Valid() || ss.Authority.Realm != realm.Name || ss.Authority.Server != bs.Label || ss.Authority.UID != realm.BrokerUID {
-				continue
+		appendObserved := func(list []proto.Session, ephemeral bool) {
+			for _, ss := range list {
+				if !ss.Authority.Valid() || ss.Authority.Realm != realm.Name || ss.Authority.Server != bs.Label || ss.Authority.UID != realm.BrokerUID {
+					continue
+				}
+				var witness *proto.AgentWitness
+				if ss.AgentWitness != nil && ss.AgentWitness.Valid() {
+					witness = ss.AgentWitness.Clone()
+				}
+				var workspaces []AgentWorkspaceRef
+				if !ephemeral {
+					workspaces = wsBySession[sessionMetadataKey(realm.Name, bs.Label, ss.Name)]
+				}
+				sessions = append(sessions, agentObservedSession{
+					Server:        bs.Label,
+					Terminal:      ss.Name,
+					TerminalAlias: aliasByAuth[authorityKey(ss.Authority)],
+					Ephemeral:     ephemeral,
+					Authority:     ss.Authority,
+					Agent:         bindAgentOccupant(ss.Agent),
+					Witness:       witness,
+					Workspaces:    workspaces,
+				})
 			}
-			var witness *proto.AgentWitness
-			if ss.AgentWitness != nil && ss.AgentWitness.Valid() {
-				witness = ss.AgentWitness.Clone()
-			}
-			sessions = append(sessions, agentObservedSession{
-				Server:        bs.Label,
-				Terminal:      ss.Name,
-				TerminalAlias: aliasByAuth[authorityKey(ss.Authority)],
-				Authority:     ss.Authority,
-				Agent:         bindAgentOccupant(ss.Agent),
-				Witness:       witness,
-				Workspaces:    wsBySession[sessionMetadataKey(realm.Name, bs.Label, ss.Name)],
-			})
 		}
+		appendObserved(bs.Sessions, false)
+		appendObserved(bs.EphemeralSessions, true)
 	}
 	summaries, unresolved, accepted, err := s.agentRegistry.observeRealm(agentRealmObservation{
 		Realm:                  realm.Name,
@@ -406,6 +422,9 @@ type liveSessionLookupResult struct {
 	aliveByAuth               map[string]bool
 	nameByAuth                map[string]string
 	aliasByAuth               map[string]string
+	ephemeralByAuth           map[string]bool
+	panePathByAuth            map[string]string
+	panePathLossyByAuth       map[string]bool
 	unavailableAuths          map[string]bool
 	unavailableHandles        map[string]bool
 	unavailableProbeKinds     map[string]bool
@@ -434,6 +453,9 @@ func emptyLiveSessionLookup() liveSessionLookupResult {
 		aliveByAuth:               map[string]bool{},
 		nameByAuth:                map[string]string{},
 		aliasByAuth:               map[string]string{},
+		ephemeralByAuth:           map[string]bool{},
+		panePathByAuth:            map[string]string{},
+		panePathLossyByAuth:       map[string]bool{},
 		unavailableAuths:          map[string]bool{},
 		unavailableHandles:        map[string]bool{},
 		unavailableProbeKinds:     map[string]bool{},
@@ -462,6 +484,9 @@ func (s *Server) cachedLiveSessionLookup(ctx context.Context, targetRealm string
 		aliveByAuth:               alive,
 		nameByAuth:                names,
 		aliasByAuth:               aliases,
+		ephemeralByAuth:           map[string]bool{},
+		panePathByAuth:            map[string]string{},
+		panePathLossyByAuth:       map[string]bool{},
 		unavailableAuths:          map[string]bool{},
 		unavailableHandles:        map[string]bool{},
 		unavailableProbeKinds:     map[string]bool{},
@@ -475,6 +500,9 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 		aliveByAuth:               map[string]bool{},
 		nameByAuth:                map[string]string{},
 		aliasByAuth:               map[string]string{},
+		ephemeralByAuth:           map[string]bool{},
+		panePathByAuth:            map[string]string{},
+		panePathLossyByAuth:       map[string]bool{},
 		unavailableAuths:          map[string]bool{},
 		unavailableHandles:        map[string]bool{},
 		unavailableProbeKinds:     map[string]bool{},
@@ -533,31 +561,42 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 			if bs.AgentTruncated {
 				out.allComplete = false
 			}
-			for _, ss := range bs.Sessions {
-				if !ss.Authority.Valid() {
-					continue
-				}
-				ak := authorityKey(ss.Authority)
-				if ss.AgentWitness != nil && ss.AgentWitness.Evidence == proto.AgentWitnessUnavailable {
-					out.unavailableAuths[ak] = true
-					if ss.Agent != nil && ss.Agent.Kind != "" {
-						if canon := proto.CanonicalAgentKind(ss.Agent.Kind); canon != "" {
-							out.inventoryUnavailableKinds[canon] = true
+			recordLive := func(list []proto.Session, ephemeral bool) {
+				for _, ss := range list {
+					if !ss.Authority.Valid() {
+						continue
+					}
+					ak := authorityKey(ss.Authority)
+					if ss.AgentWitness != nil && ss.AgentWitness.Evidence == proto.AgentWitnessUnavailable {
+						out.unavailableAuths[ak] = true
+						if ss.Agent != nil && ss.Agent.Kind != "" {
+							if canon := proto.CanonicalAgentKind(ss.Agent.Kind); canon != "" {
+								out.inventoryUnavailableKinds[canon] = true
+							} else {
+								out.inventoryUnavailableAny = true
+							}
 						} else {
 							out.inventoryUnavailableAny = true
 						}
-					} else {
-						out.inventoryUnavailableAny = true
+					}
+					out.aliveByAuth[ak] = true
+					out.ephemeralByAuth[ak] = ephemeral
+					if ss.Name != "" {
+						out.nameByAuth[ak] = ss.Name
+					}
+					if al := aliasByAuth[ak]; al != "" {
+						out.aliasByAuth[ak] = al
+					}
+					if ss.PanePath != "" {
+						out.panePathByAuth[ak] = ss.PanePath
+						if ss.PanePathLossy {
+							out.panePathLossyByAuth[ak] = true
+						}
 					}
 				}
-				out.aliveByAuth[ak] = true
-				if ss.Name != "" {
-					out.nameByAuth[ak] = ss.Name
-				}
-				if al := aliasByAuth[ak]; al != "" {
-					out.aliasByAuth[ak] = al
-				}
 			}
+			recordLive(bs.Sessions, false)
+			recordLive(bs.EphemeralSessions, true)
 		}
 		if probeUnresolved && len(unresolved) > 0 {
 			for _, u := range unresolved {
@@ -675,6 +714,12 @@ func projectAgentRecordWithTerminals(
 		if v.EndedAt != nil && v.EndedAt.After(visitLast) {
 			visitLast = *v.EndedAt
 		}
+		visitEphemeral := v.Ephemeral
+		if visitAlive {
+			if eph, known := live.ephemeralByAuth[ak]; known {
+				visitEphemeral = eph
+			}
+		}
 		agg, ok := termMap[ak]
 		if !ok {
 			agg = &projectedTerminalAgg{
@@ -686,6 +731,7 @@ func projectAgentRecordWithTerminals(
 					Server:      v.Server,
 					Name:        visitName,
 					Alias:       visitAlias,
+					Ephemeral:   visitEphemeral,
 					Visits:      0,
 					FirstSeenAt: v.StartedAt.Unix(),
 					LastSeenAt:  visitLast.Unix(),
@@ -698,8 +744,9 @@ func projectAgentRecordWithTerminals(
 		if isOpen {
 			agg.hasOpen = true
 		}
-		if v.Visit > agg.maxVisit {
+		if v.Visit >= agg.maxVisit {
 			agg.maxVisit = v.Visit
+			agg.pub.Ephemeral = visitEphemeral
 		}
 		if v.StartedAt.Unix() < agg.pub.FirstSeenAt {
 			agg.pub.FirstSeenAt = v.StartedAt.Unix()
@@ -711,6 +758,11 @@ func projectAgentRecordWithTerminals(
 		if visitAlive {
 			agg.pub.Alive = true
 			agg.pub.Name = visitName
+			agg.pub.Ephemeral = visitEphemeral
+			if pp := live.panePathByAuth[ak]; pp != "" {
+				agg.pub.PanePath = pp
+				agg.pub.PanePathLossy = live.panePathLossyByAuth[ak]
+			}
 			if visitAlias != "" {
 				agg.pub.Alias = visitAlias
 			}
@@ -808,12 +860,20 @@ func projectAgentRecordWithTerminals(
 		if presence == "" {
 			presence = proto.AgentPresenceReported
 		}
+		liveAK := authorityKey(latestLiveVisit.Authority)
+		liveEphemeral := latestLiveVisit.Ephemeral
+		if eph, known := live.ephemeralByAuth[liveAK]; known {
+			liveEphemeral = eph
+		}
 		lv := &publicAgentLiveView{
-			State:    state,
-			Presence: presence,
-			Server:   latestLiveVisit.Server,
-			Terminal: latestLiveVisit.Terminal,
-			Visit:    latestLiveVisit.Visit,
+			State:         state,
+			Presence:      presence,
+			Server:        latestLiveVisit.Server,
+			Terminal:      latestLiveVisit.Terminal,
+			Ephemeral:     liveEphemeral,
+			PanePath:      live.panePathByAuth[liveAK],
+			PanePathLossy: live.panePathLossyByAuth[liveAK],
+			Visit:         latestLiveVisit.Visit,
 		}
 		if includeDraftScope && latestLiveVisit.Authority.Valid() {
 			lv.DraftScope = authorityDraftScopeString(latestLiveVisit.Authority)
@@ -830,6 +890,7 @@ func projectAgentRecordWithTerminals(
 				Server:       v.Server,
 				Terminal:     v.Terminal,
 				Alias:        v.TerminalAlias,
+				Ephemeral:    v.Ephemeral,
 				StartedAt:    v.StartedAt.UTC().Format(time.RFC3339),
 				LastActiveAt: v.LastActiveAt.UTC().Format(time.RFC3339),
 				EndReason:    v.EndReason,

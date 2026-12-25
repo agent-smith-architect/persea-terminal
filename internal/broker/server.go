@@ -2899,21 +2899,23 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	rowSent := nonceSent + "R"
 	colSent := nonceSent + "C"
 	endSent := nonceSent + "E"
-	visibleFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
+	nonShadowFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
+	ephemeralFlag := "0"
 	if s.ephemeralEnabledForSelector(server) {
-		visibleFilter = "#{&&:" + visibleFilter + ",#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
+		ephemeralFlag = "#{?#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}},1,0}"
 	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
-	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}"
-	baselineSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}"
+	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}" + colSent + ephemeralFlag
+	baselineSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + ephemeralFlag
 	buildListArgs := func(suffix string) []string {
 		if budget <= 0 {
 			// Only the selected server needs hidden-row metadata. Avoid expanding
-			// it for every configured selector while retaining every visible row.
-			return []string{"list-sessions", "-F", rowSent + fixedFormat + suffix + endSent, "-f", visibleFilter}
+			// it for every configured selector while retaining every visible row
+			// and broker-owned ephemeral rows (projected separately).
+			return []string{"list-sessions", "-F", rowSent + fixedFormat + suffix + endSent, "-f", nonShadowFilter}
 		}
 		// Conditional expansion skips free-text pane facts for shadow rows.
-		return []string{"list-sessions", "-F", rowSent + fixedFormat + "#{?" + visibleFilter + "," + suffix + ",}" + endSent}
+		return []string{"list-sessions", "-F", rowSent + fixedFormat + "#{?" + nonShadowFilter + "," + suffix + ",}" + endSent}
 	}
 	out, err := tmuxOutput(server, buildListArgs(visibleSuffix)...)
 	if err != nil && errors.Is(err, errTmuxOutputLimit) {
@@ -2948,7 +2950,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		if endIdx < 0 {
 			continue
 		}
-		parts := strings.SplitN(chunk[:endIdx], colSent, 7)
+		parts := strings.SplitN(chunk[:endIdx], colSent, 8)
 		fixed := parts[0]
 		snapshot.lines = append(snapshot.lines, fixed)
 		if len(parts) >= 3 {
@@ -2962,7 +2964,8 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 						rawPath:   parts[2],
 						pathLossy: sanitizedPath != parts[2],
 					}
-					if len(parts) >= 6 {
+					isEphem := false
+					if len(parts) >= 8 {
 						if proto.ValidAgentPaneID(parts[3]) {
 							fact.paneID = parts[3]
 						}
@@ -2970,13 +2973,20 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 							fact.panePID = pid
 						}
 						fact.agentMarker = parts[5]
-					}
-					if len(parts) == 7 {
 						sanitizedTitle := sanitizePaneFact(parts[6], 160)
 						fact.title = sanitizedTitle
 						fact.titleLossy = sanitizedTitle != parts[6] || len([]rune(parts[6])) >= 160
+						isEphem = parts[7] == "1"
+					} else if len(parts) == 4 {
+						isEphem = parts[3] == "1"
 					}
 					snapshot.paneFacts[sid] = fact
+					if isEphem {
+						if snapshot.ephemeralIDs == nil {
+							snapshot.ephemeralIDs = map[string]bool{}
+						}
+						snapshot.ephemeralIDs[sid] = true
+					}
 				}
 			}
 		} else if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
@@ -3012,6 +3022,7 @@ func (s *Server) projectInventoryServer(
 	}
 	selKey := inventorySelectorKey(server)
 	visible := 0
+	ephemeralCount := 0
 	for _, line := range lines {
 		if line == "" {
 			continue
@@ -3021,7 +3032,12 @@ func (s *Server) projectInventoryServer(
 		if internal {
 			continue
 		}
-		if visible >= limit {
+		isEphemeral := len(p) >= 1 && snapshot.ephemeralIDs[p[0]]
+		if isEphemeral {
+			if ephemeralCount >= config.MaxEphemeralMaxSessions {
+				continue
+			}
+		} else if visible >= limit {
 			r.Error = "inventory session limit reached"
 			continue
 		}
@@ -3113,6 +3129,11 @@ func (s *Server) projectInventoryServer(
 		}
 		if includeWitness {
 			row.AgentWitness = agentWitness
+		}
+		if isEphemeral {
+			r.EphemeralSessions = append(r.EphemeralSessions, row)
+			ephemeralCount++
+			continue
 		}
 		if s.unified != nil {
 			row.Unified = s.unified.projectSession(server.Label, d.ID, parseUnifiedSessionFacts(p[7], p[8], p[9]))

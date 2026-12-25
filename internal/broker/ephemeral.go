@@ -1125,6 +1125,20 @@ func (s *Server) reapDetachedEphemerals() int {
 				continue
 			}
 
+			// Never reap an ephemeral shell while a foreground command or agent
+			// is running (or when busy state cannot be inspected — fail closed).
+			busy, _, busyErr := inspectSessionBusy(server, row.sessionID)
+			if busyErr != nil || busy {
+				if busy {
+					s.ephemeral.mu.Lock()
+					if cur, ok := s.ephemeral.entries[key]; ok && cur.activeAttachments == 0 {
+						cur.detachedSince = now
+					}
+					s.ephemeral.mu.Unlock()
+				}
+				continue
+			}
+
 			// Re-verify under lock and block new attachments while executing the
 			// guarded teardown so an incoming attach cannot race with reap.
 			s.ephemeral.mu.Lock()

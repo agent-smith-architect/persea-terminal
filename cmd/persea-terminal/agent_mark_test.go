@@ -425,3 +425,48 @@ func TestPerseaAgentHookForkVsSubagentClassification(t *testing.T) {
 		t.Fatalf("informational auth_success Notification must not emit attention, got:\n%s", authNotif)
 	}
 }
+
+func TestAgentMarkOnEphemeralSessionDoesNotStampStickyEphemeralRole(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmp, err := os.MkdirTemp("", "ptmark-ephem-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	t.Setenv("PERSEA_AGENT_SOCKET", filepath.Join(tmp, "no-agent.sock"))
+	sock := filepath.Join(tmp, "tmux.sock")
+
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("tmux", append([]string{"-S", sock, "-f", "/dev/null"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	ephemName := "persea-ephem-0123456789abcdef"
+	run("new-session", "-d", "-s", ephemName, "sleep 30")
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock, "kill-server").Run() })
+	run("set-option", "-t", "="+ephemName+":", "@persea_ephemeral", "1")
+
+	meta := run("display-message", "-p", "-t", "="+ephemName+":", "#{pane_id}\t#{pane_pid}")
+	parts := strings.Split(meta, "\t")
+	paneID := parts[0]
+	panePID, _ := strconv.Atoi(parts[1])
+
+	var out, errBuf bytes.Buffer
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "conv-ephem-1", "--state", "working", "--gen", "gen-ephem-1", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark in ephemeral session failed: %v", err)
+	}
+	raw := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	m, ok := proto.DecodeAgentMarker([]byte(raw))
+	if !ok || m.ID != "conv-ephem-1" || m.Role != "" {
+		t.Fatalf("ephemeral session mark must not stamp role=ephemeral, got raw=%q decoded=%+v", raw, m)
+	}
+}
