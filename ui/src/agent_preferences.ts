@@ -19,6 +19,7 @@ export type AgentPreferences = Readonly<{
   defaultDashboardToAgents: boolean;
   showSubagents: boolean;
   browserNotifications: boolean;
+  compactCodexCalls: boolean;
   disabledProviders: readonly string[];
   forkCommandPrefix: Readonly<Record<string, string>>;
   launchCommand: Readonly<Record<string, string>>;
@@ -29,6 +30,7 @@ export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
   defaultDashboardToAgents: false,
   showSubagents: true,
   browserNotifications: false,
+  compactCodexCalls: true,
   disabledProviders: Object.freeze([]),
   forkCommandPrefix: Object.freeze({}),
   launchCommand: Object.freeze({}),
@@ -61,6 +63,9 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
   const browserNotifications = typeof obj.browserNotifications === "boolean"
     ? obj.browserNotifications
     : DEFAULT_AGENT_PREFERENCES.browserNotifications;
+  const compactCodexCalls = typeof obj.compactCodexCalls === "boolean"
+    ? obj.compactCodexCalls
+    : DEFAULT_AGENT_PREFERENCES.compactCodexCalls;
   const disabled: string[] = [];
   if (Array.isArray(obj.disabledProviders)) {
     const seen = new Set<string>();
@@ -103,6 +108,7 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
     defaultDashboardToAgents,
     showSubagents,
     browserNotifications,
+    compactCodexCalls,
     disabledProviders: Object.freeze(disabled),
     forkCommandPrefix: Object.freeze(forkPrefixes),
     launchCommand: Object.freeze(launchCommands),

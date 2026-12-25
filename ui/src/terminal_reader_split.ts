@@ -52,6 +52,7 @@ export type TerminalReaderSplitOptions = Readonly<{
     home?: true;
     relativeText?: string;
   }>, clientX?: number) => boolean;
+  defaultCompact?: () => boolean;
 }>;
 
 type ReaderSelection = {
@@ -146,6 +147,7 @@ export class TerminalReaderSplit {
   private drag?: ReaderDrag;
   private dividerDrag?: { pointerId: number };
   private copyResetTimer?: number;
+  private compactFeedbackTimer?: number;
   private lastSyncState?: ReaderSplitSyncState;
 
   constructor(private readonly options: TerminalReaderSplitOptions) {
@@ -192,7 +194,7 @@ export class TerminalReaderSplit {
     compactBtn.type = "button";
     compactBtn.className = "persea-unified-reader__btn persea-unified-reader__compact";
     compactBtn.textContent = "Compact";
-    compactBtn.title = "Collapse verbose tool call arguments in reader";
+    compactBtn.title = "Collapse finished Codex context-mode.ctx_execute tool call arguments in reader";
     compactBtn.setAttribute("aria-label", "Compact reader view");
     compactBtn.setAttribute("aria-pressed", "false");
 
@@ -295,8 +297,18 @@ export class TerminalReaderSplit {
 
     const onScroll = () => {
       if (!this.openState) return;
-      this.lastWrittenScrollTop = this.scroller.scrollTop;
-      this.followTail = this.isNearBottom();
+      const cur = this.scroller.scrollTop;
+      const curMaxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
+      const movedUp = this.lastWrittenScrollTop >= 0 && cur < this.lastWrittenScrollTop - 1 && cur < curMaxTop - 1;
+      const movedDown = this.lastWrittenScrollTop >= 0 && cur > this.lastWrittenScrollTop + 1;
+      this.lastWrittenScrollTop = cur;
+      if (movedUp) {
+        this.followTail = false;
+      } else if (movedDown && this.isNearBottom()) {
+        this.followTail = true;
+      } else if (!this.isNearBottom()) {
+        this.followTail = false;
+      }
       this.syncLiveButton();
       this.syncNow();
     };
@@ -382,6 +394,27 @@ export class TerminalReaderSplit {
       this.applyStageAttributes();
       this.followTail = false;
       const state = preSplit ?? this.options.getSyncState();
+      const wantDefaultCompact = this.options.defaultCompact?.() === true
+        && state?.terminal.buffer.active.type !== "alternate";
+      if (wantDefaultCompact) {
+        this.compactState = true;
+        this.foldTracker = new CallFoldTracker();
+        this.panel.dataset.compact = "true";
+        this.compactBtn.setAttribute("aria-pressed", "true");
+        if (state && this.orientation === "left") {
+          const initialProj = this.foldTracker.sync(
+            state.terminal.buffer.normal,
+            state.terminal.cols,
+            state.evictionOffset,
+            state.terminal.buffer.normal.baseY,
+          );
+          if (initialProj.folds.length > 0) {
+            this.preCompactOrientation = "left";
+            this.orientation = "top";
+            this.applyStageAttributes();
+          }
+        }
+      }
       if (state) {
         this.lastEvictionOffset = state.evictionOffset;
         this.sync(state);
@@ -389,10 +422,14 @@ export class TerminalReaderSplit {
         // (or slightly into recent scrollback) so the operator sees context
         // without fighting the live bottom tail.
         const normal = state.terminal.buffer.normal;
-        const targetRow = Math.max(0, normal.baseY - Math.min(normal.baseY, Math.floor(state.terminal.rows / 2)));
+        const rawTargetRow = Math.max(0, normal.baseY - Math.min(normal.baseY, Math.floor(state.terminal.rows / 2)));
+        const proj = this.projection;
+        const targetVisRow = proj
+          ? (proj.visibleRow(rawTargetRow) ?? proj.nearestVisibleRow(rawTargetRow))
+          : rawTargetRow;
         const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
-        this.writeScrollTop(Math.max(0, Math.min(maxTop, READER_PAD_Y + targetRow * state.cellHeight)));
-        this.followTail = this.isNearBottom();
+        this.writeScrollTop(Math.max(0, Math.min(maxTop, READER_PAD_Y + targetVisRow * (this.lastCellHeight || state.cellHeight))));
+        this.followTail = maxTop > 1 && this.isNearBottom();
         this.syncLiveButton();
         this.sync(state);
       }
@@ -432,8 +469,18 @@ export class TerminalReaderSplit {
       this.foldTracker = new CallFoldTracker();
       this.panel.dataset.compact = "true";
       this.compactBtn.setAttribute("aria-pressed", "true");
+      let foldCount = 0;
+      if (state) {
+        const probeProj = this.foldTracker.sync(
+          state.terminal.buffer.normal,
+          state.terminal.cols,
+          state.evictionOffset,
+          state.terminal.buffer.normal.baseY,
+        );
+        foldCount = probeProj.folds.length;
+      }
       let orientationChanged = false;
-      if (this.orientation === "left") {
+      if (this.orientation === "left" && foldCount > 0) {
         this.preCompactOrientation = "left";
         this.orientation = "top";
         this.applyStageAttributes();
@@ -441,12 +488,18 @@ export class TerminalReaderSplit {
       } else {
         this.preCompactOrientation = undefined;
       }
+      if (foldCount === 0) {
+        this.flashCompactNoFolds();
+      } else {
+        this.clearCompactFeedback();
+      }
       if (orientationChanged) this.options.onOrientationChanged?.();
       else this.options.onProjectionChanged?.();
       this.syncNow();
       return true;
     }
     if (!this.compactState) return false;
+    this.clearCompactFeedback();
     const restoreOrientation = this.preCompactOrientation;
     this.disableCompactState();
     let orientationChanged = false;
@@ -459,6 +512,23 @@ export class TerminalReaderSplit {
     else this.options.onProjectionChanged?.();
     this.syncNow();
     return false;
+  }
+
+  private clearCompactFeedback(): void {
+    if (this.compactFeedbackTimer !== undefined) {
+      clearTimeout(this.compactFeedbackTimer);
+      this.compactFeedbackTimer = undefined;
+    }
+    this.compactBtn.textContent = "Compact";
+  }
+
+  private flashCompactNoFolds(): void {
+    this.clearCompactFeedback();
+    this.compactBtn.textContent = "No foldable calls";
+    this.compactFeedbackTimer = window.setTimeout(() => {
+      this.compactFeedbackTimer = undefined;
+      if (!this.options.isClosed()) this.compactBtn.textContent = "Compact";
+    }, 1_800);
   }
 
   toggleCompact(): boolean {
@@ -549,7 +619,7 @@ export class TerminalReaderSplit {
       ? (this.compactState
         ? "Compact view is paused while a full-screen program is active"
         : "Compact view is unavailable while a full-screen program is active")
-      : "Collapse verbose tool call arguments in reader";
+      : "Collapse finished Codex context-mode.ctx_execute tool call arguments in reader";
     if (this.compactState) {
       this.panel.dataset.compact = inAltScreen ? "suspended" : "true";
       this.compactBtn.setAttribute("aria-pressed", "true");
@@ -570,13 +640,14 @@ export class TerminalReaderSplit {
     // If the scroller moved upward away from our last written position before
     // the browser dispatched its async `scroll` event (common in WebKit/Safari
     // when an upward scroll and a ResizeObserver/output sync land in the same
-    // frame), honor the upward scroll immediately instead of snapping back to
-    // the bottom.
+    // frame, or on slow wheel steps smaller than one row), honor the upward
+    // scroll immediately instead of snapping back to the bottom.
+    const preMaxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
     if (
       this.followTail
       && this.lastWrittenScrollTop >= 0
-      && this.scroller.scrollTop < this.lastWrittenScrollTop - Math.max(4, this.lastCellHeight || 16)
-      && !this.isNearBottom()
+      && this.scroller.scrollTop < this.lastWrittenScrollTop - 1
+      && this.scroller.scrollTop < preMaxTop - 1
     ) {
       this.followTail = false;
       this.lastWrittenScrollTop = this.scroller.scrollTop;
@@ -732,6 +803,7 @@ export class TerminalReaderSplit {
   dispose(): void {
     this.finishDrag();
     this.inAltScreen = false;
+    this.clearCompactFeedback();
     this.disableCompactState();
     this.lastSyncedProjection = undefined;
     this.preSplitFont = undefined;
@@ -781,7 +853,9 @@ export class TerminalReaderSplit {
     letterSpacing: string;
     gridWidthPx: string;
   }> {
-    const held = this.isCompactActive() && !state.explicitFontSize ? this.preSplitFont : undefined;
+    const held = this.isCompactActive() && this.orientation === "top" && !state.explicitFontSize
+      ? this.preSplitFont
+      : undefined;
     if (!held) {
       return {
         fontSizePx: state.fontSizePx,
@@ -1012,6 +1086,10 @@ export class TerminalReaderSplit {
   }
 
   private writeScrollTop(value: number): void {
+    if (Math.abs(value - this.scroller.scrollTop) <= 1) {
+      this.lastWrittenScrollTop = this.scroller.scrollTop;
+      return;
+    }
     this.scroller.scrollTop = value;
     this.lastWrittenScrollTop = this.scroller.scrollTop;
   }

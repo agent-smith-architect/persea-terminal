@@ -438,6 +438,9 @@ export class UnifiedPaneController {
   private lastOwnedControlHandleIdentity: string | null = null;
   private panePathHostEpoch = 0;
   private panePathReadOrder = 0;
+  private lastPanePath?: string;
+  private lastPanePathLossy = false;
+  private panePathRefreshAbort?: AbortController;
 	private refitResult?: Promise<WidthRefitResult>;
 	private refitResultSource: string | null = null;
   private host: UnifiedPaneHostPolicy;
@@ -445,6 +448,9 @@ export class UnifiedPaneController {
   constructor(private readonly options: UnifiedPaneControllerOptions) {
     const { capabilityMode: mode, engine, root, styleNonce } = options;
     this.identityVerified = Boolean(options.identityVerified);
+    if (this.identityVerified && options.panePath) {
+      this.lastPanePath = options.panePath;
+    }
     this.host = Object.freeze({
       resolveInventory: options.resolveInventory,
       ...(options.onScrollbackChanged ? { onScrollbackChanged: options.onScrollbackChanged } : {}),
@@ -881,6 +887,8 @@ export class UnifiedPaneController {
     this.reloadMintAbort = undefined;
     this.refitAbort?.abort();
     this.refitAbort = undefined;
+    this.panePathRefreshAbort?.abort();
+    this.panePathRefreshAbort = undefined;
     this.transport.detach(reason);
     this.page.destroy();
   }
@@ -1061,13 +1069,32 @@ export class UnifiedPaneController {
     return true;
   }
 
-  updatePanePath(incarnationKey: string, panePath: string | undefined, readOrder?: number): boolean {
+  currentPanePath(): Readonly<{ panePath?: string; panePathLossy?: boolean }> {
+    return Object.freeze({
+      ...(this.lastPanePath ? { panePath: this.lastPanePath } : {}),
+      ...(this.lastPanePathLossy ? { panePathLossy: true } : {}),
+    });
+  }
+
+  syncFreshPanePath(): void {
+    if (this.disposed || !this.identityVerified) return;
+    this.panePathRefreshAbort?.abort();
+    const abort = new AbortController();
+    this.panePathRefreshAbort = abort;
+    void this.refreshPanePath(abort.signal).finally(() => {
+      if (this.panePathRefreshAbort === abort) this.panePathRefreshAbort = undefined;
+    });
+  }
+
+  updatePanePath(incarnationKey: string, panePath: string | undefined, readOrder?: number, panePathLossy = false): boolean {
     if (this.disposed || !this.identityVerified || incarnationKey !== this.currentIdentity.incarnationKey) return false;
     if (readOrder !== undefined) {
       if (readOrder < this.panePathReadOrder) return false;
       this.panePathReadOrder = readOrder;
     }
-    this.page.setPanePath(panePath);
+    this.lastPanePath = panePath;
+    this.lastPanePathLossy = Boolean(panePath && panePathLossy);
+    this.page.setPanePath(panePathLossy ? undefined : panePath);
     return true;
   }
 
@@ -1104,12 +1131,16 @@ export class UnifiedPaneController {
           if (!realm || realm.error || server?.status !== "ok" || server.error) {
             return Object.freeze({ status: "error" as const });
           }
+          this.lastPanePath = undefined;
+          this.lastPanePathLossy = false;
           this.page.setPanePath(undefined);
           return Object.freeze({ status: "missing" as const });
         }
         return Object.freeze({ status: "error" as const });
       }
       const resolvedPath = resolvablePanePath(resolution.session);
+      this.lastPanePath = resolution.session.panePath;
+      this.lastPanePathLossy = Boolean(resolution.session.panePathLossy);
       this.page.setPanePath(resolvedPath);
       return Object.freeze({ status: "ok" as const, panePath: resolvedPath });
     } catch {
@@ -1233,6 +1264,10 @@ export class UnifiedPaneController {
 
       this.currentIdentity = prepared.identity;
       this.identityVerified = true;
+      this.panePathRefreshAbort?.abort();
+      this.panePathRefreshAbort = undefined;
+      this.lastPanePath = prepared.session.panePath;
+      this.lastPanePathLossy = Boolean(prepared.session.panePathLossy);
       this.currentSource = null;
       crossedPointOfNoReturn = true;
       this.observeSessionSwitch("identity_replaced");
@@ -1499,6 +1534,8 @@ export class UnifiedPaneController {
     }
     this.identityVerified = true;
     this.panePathReadOrder = Math.max(this.panePathReadOrder, snapshot.readOrder);
+    this.lastPanePath = session.panePath;
+    this.lastPanePathLossy = Boolean(session.panePathLossy);
     this.page.setPanePath(resolvablePanePath(session));
     this.recordControlHandle(minted, key);
     this.host.onHandleConsumed?.(minted, snapshot.generation);

@@ -564,12 +564,15 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           const realm = activeScope?.realm ?? boundImageRealm;
           const server = activeScope?.server;
           const sourceBinding = mountedController?.currentSourceBinding();
+          const livePath = mountedController?.currentPanePath();
+          const panePath = livePath?.panePath ?? currentPanePath;
+          const panePathLossy = livePath?.panePath !== undefined ? Boolean(livePath.panePathLossy) : currentPanePathLossy;
           return Object.freeze({
             ...(realm ? { realm } : {}),
             ...(server ? { server } : {}),
             ...(sourceBinding ? { sourceBinding } : {}),
-            ...(currentPanePath ? { panePath: currentPanePath } : {}),
-            ...(currentPanePathLossy ? { panePathLossy: true } : {}),
+            ...(panePath ? { panePath } : {}),
+            ...(panePathLossy ? { panePathLossy: true } : {}),
           });
         },
         canSplitPromoted: () => {
@@ -585,6 +588,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           }
         },
         onPresentationChange: (open) => {
+          if (open) {
+            mountedController?.syncFreshPanePath();
+          }
           if (open && quickShellDrawer && !quickShellDrawer.isPhone
             && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")) {
             claimSide(sidePanelAdapters(), "quick-shell", quickShellDrawer.dock, "open");
@@ -856,6 +862,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       const inventory = await fetchInventory(signal);
       if (mode === "control" && mountGen === terminalMountGeneration) {
         syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
+        if (currentScope) {
+          const found = resolveDraftScope(inventory, currentScope);
+          if (found.kind === "found") {
+            currentPanePath = found.session.panePath;
+            currentPanePathLossy = Boolean(found.session.panePathLossy);
+            mountedController?.updatePanePath(currentScope, found.session.panePath, readOrder, Boolean(found.session.panePathLossy));
+          }
+        }
       }
       return Object.freeze({ generation: 0, readOrder, inventory });
     },

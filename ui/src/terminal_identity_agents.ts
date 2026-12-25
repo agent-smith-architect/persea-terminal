@@ -920,7 +920,7 @@ export class TerminalIdentityAgents {
       alias: patched?.alias ?? agent.alias,
       title: patched?.title ?? agent.title,
       providerKind: agent.kind,
-      launchCwd: agent.launchCwd || session.panePath,
+      launchCwd: agent.launchCwd,
       terminalName: session.aliases[0]?.displayAlias || session.name,
     });
     const initialLineage = patched?.lineage ?? agent.lineage;

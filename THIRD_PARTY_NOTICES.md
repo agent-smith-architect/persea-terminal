@@ -137,6 +137,17 @@ Full license text is bundled in ui/src/fonts/OFL-JetBrainsMono.txt and emitted
 into the UI distribution's THIRD_PARTY_NOTICES.txt.
 ```
 
+## DejaVu Fonts (Persea Mono Math subsets)
+
+Source: https://dejavu-fonts.github.io/
+
+```text
+Persea Mono Math fallback WOFF2 slices are subsetted from DejaVu Sans Mono.
+Full Bitstream Vera / Arev / DejaVu license notices are bundled in
+ui/src/fonts/LICENSE-DejaVu.txt and emitted into the UI distribution's
+THIRD_PARTY_NOTICES.txt.
+```
+
 ## parse5 8.1.1
 
 Source: https://github.com/inikulin/parse5

@@ -600,6 +600,11 @@ export function createAgentRow(
       if (linPart) parts.push(linPart);
     }
     syncLineageActionButton(lineageBtn, agent?.lineage, agent?.handle, doc);
+    if (lineageBtn && !lineageBtn.hidden) {
+      root.dataset.hasLineageAction = "true";
+    } else {
+      delete root.dataset.hasLineageAction;
+    }
     if (agent?.title && effectiveAlias && agent.title !== effectiveAlias) {
       parts.push(makePart(agent.title, "persea-agent-row__part--dir"));
     }
@@ -1143,6 +1148,11 @@ export function createPastAgentRow(
       syncLineageActionButton(lineageBtn, pastLineage, record.handle, doc);
     } else {
       syncLineageActionButton(lineageBtn, undefined, undefined, doc);
+    }
+    if (lineageBtn && !lineageBtn.hidden) {
+      root.dataset.hasLineageAction = "true";
+    } else {
+      delete root.dataset.hasLineageAction;
     }
     if (record.launchCwd) {
       const pastDirTail = compactDirectoryTail(record.launchCwd, 2);

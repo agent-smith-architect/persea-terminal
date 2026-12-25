@@ -2307,20 +2307,110 @@ async function runEphemeralAgentLaunchGate(browser) {
     await claudeLaunchInput.dispatchEvent("change");
     assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), null, "Bare alias ccdsk must pass validation");
 
-    // 2. Dashboard Agents Lineage -> ⋯ menu ArrowDown/ArrowUp/Escape keyboard nav!
+    // 2. Dashboard Agents Lineage -> ⋯ menu hit-test (z-index stacking over lower row + flip-up on bottom row),
+    //    compact item styling, outside-click dismiss, live search while menu open, Same-folder Clear filter, and keyboard nav!
     await page.locator('.ws-dashboard-overlay .dashboard-navigation button[aria-controls="dashboard-agents"]').click();
     await page.locator('.ws-dashboard-overlay #dashboard-agents button[data-agent-view="lineage"]').click();
+    // First test the TOP node (ag_root1234) whose menu drops downward directly across lower row ag_chld2345's actions!
+    const rootMoreBtn = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_root1234"] button.lineage-more-btn');
+    if (await rootMoreBtn.count() > 0) {
+      await rootMoreBtn.click();
+      const rootMenu = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_root1234"] .lineage-more-menu');
+      await rootMenu.waitFor({ state: "visible" });
+      const rootHitCheck = await page.evaluate(() => {
+        const menu = document.querySelector('.ws-dashboard-overlay .lineage-node[data-node-key="ag_root1234"] .lineage-more-menu');
+        const items = [...(menu?.querySelectorAll("button.lineage-more-menu__item") || [])];
+        return items.map((item) => {
+          const r = item.getBoundingClientRect();
+          const hitRight = document.elementFromPoint(r.left + r.width * 0.8, r.top + r.height * 0.5);
+          return {
+            text: item.textContent?.trim(),
+            height: r.height,
+            hitsSelf: hitRight?.closest("button.lineage-more-menu__item") === item,
+            hitClass: hitRight?.className || hitRight?.tagName || "null",
+          };
+        });
+      });
+      assert.ok(rootHitCheck.length >= 2, `expected >=2 root Lineage ⋯ menu items, got ${JSON.stringify(rootHitCheck)}`);
+      for (const row of rootHitCheck) {
+        assert.equal(row.hitsSelf, true, `Root Lineage ⋯ menu item ${JSON.stringify(row)} was occluded by lower row`);
+        assert.ok(row.height <= 42, `Desktop Lineage ⋯ menu item inflated to Dashboard button height: ${JSON.stringify(row)}`);
+      }
+      await page.keyboard.press("Escape");
+      await rootMenu.waitFor({ state: "hidden" });
+    }
+    // Next test the BOTTOM child node (ag_chld2345) whose menu auto-flips upward inside the overlay sheet!
     const childMoreBtn = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_chld2345"] button.lineage-more-btn');
     await childMoreBtn.waitFor({ state: "visible" });
     await childMoreBtn.click();
     const childMenu = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_chld2345"] .lineage-more-menu');
     await childMenu.waitFor({ state: "visible" });
+    const hitCheck = await page.evaluate(() => {
+      const menu = document.querySelector('.ws-dashboard-overlay .lineage-node[data-node-key="ag_chld2345"] .lineage-more-menu');
+      const items = [...(menu?.querySelectorAll("button.lineage-more-menu__item") || [])];
+      return items.map((item) => {
+        const r = item.getBoundingClientRect();
+        const hitRight = document.elementFromPoint(r.left + r.width * 0.8, r.top + r.height * 0.5);
+        return {
+          text: item.textContent?.trim(),
+          height: r.height,
+          hitsSelf: hitRight?.closest("button.lineage-more-menu__item") === item,
+          hitClass: hitRight?.className || hitRight?.tagName || "null",
+        };
+      });
+    });
+    assert.ok(hitCheck.length >= 2, `expected >=2 Lineage ⋯ menu items, got ${JSON.stringify(hitCheck)}`);
+    for (const row of hitCheck) {
+      assert.equal(row.hitsSelf, true, `Child Lineage ⋯ menu item ${JSON.stringify(row)} was clipped or occluded`);
+      assert.ok(row.height <= 42, `Desktop Lineage ⋯ menu item inflated to Dashboard button height: ${JSON.stringify(row)}`);
+    }
     const firstFocused = await page.evaluate(() => document.activeElement?.textContent);
     await page.keyboard.press("ArrowDown");
     const secondFocused = await page.evaluate(() => document.activeElement?.textContent);
     assert.notEqual(secondFocused, firstFocused, "ArrowDown in Lineage ⋯ menu must move focus to next item");
     await page.keyboard.press("Escape");
     await childMenu.waitFor({ state: "hidden" });
+
+    // Outside pointerdown closes Lineage ⋯ menu; user typing in Search while open still filters!
+    await childMoreBtn.click();
+    await childMenu.waitFor({ state: "visible" });
+    const searchInput = page.locator('.ws-dashboard-overlay #dashboard-agents input[type="search"]');
+    await searchInput.click();
+    await childMenu.waitFor({ state: "hidden" });
+    await childMoreBtn.click();
+    await childMenu.waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      const inp = document.querySelector('.ws-dashboard-overlay #dashboard-agents input[type="search"]');
+      if (inp) {
+        inp.value = "zz_no_agent_matches_zz";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await page.waitForFunction(() => document.querySelectorAll(".ws-dashboard-overlay .lineage-node").length === 0, undefined, { timeout: 3000 });
+    await page.evaluate(() => {
+      const inp = document.querySelector('.ws-dashboard-overlay #dashboard-agents input[type="search"]');
+      if (inp) {
+        inp.value = "";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await childMoreBtn.waitFor({ state: "visible" });
+
+    // "Clear filter" in List view must also clear the Same-folder filter!
+    await childMoreBtn.click();
+    await childMenu.waitFor({ state: "visible" });
+    const sameFolderItem = childMenu.locator("button.lineage-more-menu__item", { hasText: "Filter same folder" });
+    if (await sameFolderItem.count() > 0) {
+      await sameFolderItem.click();
+      const folderChip = page.locator('.ws-dashboard-overlay #dashboard-agents [data-filter-kind="folder"]');
+      await folderChip.waitFor({ state: "visible" });
+      await page.locator('.ws-dashboard-overlay #dashboard-agents button[data-agent-view="list"]').click();
+      await searchInput.fill("zz_no_agent_matches_zz");
+      const clearFilterBtn = page.locator('.ws-dashboard-overlay #dashboard-agents button', { hasText: "Clear filter" });
+      await clearFilterBtn.waitFor({ state: "visible" });
+      await clearFilterBtn.click();
+      await folderChip.waitFor({ state: "hidden" });
+    }
 
     // 3. P1-3 regression: clicking Quick Shell jump for an already-ended ephemeral agent must NOT create a stray shell!
     await page.locator('.ws-dashboard-overlay #dashboard-agents button[data-agent-view="list"]').click();

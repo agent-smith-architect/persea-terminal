@@ -770,6 +770,7 @@ export function renderLineageForestDOM(
           if (menu.hidden) return;
           menu.hidden = true;
           moreBtn.setAttribute("aria-expanded", "false");
+          detachOutsideDismissIfNoneOpen();
           if (restoreFocus) moreBtn.focus({ preventScroll: true });
         };
         const addMenuItem = (label: string, onClick: () => void, titleText?: string): void => {
@@ -837,9 +838,24 @@ export function renderLineageForestDOM(
               other.previousElementSibling?.setAttribute("aria-expanded", "false");
             }
             if (opening) {
+              delete menu.dataset.drop;
               menu.hidden = false;
               moreBtn.setAttribute("aria-expanded", "true");
+              const clipEl = wrapper.closest<HTMLElement>(".ws-dashboard-overlay__sheet");
+              const clipRect = clipEl?.getBoundingClientRect();
+              const clipTop = clipRect ? clipRect.top : 0;
+              const clipBottom = clipRect ? clipRect.bottom : (doc.defaultView?.innerHeight ?? 0);
+              if (clipBottom > clipTop) {
+                const menuRect = menu.getBoundingClientRect();
+                const btnRect = moreBtn.getBoundingClientRect();
+                if (menuRect.bottom > clipBottom - 4 && (btnRect.top - clipTop) > (clipBottom - btnRect.bottom)) {
+                  menu.dataset.drop = "up";
+                }
+              }
+              attachOutsideDismiss();
               menu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+            } else {
+              detachOutsideDismissIfNoneOpen();
             }
           });
           menu.addEventListener("keydown", (ev) => {
@@ -881,13 +897,42 @@ export function renderLineageForestDOM(
     ul.append(li);
   }
 
-  wrapper.addEventListener("click", (ev) => {
-    const target = ev.target instanceof Element ? ev.target : null;
-    if (target?.closest(".lineage-more-wrap")) return;
+  let outsidePointerListener: ((ev: Event) => void) | undefined;
+  const closeAllMenus = (): void => {
     for (const openMenu of wrapper.querySelectorAll<HTMLElement>(".lineage-more-menu:not([hidden])")) {
       openMenu.hidden = true;
       openMenu.previousElementSibling?.setAttribute("aria-expanded", "false");
     }
+    if (outsidePointerListener) {
+      doc.removeEventListener("pointerdown", outsidePointerListener, true);
+      outsidePointerListener = undefined;
+    }
+  };
+  const detachOutsideDismissIfNoneOpen = (): void => {
+    if (!outsidePointerListener) return;
+    if (!wrapper.querySelector(".lineage-more-menu:not([hidden])")) {
+      doc.removeEventListener("pointerdown", outsidePointerListener, true);
+      outsidePointerListener = undefined;
+    }
+  };
+  const attachOutsideDismiss = (): void => {
+    if (outsidePointerListener) return;
+    outsidePointerListener = (ev: Event) => {
+      if (!wrapper.isConnected) {
+        closeAllMenus();
+        return;
+      }
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (target?.closest(".lineage-more-wrap")) return;
+      closeAllMenus();
+    };
+    doc.addEventListener("pointerdown", outsidePointerListener, true);
+  };
+
+  wrapper.addEventListener("click", (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target?.closest(".lineage-more-wrap")) return;
+    closeAllMenus();
   });
 
   wrapper.append(ul);

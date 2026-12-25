@@ -33,6 +33,7 @@ const defaultPrefs: AgentPreferences = Object.freeze({
   defaultDashboardToAgents: true,
   showSubagents: false,
   browserNotifications: false,
+  compactCodexCalls: true,
   disabledProviders: Object.freeze([]),
   forkCommandPrefix: Object.freeze({}),
   launchCommand: Object.freeze({}),
