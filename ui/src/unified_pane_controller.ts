@@ -1094,7 +1094,7 @@ export class UnifiedPaneController {
     }
     this.lastPanePath = panePath;
     this.lastPanePathLossy = Boolean(panePath && panePathLossy);
-    this.page.setPanePath(panePath);
+    this.page.setPanePath(panePathLossy ? undefined : panePath);
     return true;
   }
 
@@ -1264,6 +1264,10 @@ export class UnifiedPaneController {
 
       this.currentIdentity = prepared.identity;
       this.identityVerified = true;
+      this.panePathRefreshAbort?.abort();
+      this.panePathRefreshAbort = undefined;
+      this.lastPanePath = prepared.session.panePath;
+      this.lastPanePathLossy = Boolean(prepared.session.panePathLossy);
       this.currentSource = null;
       crossedPointOfNoReturn = true;
       this.observeSessionSwitch("identity_replaced");

@@ -740,6 +740,9 @@ body[data-ws-theme="rose-pine-dawn"] .dashboard,
   background: transparent; color: var(--dashboard-muted); font-size: .72rem;
   padding: 1px 6px; line-height: 1.4; cursor: pointer; white-space: nowrap;
 }
+@media (pointer: coarse) {
+  .dashboard button.agent-card__path-btn { min-height: 44px; padding: 4px 10px; }
+}
 .dashboard button.agent-card__path-btn:hover:not(:disabled) { color: var(--dashboard-fg); border-color: var(--dashboard-accent); }
 .dashboard button.agent-card__path-btn:disabled { opacity: .45; cursor: not-allowed; }
 .dashboard button.agent-card__path-btn[data-feedback="ok"] { color: var(--agent-working-fg); border-color: var(--agent-working-fg); }

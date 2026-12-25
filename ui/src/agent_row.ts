@@ -1149,6 +1149,11 @@ export function createPastAgentRow(
     } else {
       syncLineageActionButton(lineageBtn, undefined, undefined, doc);
     }
+    if (lineageBtn && !lineageBtn.hidden) {
+      root.dataset.hasLineageAction = "true";
+    } else {
+      delete root.dataset.hasLineageAction;
+    }
     if (record.launchCwd) {
       const pastDirTail = compactDirectoryTail(record.launchCwd, 2);
       if (pastDirTail) {

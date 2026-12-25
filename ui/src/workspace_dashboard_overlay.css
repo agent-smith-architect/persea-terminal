@@ -183,7 +183,30 @@
   white-space: nowrap;
 }
 
+@container (min-width: 30.0625rem) {
+  .dashboard--overlay .session-open:empty {
+    display: block;
+    inline-size: calc(6.75rem + 5.75rem + 0.3rem);
+    visibility: hidden;
+    pointer-events: none;
+  }
+}
+
 @container (max-width: 30rem) {
+  .dashboard--overlay .session-row > .session-identity {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .dashboard--overlay .session-open {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: end;
+    flex-wrap: wrap;
+    padding-top: 0.2rem;
+  }
+  .dashboard--overlay .session-unified-status {
+    grid-row: 4;
+  }
   .dashboard--overlay .session-overlay-ws-btn {
     flex: 0 1 auto;
     width: auto;

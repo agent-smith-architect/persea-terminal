@@ -612,7 +612,7 @@ export class TerminalReaderSplit {
       ? (this.compactState
         ? "Compact view is paused while a full-screen program is active"
         : "Compact view is unavailable while a full-screen program is active")
-      : "Collapse verbose tool call arguments in reader";
+      : "Collapse finished Codex context-mode.ctx_execute tool call arguments in reader";
     if (this.compactState) {
       this.panel.dataset.compact = inAltScreen ? "suspended" : "true";
       this.compactBtn.setAttribute("aria-pressed", "true");
@@ -846,7 +846,9 @@ export class TerminalReaderSplit {
     letterSpacing: string;
     gridWidthPx: string;
   }> {
-    const held = this.isCompactActive() && !state.explicitFontSize ? this.preSplitFont : undefined;
+    const held = this.isCompactActive() && this.orientation === "top" && !state.explicitFontSize
+      ? this.preSplitFont
+      : undefined;
     if (!held) {
       return {
         fontSizePx: state.fontSizePx,
