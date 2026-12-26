@@ -41,7 +41,7 @@ import {
   starIcon,
   workspaceFolderIcon,
 } from "./workspace_icons";
-import type { AgentInsertTarget } from "./agent_row";
+import { describeAgentRefInsertFailure, isAgentRefInsertOk, type AgentInsertTarget, type AgentRefInsertResult } from "./agent_row";
 import {
   createAgentEditForm,
   type AgentEditDraft,
@@ -727,7 +727,7 @@ export type DashboardHost =
       onAddSessionPane: (session: DashboardSession) => boolean;
       activeRealm?: () => string | undefined;
       getInsertTarget?: () => AgentInsertTarget | undefined;
-      onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
+      onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => AgentRefInsertResult;
       onStageForkCommand?: (command: string, targetRealm?: string) => Promise<"staged" | "unavailable" | "failed">;
       onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) => Promise<boolean>;
       onLaunchEphemeralAgent?: (req: EphemeralAgentLaunchRequest) => Promise<EphemeralAgentLaunchOutcome>;
@@ -4373,15 +4373,17 @@ export class Dashboard {
           );
           const handle = session.agent?.handle;
           if (!handle) {
-            const ok = this.host.onInsertReference(fallback, session, undefined, expectedScope);
-            flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", ok, btn);
+            const outcome = this.host.onInsertReference(fallback, session, undefined, expectedScope);
+            const ok = isAgentRefInsertOk(outcome);
+            flashRefFeedback(ok ? "Inserted" : describeAgentRefInsertFailure(outcome, "Select an active Control pane"), ok, btn);
             return;
           }
           let allowCrossRealm = false;
           if (crossRealm) {
             if (!capturedTarget?.source) {
-              const ok = this.host.onInsertReference(fallback, session, undefined, expectedScope);
-              flashRefFeedback(ok ? "Cross-realm file skipped — inserted handle" : "Select an active Control pane", ok, btn);
+              const outcome = this.host.onInsertReference(fallback, session, undefined, expectedScope);
+              const ok = isAgentRefInsertOk(outcome);
+              flashRefFeedback(ok ? "Cross-realm file skipped — inserted handle" : describeAgentRefInsertFailure(outcome, "Select an active Control pane"), ok, btn);
               return;
             }
             if (typeof window !== "undefined" && typeof window.confirm === "function") {
@@ -4404,13 +4406,15 @@ export class Dashboard {
             btn.removeAttribute("aria-disabled");
             if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
             if (res.ok) {
-              const ok = this.host.onInsertReference(res.text, session, undefined, expectedScope);
-              flashRefFeedback(ok ? (res.fileStaged ? "Inserted" : "Inserted handle") : "Target pane changed — insertion cancelled", ok, btn);
+              const outcome = this.host.onInsertReference(res.text, session, undefined, expectedScope);
+              const ok = isAgentRefInsertOk(outcome);
+              flashRefFeedback(ok ? (res.fileStaged ? "Inserted" : "Inserted handle") : describeAgentRefInsertFailure(outcome), ok, btn);
             } else if (res.kind === "not_found" || res.kind === "forbidden" || res.kind === "cross_realm_confirmation_required") {
               flashRefFeedback(res.message, false, btn);
             } else {
-              const ok = this.host.onInsertReference(fallback, session, undefined, expectedScope);
-              flashRefFeedback(ok ? "Inserted handle" : "Target pane changed — insertion cancelled", ok, btn);
+              const outcome = this.host.onInsertReference(fallback, session, undefined, expectedScope);
+              const ok = isAgentRefInsertOk(outcome);
+              flashRefFeedback(ok ? "Inserted handle" : describeAgentRefInsertFailure(outcome), ok, btn);
             }
           });
         },
@@ -8140,15 +8144,17 @@ export class Dashboard {
     const crossRealm = Boolean(destRealm && sourceRealm && destRealm !== sourceRealm);
     const resolvedFallback = fallbackText(crossRealm);
     if (!handle) {
-      const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
-      report(ok ? "ok" : "err", ok ? "Inserted reference" : "Select an active Control pane");
+      const outcome = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+      const ok = isAgentRefInsertOk(outcome);
+      report(ok ? "ok" : "err", ok ? "Inserted reference" : describeAgentRefInsertFailure(outcome, "Select an active Control pane"));
       return;
     }
     let allowCrossRealm = false;
     if (crossRealm) {
       if (!capturedTarget?.source) {
-        const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
-        report(ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : "Select an active Control pane");
+        const outcome = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+        const ok = isAgentRefInsertOk(outcome);
+        report(ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : describeAgentRefInsertFailure(outcome, "Select an active Control pane"));
         return;
       }
       if (typeof window !== "undefined" && typeof window.confirm === "function") {
@@ -8173,9 +8179,9 @@ export class Dashboard {
       btn.removeAttribute("aria-disabled");
       if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
       if (res.ok) {
-        const ok = this.host.onInsertReference(res.text, liveSession, undefined, expectedScope);
-        if (!ok) {
-          report("err", "Target pane changed — insertion cancelled");
+        const outcome = this.host.onInsertReference(res.text, liveSession, undefined, expectedScope);
+        if (!isAgentRefInsertOk(outcome)) {
+          report("err", describeAgentRefInsertFailure(outcome));
           return;
         }
         report(
@@ -8185,8 +8191,9 @@ export class Dashboard {
       } else if (res.kind === "not_found" || res.kind === "forbidden" || res.kind === "cross_realm_confirmation_required") {
         report("err", res.message);
       } else {
-        const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
-        report(ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : "Target pane changed — insertion cancelled");
+        const outcome = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+        const ok = isAgentRefInsertOk(outcome);
+        report(ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : describeAgentRefInsertFailure(outcome));
       }
     });
   }

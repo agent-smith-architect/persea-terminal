@@ -22,7 +22,25 @@ import {
 import { compactDirectoryTail, compactRelativeAge, type AgentGroupableItem, type AgentWorkspaceGroup } from "./agent_groups";
 import { isApplePlatform } from "./terminal_links_ui";
 import type { DashboardSession } from "./dashboard";
+import type { ReviewComposerStageResult } from "./file_review_notes";
 import { checkIcon, continuationIcon, copyIcon, editIcon, forkIcon, insertIcon, moonIcon, moreDotsIcon, spawnIcon, workspaceFolderIcon } from "./workspace_icons";
+
+export type AgentRefInsertResult = boolean | ReviewComposerStageResult | "target_changed";
+
+export function isAgentRefInsertOk(result: AgentRefInsertResult | undefined): boolean {
+  return result === true || result === "staged_durable" || result === "staged_ephemeral";
+}
+
+export function describeAgentRefInsertFailure(
+  result: AgentRefInsertResult | undefined,
+  fallback = "Target pane changed — insertion cancelled",
+): string {
+  if (result === "recovery_pending") return "Finish composer draft recovery in the terminal first";
+  if (result === "too_large") return "Composer text limit reached";
+  if (result === "target_changed") return "Target pane changed — insertion cancelled";
+  if (result === "unavailable") return "Target terminal is unavailable";
+  return fallback;
+}
 
 export type AgentPaneState = "live" | "sleeping" | "waking";
 
@@ -58,7 +76,7 @@ export type AgentInsertTarget = Readonly<{
 
 export type AgentRowCallbacks = Readonly<{
   onActivate: (session: DashboardSession, event: MouseEvent) => void;
-  onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => boolean;
+  onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
   onEdit?: (session: DashboardSession, trigger: HTMLButtonElement) => void;
   onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
@@ -370,15 +388,27 @@ export function createAgentRow(
     const crossRealm = destRealm !== capturedSession.realm;
     const fallbackText = formatAgentHandoffBlock(capturedSession, model.workspaceNames, { crossRealm, omitCwd: crossRealm });
     if (!handle) {
-      const ok = callbacks.onInsertRef(fallbackText, capturedSession, expectedScope);
-      flashButton(insertBtn, "insert", ok ? "ok" : "err", ok ? "Inserted reference into Composer" : (model.insertDisabledTitle ?? "Could not insert reference"));
+      const outcome = callbacks.onInsertRef(fallbackText, capturedSession, expectedScope);
+      const ok = isAgentRefInsertOk(outcome);
+      flashButton(
+        insertBtn,
+        "insert",
+        ok ? "ok" : "err",
+        ok ? "Inserted reference into Composer" : describeAgentRefInsertFailure(outcome, model.insertDisabledTitle ?? "Could not insert reference"),
+      );
       return;
     }
     let allowCrossRealm = false;
     if (crossRealm) {
       if (!capturedTarget?.source) {
-        const ok = callbacks.onInsertRef(fallbackText, capturedSession, expectedScope);
-        flashButton(insertBtn, "insert", ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : "Could not insert reference");
+        const outcome = callbacks.onInsertRef(fallbackText, capturedSession, expectedScope);
+        const ok = isAgentRefInsertOk(outcome);
+        flashButton(
+          insertBtn,
+          "insert",
+          ok ? "degraded" : "err",
+          ok ? "Cross-realm file skipped — inserted handle only" : describeAgentRefInsertFailure(outcome, "Could not insert reference"),
+        );
         return;
       }
       if (typeof window !== "undefined" && typeof window.confirm === "function") {
@@ -400,9 +430,9 @@ export function createAgentRow(
       clearTimeout(pendingTimer);
       insertBusy = false;
       if (res.ok) {
-        const ok = callbacks.onInsertRef?.(res.text, capturedSession, expectedScope) ?? false;
-        if (!ok) {
-          flashButton(insertBtn, "insert", "err", "Target pane changed — insertion cancelled");
+        const outcome = callbacks.onInsertRef?.(res.text, capturedSession, expectedScope) ?? false;
+        if (!isAgentRefInsertOk(outcome)) {
+          flashButton(insertBtn, "insert", "err", describeAgentRefInsertFailure(outcome));
           return;
         }
         flashButton(
@@ -417,12 +447,13 @@ export function createAgentRow(
         flashButton(insertBtn, "insert", "err", res.message);
         return;
       }
-      const ok = callbacks.onInsertRef?.(fallbackText, capturedSession, expectedScope) ?? false;
+      const outcome = callbacks.onInsertRef?.(fallbackText, capturedSession, expectedScope) ?? false;
+      const ok = isAgentRefInsertOk(outcome);
       flashButton(
         insertBtn,
         "insert",
         ok ? "degraded" : "err",
-        ok ? "Ref file unavailable — inserted handle only" : "Target pane changed — insertion cancelled",
+        ok ? "Ref file unavailable — inserted handle only" : describeAgentRefInsertFailure(outcome),
       );
     });
   };
@@ -775,7 +806,7 @@ export type PastAgentRowModel = Readonly<{
 
 export type PastAgentRowCallbacks = Readonly<{
   onActivate?: (record: AgentRegistryRecord, event: MouseEvent) => void;
-  onInsertRef?: (text: string, record: AgentRegistryRecord, expectedScope?: string) => boolean;
+  onInsertRef?: (text: string, record: AgentRegistryRecord, expectedScope?: string) => AgentRefInsertResult;
   onEdit?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
   onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
@@ -936,8 +967,9 @@ export function createPastAgentRow(
     let allowCrossRealm = false;
     if (crossRealm) {
       if (!capturedTarget?.source) {
-        const ok = callbacks.onInsertRef(fallbackText, record, expectedScope);
-        flash(insertBtn, "insert", ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : "Could not insert reference");
+        const outcome = callbacks.onInsertRef(fallbackText, record, expectedScope);
+        const ok = isAgentRefInsertOk(outcome);
+        flash(insertBtn, "insert", ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : describeAgentRefInsertFailure(outcome, "Could not insert reference"));
         return;
       }
       if (typeof window !== "undefined" && typeof window.confirm === "function") {
@@ -959,9 +991,9 @@ export function createPastAgentRow(
       clearTimeout(pendingTimer);
       insertBusy = false;
       if (res.ok) {
-        const ok = callbacks.onInsertRef?.(res.text, record, expectedScope) ?? false;
-        if (!ok) {
-          flash(insertBtn, "insert", "err", "Target pane changed — insertion cancelled");
+        const outcome = callbacks.onInsertRef?.(res.text, record, expectedScope) ?? false;
+        if (!isAgentRefInsertOk(outcome)) {
+          flash(insertBtn, "insert", "err", describeAgentRefInsertFailure(outcome));
           return;
         }
         flash(
@@ -976,8 +1008,9 @@ export function createPastAgentRow(
         flash(insertBtn, "insert", "err", res.message);
         return;
       }
-      const ok = callbacks.onInsertRef?.(fallbackText, record, expectedScope) ?? false;
-      flash(insertBtn, "insert", ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : "Target pane changed — insertion cancelled");
+      const outcome = callbacks.onInsertRef?.(fallbackText, record, expectedScope) ?? false;
+      const ok = isAgentRefInsertOk(outcome);
+      flash(insertBtn, "insert", ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : describeAgentRefInsertFailure(outcome));
     });
   };
 

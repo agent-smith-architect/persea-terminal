@@ -15,7 +15,7 @@ import {
 } from "../src/quick_shell_client";
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
-import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs, suggestSessionName } from "../src/quick_shell_drawer";
+import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs, stagedPastAgentToast, suggestSessionName } from "../src/quick_shell_drawer";
 import { computeHorizontalGridLayout, computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -736,5 +736,17 @@ void (async () => {
   equal(sentBodies[0]?.source_agent, undefined, "source_alias_handle does not also send source_agent");
   equal(sentBodies[1]?.source_agent, "ag_live2345", "createEphemeralShell sends source_agent");
   equal(sentBodies[1]?.source_alias_handle, undefined, "source_agent does not also send source_alias_handle");
+
+  // Finding #10: Quick Shell staged past-agent toast matches actual Insert behavior.
+  equal(
+    stagedPastAgentToast(false),
+    "Command staged. Review, then Shift-click Insert to run, or Insert and press Enter.",
+    "desktop staged-command toast explains Shift-click Insert vs Insert + Enter",
+  );
+  equal(
+    stagedPastAgentToast(true),
+    "Command staged. Review, tap Insert, then press Enter.",
+    "coarse-pointer staged-command toast uses touch-friendly copy",
+  );
   console.log("quick shell client & prefs unit tests: PASS");
 })();

@@ -891,6 +891,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private sessionInventoryRequest?: Promise<void>;
   private sessionInventoryReadAfter = 0;
   private sessionSwitchPending = false;
+  private volatileConfirmDialog?: HTMLDialogElement;
   private readonly selectOverlay: HTMLElement;
   private readonly selectBody: HTMLElement;
   private readonly selectContextButton: HTMLButtonElement;
@@ -1043,7 +1044,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       dashboard.title = "Open the dashboard";
       dashboard.setAttribute("aria-label", "Open the dashboard");
       this.cleanupListeners.push(bindTapActivation(dashboard, (event) => {
-        if (event.isTrusted) window.location.assign("/");
+        if (!event.isTrusted) return;
+        this.guardStandaloneNavigation("Dashboard", () => { window.location.assign("/"); });
       }, () => undefined, () => !this.closed, () => this.keyInteractionGeneration));
       this.identityDashboardLink = dashboard;
       identityBar.append(dashboard);
@@ -1108,7 +1110,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (target.agent) params.set("agent", target.agent);
         else if (target.terminal) params.set("terminal", target.terminal);
         if (target.view) params.set("view", target.view);
-        window.location.assign(`/#${params.toString()}`);
+        this.navigateStandaloneUrl(`/#${params.toString()}`, "Agents");
       },
       workspaceNamesForSession: (session) => this.sessionSwitchHostCallbacks.workspaceNamesForSession?.(session) ?? [],
       destinationRealm: () => this.currentPaneRealm(),
@@ -1575,13 +1577,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           },
           onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
             const currentScope = this.currentInsertTarget()?.scope;
-            if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
-            const res = this.stageComposerText(text, {
+            if (!expectedScope || !currentScope || expectedScope !== currentScope) return "target_changed";
+            return this.stageComposerText(text, {
               focus: true,
               placement: "inline",
               beforeFocus: () => { this.agentsMenu?.close(false); },
             });
-            return res === "staged_durable" || res === "staged_ephemeral";
           },
           canInsertRef: () => Boolean(this.currentInsertTarget()),
           getDestinationRealm: () => this.currentPaneRealm(),
@@ -1603,7 +1604,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             this.applyAgentPatchedToInventory(record);
           },
           onOpenAllAgents: () => {
-            window.location.assign("/#section=agents");
+            this.navigateStandaloneUrl("/#section=agents", "Agents");
           },
           onBeforeOpen: () => {
             this.claimPopover("none");
@@ -1687,6 +1688,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The popover closes on a pointer landing outside the toolbar or on
     // Escape; it stays open across its own controls so zoom can be repeated.
     const onToolbarOutsidePointer = (event: PointerEvent) => {
+      if (this.volatileConfirmDialog?.open) return;
       const target = event.target as Node | null;
       if (this.agentsMenu?.isOpen() && !this.agentsMenu.containsTarget(target) && !this.agentsToolbarBtn?.contains(target)) {
         this.agentsMenu.close(false);
@@ -1698,6 +1700,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     };
     const onToolbarKeydown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      if (this.volatileConfirmDialog?.open) return;
       if (event.isTrusted && this.linkUI?.handleEscape()) {
         event.preventDefault();
         event.stopPropagation();
@@ -2040,12 +2043,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       isClosed: () => this.closed,
       getSyncState: () => this.readerSplitSyncState(),
       syncEviction: () => this.syncEvictionForInteractiveRead(),
-      onVisibilityChanged: (open) => {
+      onVisibilityChanged: (open, detail) => {
         if (!open) this.clearLinkInteractions();
         this.sheetReaderSplitTile?.setAttribute("aria-pressed", String(open));
         if (this.sheetReaderSplitTile) {
           const label = this.sheetReaderSplitTile.querySelector(".persea-unified-sheet__label");
           if (label) label.textContent = open ? "Close reader" : "Reader split";
+        }
+        if (!open && detail?.ownedFocus) {
+          const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
+          if (!coarse && !this.selectMode) {
+            this.focusTerminalPreservingKeyboard();
+          }
         }
         this.scheduleAutoFitFont();
       },
@@ -2179,6 +2188,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.addEventListener("selectionchange", onFrozenSelectionChange);
     const onFrozenSelectionEscape = (event: KeyboardEvent) => {
       if (!event.isTrusted || !this.selectMode || event.key !== "Escape") return;
+      if (this.volatileConfirmDialog?.open) return;
       if (!this.explainerPopover.hidden) return;
       event.preventDefault();
       event.stopPropagation();
@@ -2209,6 +2219,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         fetchPreview: (session, signal) => fetchSessionPreview(session, signal),
         theme: () => unifiedTheme(this.activeThemeID),
         sharedEditDrafts: this.sharedAgentEditDrafts,
+        navigateExternal: (url, label) => this.navigateStandaloneUrl(url, label),
         ...this.buildSwitcherHostCallbacks(),
       });
       this.cleanupListeners.push(() => switcher.dispose());
@@ -4071,17 +4082,141 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
   }
 
+  private volatileComposerContentKind(): "none" | "attachments" | "text" | "both" {
+    if (this.closed) return "none";
+    return this.composer?.volatileContentKind() ?? "none";
+  }
+
+  volatileComposerContentToken(): string {
+    if (this.closed) return "";
+    return this.composer?.volatileContentToken() ?? "";
+  }
+
+  confirmDiscardVolatileComposer(action: "switch" | "leave", targetLabel?: string): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    const kind = this.volatileComposerContentKind();
+    if (kind === "none") return Promise.resolve(true);
+    if (this.volatileConfirmDialog) return Promise.resolve(false);
+
+    const suffix = action === "switch"
+      ? (targetLabel ? `switch to ${targetLabel}` : "switch sessions")
+      : (targetLabel ? `leave for ${targetLabel}` : "leave this terminal");
+    const description = kind === "both"
+      ? `Composer has staged attachments and unsaved text (held in this tab only) that will be lost if you ${suffix}.`
+      : kind === "attachments"
+        ? `Composer has staged attachments that will be lost if you ${suffix}.`
+        : `Composer has unsaved text held in this tab only that will be lost if you ${suffix}.`;
+
+    const dialog = document.createElement("dialog");
+    dialog.className = "persea-unified-confirm-dialog";
+    const idPrefix = `persea-volatile-confirm-${(toolbarSerial += 1)}`;
+    const titleId = `${idPrefix}-title`;
+    const bodyId = `${idPrefix}-body`;
+    dialog.setAttribute("aria-labelledby", titleId);
+    dialog.setAttribute("aria-describedby", bodyId);
+
+    const heading = document.createElement("h2");
+    heading.id = titleId;
+    heading.className = "persea-unified-confirm-dialog__title";
+    heading.textContent = "Discard unsaved Composer content?";
+
+    const body = document.createElement("p");
+    body.id = bodyId;
+    body.className = "persea-unified-confirm-dialog__body";
+    body.textContent = description;
+
+    const form = document.createElement("form");
+    form.method = "dialog";
+    form.className = "persea-unified-confirm-dialog__actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "submit";
+    cancelBtn.value = "cancel";
+    cancelBtn.className = "persea-unified-confirm-dialog__btn persea-unified-confirm-dialog__btn--cancel";
+    cancelBtn.textContent = "Keep draft";
+    cancelBtn.autofocus = true;
+
+    const discardBtn = document.createElement("button");
+    discardBtn.type = "submit";
+    discardBtn.value = "discard";
+    discardBtn.className = "persea-unified-confirm-dialog__btn persea-unified-confirm-dialog__btn--discard";
+    discardBtn.textContent = action === "switch" ? "Discard & switch" : "Discard & leave";
+
+    form.append(cancelBtn, discardBtn);
+    dialog.append(heading, body, form);
+    this.shell.append(dialog);
+    this.volatileConfirmDialog = dialog;
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (confirmed: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.volatileConfirmDialog === dialog) this.volatileConfirmDialog = undefined;
+        dialog.returnValue = "";
+        dialog.remove();
+        resolve(confirmed);
+      };
+      dialog.addEventListener("close", () => {
+        finish(dialog.returnValue === "discard");
+      }, { once: true });
+      form.addEventListener("submit", (ev) => {
+        if (typeof dialog.showModal !== "function") {
+          ev.preventDefault();
+          const submitter = (ev as SubmitEvent).submitter;
+          const value = submitter instanceof HTMLButtonElement ? submitter.value : "";
+          finish(value === "discard");
+        }
+      });
+      if (typeof dialog.showModal === "function") {
+        try {
+          dialog.showModal();
+          cancelBtn.focus({ preventScroll: true });
+        } catch {
+          dialog.setAttribute("open", "");
+          cancelBtn.focus({ preventScroll: true });
+        }
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    });
+  }
+
+  private guardStandaloneNavigation(label: string | undefined, proceed: () => void): void {
+    if (this.closed) return;
+    if (this.volatileComposerContentKind() === "none") {
+      proceed();
+      return;
+    }
+    void this.confirmDiscardVolatileComposer("leave", label).then((confirmed) => {
+      if (confirmed && !this.closed) proceed();
+    });
+  }
+
+  private navigateStandaloneUrl(url: string, label?: string): void {
+    this.guardStandaloneNavigation(label, () => { window.location.assign(url); });
+  }
+
   private async selectSession(session: DashboardSession): Promise<void> {
     if (this.closed || !this.options.sessionSwitch) return;
+    const currentScope = this.options.sessionSwitch.currentDraftScope();
+    if (currentScope !== null && session.draftScope === currentScope) return;
     if (this.sessionSwitchPending) {
       this.identitySessionStatus.textContent = "Switching…";
       return;
+    }
+    let approvedVolatileToken = "";
+    const initialToken = this.volatileComposerContentToken();
+    if (initialToken !== "") {
+      const confirmed = await this.confirmDiscardVolatileComposer("switch", session.name);
+      if (!confirmed || this.closed || this.sessionSwitchPending) return;
+      approvedVolatileToken = initialToken;
     }
     this.sessionSwitchPending = true;
     this.identitySessionStatus.textContent = `Switching to ${session.name}…`;
     this.renderSheetState();
     try {
-      const result = await this.options.sessionSwitch.select(session);
+      const result = await this.options.sessionSwitch.select(session, approvedVolatileToken);
       if (this.closed) return;
       if (!result.ok) {
         this.identitySessionStatus.textContent = result.message;
@@ -6808,6 +6943,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   destroy(): void {
     if (this.closed) return;
+    if (this.volatileConfirmDialog) {
+      const dlg = this.volatileConfirmDialog;
+      this.volatileConfirmDialog = undefined;
+      try { dlg.close("cancel"); } catch { dlg.remove(); }
+    }
     this.formattedPreview?.close();
     this.retireInput(false);
 	this.settlePendingRefit();
@@ -9082,10 +9222,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(this.agentGroupOrderCb ? { agentGroupOrder: this.agentGroupOrderCb } : {}),
       getDestinationRealm: () => this.currentPaneRealm(),
       getInsertTarget: () => this.currentInsertTarget(),
-      onOpenAllAgents: () => {
-        this.setIdentityDetails(false);
-        if (callbacks.onOpenAllAgents) callbacks.onOpenAllAgents();
-        else window.location.assign("/#section=agents");
+      onOpenAllAgents: (query?: string) => {
+        if (callbacks.onOpenAllAgents) {
+          this.setIdentityDetails(false);
+          callbacks.onOpenAllAgents();
+        } else {
+          const url = query ? `/#section=agents&query=${encodeURIComponent(query)}` : "/#section=agents";
+          this.navigateStandaloneUrl(url, "Agents");
+        }
       },
       onAgentPatched: (record: AgentRegistryRecord) => {
         this.applyAgentPatchedToInventory(record);
@@ -9113,13 +9257,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           : {})),
       insertReference: (text: string, _session?: DashboardSession, expectedScope?: string) => {
         const currentScope = this.currentInsertTarget()?.scope;
-        if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
-        const res = this.stageComposerText(text, {
+        if (!expectedScope || !currentScope || expectedScope !== currentScope) return "target_changed";
+        return this.stageComposerText(text, {
           focus: true,
           placement: "inline",
           beforeFocus: () => { this.setIdentityDetails(false); },
         });
-        return res === "staged_durable" || res === "staged_ephemeral";
       },
     });
   }
@@ -9235,8 +9378,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   hasVolatileComposerContent(): boolean {
-    if (this.closed) return false;
-    return this.composer?.hasVolatileContent() === true;
+    return this.volatileComposerContentKind() !== "none";
   }
 
   captureSleepFrame(): SleepSnapshotFrame | undefined {

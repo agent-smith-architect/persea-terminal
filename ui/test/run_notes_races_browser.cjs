@@ -95,7 +95,7 @@ async function main() {
     assert.deepEqual(csp, [], `unexpected CSP violations: ${JSON.stringify(csp)}`);
     assert.deepEqual(errors, [], `unexpected browser errors: ${JSON.stringify(errors)}`);
     assert.deepEqual(result.failures, [], `notes race failures: ${JSON.stringify(result.failures)}`);
-    assert(result.passed.length === 73, `expected 73 race cases to pass, got ${result.passed.length}`);
+    assert(result.passed.length === 76, `expected 76 race cases to pass, got ${result.passed.length}`);
     console.log(`Notes race regression gate (${ENGINE}): PASS (${result.passed.length} cases)`);
   } finally {
     await browser.close();

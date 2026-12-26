@@ -2024,10 +2024,11 @@ export class WorkspacePage {
         onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
           const bridge = this.buildWorkspaceComposerBridge(() => undefined);
           const currentTargetId = bridge.getDefaultTargetId?.();
-          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
-          this.agentsMenu?.close(false);
-          const res = bridge.insertIntoComposer(text, expectedScope, { placement: "inline" });
-          return res === "staged_durable" || res === "staged_ephemeral";
+          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return "target_changed";
+          return bridge.insertIntoComposer(text, expectedScope, {
+            placement: "inline",
+            beforeFocus: () => { this.agentsMenu?.close(false); },
+          });
         },
         canInsertRef: () => Boolean(this.focusedInsertTarget()),
         insertDisabledTitle: () => "Focus a live control pane to insert",
@@ -3029,7 +3030,7 @@ export class WorkspacePage {
     }
   }
 
-  private activatePaneFromHeader(key: string): void {
+  private activatePaneFromHeader(key: string, beforeFocus?: () => void): void {
     if (!this.panes.has(key)) return;
     this.designated = key;
     this.pickerOverlayOpen = false;
@@ -3039,6 +3040,7 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderPanePicker();
     this.keepPaneVisible(key);
+    beforeFocus?.();
     const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
     this.focusPane(key, !coarse);
   }
@@ -3185,17 +3187,17 @@ export class WorkspacePage {
     return scopes;
   }
 
-  private focusSiblingByScope(incarnationKey: string): boolean {
+  private focusSiblingByScope(incarnationKey: string, beforeFocus?: () => void): boolean {
     for (const pane of this.panes.values()) {
       if (pane.identity?.incarnationKey === incarnationKey) {
-        this.activatePaneFromHeader(pane.cell.key);
+        this.activatePaneFromHeader(pane.cell.key, beforeFocus);
         return true;
       }
     }
     const snap = this.inventory.latest();
     for (const pane of this.panes.values()) {
       if (this.resolvedPaneScope(pane, snap) === incarnationKey) {
-        this.activatePaneFromHeader(pane.cell.key);
+        this.activatePaneFromHeader(pane.cell.key, beforeFocus);
         if (pane.cell.state().kind === "sleeping") {
           void this.wakePane(pane, incarnationKey);
         }
@@ -9115,7 +9117,7 @@ export class WorkspacePage {
         onEditActiveWorkspace: () => {
           if (!this.saving && !this.isScratch() && !this.editing) this.beginEditing();
         },
-        onFocusActiveSession: (session: DashboardSession) => this.focusSiblingByScope(session.draftScope),
+        onFocusActiveSession: (session: DashboardSession, beforeFocus?: () => void) => this.focusSiblingByScope(session.draftScope, beforeFocus),
         onAddSessionPane: (session: DashboardSession) => {
           const targetPane = this.activePaneForSplit();
           if (!targetPane || !this.canSplitPaneWithSession(targetPane, session, "row")) return false;
@@ -9127,10 +9129,11 @@ export class WorkspacePage {
           // incarnation target — never silently insert into a different pane or realm.
           const bridge = this.buildWorkspaceComposerBridge(() => undefined);
           const currentTargetId = bridge.getDefaultTargetId?.();
-          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
-          beforeFocus?.();
-          const res = bridge.insertIntoComposer(text, expectedScope, { placement: "inline" });
-          return res === "staged_durable" || res === "staged_ephemeral";
+          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return "target_changed";
+          return bridge.insertIntoComposer(text, expectedScope, {
+            placement: "inline",
+            ...(beforeFocus ? { beforeFocus } : {}),
+          });
         },
         onStageForkCommand: async (command: string, targetRealm?: string, beforeFocus?: () => void) => {
           const drawer = this.ensureQuickShellDrawer();

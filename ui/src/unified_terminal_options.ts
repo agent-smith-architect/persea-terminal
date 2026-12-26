@@ -135,7 +135,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
     currentDraftScope(): string | null;
     inventory(refresh: boolean, signal: AbortSignal, readAfter?: number): Promise<SessionSwitcherInventory>;
     blockedMessage(session: DashboardSession): string;
-    select(session: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>>;
+    select(session: DashboardSession, approvedVolatileToken?: string): Promise<Readonly<{ ok: boolean; message: string }>>;
     siblingLiveScopes?(): ReadonlySet<string>;
     focusSibling?(session: DashboardSession): void;
     canSplitSession?(session: DashboardSession, direction: "row" | "column"): boolean;

@@ -4380,26 +4380,47 @@ export class NotesDrawer {
 
   // --- Send to terminal Composer (realm-checked & incarnation-revalidated) ---
 
+  private resolveDefaultSendTargetId(): string | undefined {
+    const bridge = this.options.composerBridge;
+    if (!bridge) return undefined;
+    const targets = bridge.listTargets();
+    if (this.activeSendTargetId && targets.some((t) => t.id === this.activeSendTargetId)) {
+      return this.activeSendTargetId;
+    }
+    const defaultId = bridge.getDefaultTargetId?.();
+    if (defaultId && targets.some((t) => t.id === defaultId)) return defaultId;
+    return targets[0]?.id;
+  }
+
   private async sendPathToTerminal(targetId?: string): Promise<void> {
     if (this.viewMode !== "note") return;
     const tab = this.activeTab();
     if (!tab) return;
+    const bridge = this.options.composerBridge;
+    // Preserve an explicitly selected/captured destination ID strictly: if that
+    // terminal slept or disappeared while Send was open, reject rather than
+    // silently falling back to another pane.
+    const explicitTargetId = targetId ?? this.activeSendTargetId;
+    const capturedTargetId = explicitTargetId !== undefined ? explicitTargetId : this.resolveDefaultSendTargetId();
     this.closePopovers();
+    if (bridge && capturedTargetId && !bridge.listTargets().some((t) => t.id === capturedTargetId)) {
+      this.options.onToast?.("Target terminal changed or is unavailable.");
+      return;
+    }
     const saved = await this.flushActiveSave(true);
+    if (this.disposed) return;
     if (!saved || !tab.path) {
       this.options.onToast?.("Save the note before sending its path.");
       return;
     }
-    const bridge = this.options.composerBridge;
     if (!bridge) {
       await this.copyActivePath();
       return;
     }
     const targets = bridge.listTargets();
-    const resolvedId = targetId ?? this.activeSendTargetId ?? bridge.getDefaultTargetId?.() ?? targets[0]?.id;
-    const target = targets.find((t) => t.id === resolvedId);
+    const target = capturedTargetId ? targets.find((t) => t.id === capturedTargetId) : undefined;
     if (!target) {
-      this.options.onToast?.("No controllable terminal available.");
+      this.options.onToast?.(capturedTargetId ? "Target terminal changed or is unavailable." : "No controllable terminal available.");
       return;
     }
     if (target.realm !== tab.realm) {
@@ -4426,6 +4447,9 @@ export class NotesDrawer {
     if (this.viewMode !== "note") return;
     const tab = this.activeTab();
     if (!tab) return;
+    const bridge = this.options.composerBridge;
+    const explicitTargetId = targetId ?? this.activeSendTargetId;
+    const capturedTargetId = explicitTargetId !== undefined ? explicitTargetId : this.resolveDefaultSendTargetId();
     this.closePopovers();
     const rawText = this.notesDirForTab(tab)
       ? rewriteNoteAssetLinksToAbsolute(tab.content, this.notesDirForTab(tab)!)
@@ -4434,16 +4458,14 @@ export class NotesDrawer {
       this.options.onToast?.("Note exceeds 256 KiB text insert cap — use Insert path instead.");
       return;
     }
-    const bridge = this.options.composerBridge;
     if (!bridge) {
       this.options.onToast?.("No controllable terminal available.");
       return;
     }
     const targets = bridge.listTargets();
-    const resolvedId = targetId ?? this.activeSendTargetId ?? bridge.getDefaultTargetId?.() ?? targets[0]?.id;
-    const target = targets.find((t) => t.id === resolvedId);
+    const target = capturedTargetId ? targets.find((t) => t.id === capturedTargetId) : undefined;
     if (!target) {
-      this.options.onToast?.("No controllable terminal available.");
+      this.options.onToast?.(capturedTargetId ? "Target terminal changed or is unavailable." : "No controllable terminal available.");
       return;
     }
     const outcome = bridge.insertIntoComposer(rawText, target.id);
@@ -4525,6 +4547,7 @@ export class NotesDrawer {
     this.closePopovers();
     this.openPopover = which;
     if (which === "send") {
+      this.activeSendTargetId = undefined;
       this.renderSendMenu();
       this.sendPopover.hidden = false;
       this.sendBtn.setAttribute("aria-expanded", "true");
@@ -4553,6 +4576,7 @@ export class NotesDrawer {
       || this.overflowPopover.contains(active)
     );
     this.openPopover = "none";
+    if (prev === "send") this.activeSendTargetId = undefined;
     this.sendPopover.hidden = true;
     this.overflowPopover.hidden = true;
     this.sendBtn.setAttribute("aria-expanded", "false");
@@ -4842,20 +4866,20 @@ export class NotesDrawer {
     const tab = this.activeTab();
     const bridge = this.options.composerBridge;
     const targets = bridge ? bridge.listTargets() : [];
-    const defaultId = bridge?.getDefaultTargetId?.();
-    if (!this.activeSendTargetId || !targets.some((t) => t.id === this.activeSendTargetId)) {
-      this.activeSendTargetId = defaultId ?? targets[0]?.id;
+    if (this.activeSendTargetId && !targets.some((t) => t.id === this.activeSendTargetId)) {
+      this.activeSendTargetId = undefined;
     }
+    const selectedId = this.resolveDefaultSendTargetId();
 
     const primarySection = this.doc.createElement("div");
     primarySection.className = "persea-notes__menu-section";
     const insertPathBtn = this.makeBtn("Insert path into Composer", "Save and insert note path into terminal Composer", "persea-notes__btn persea-notes__menu-action persea-notes__btn--primary");
     insertPathBtn.disabled = !tab || !bridge || targets.length === 0;
-    insertPathBtn.addEventListener("click", () => { void this.sendPathToTerminal(); });
+    insertPathBtn.addEventListener("click", () => { void this.sendPathToTerminal(selectedId); });
 
     const insertTextBtn = this.makeBtn("Insert text into Composer", "Insert Markdown text into terminal Composer", "persea-notes__btn persea-notes__menu-action");
     insertTextBtn.disabled = !tab || !bridge || targets.length === 0;
-    insertTextBtn.addEventListener("click", () => { void this.sendTextToTerminal(); });
+    insertTextBtn.addEventListener("click", () => { void this.sendTextToTerminal(selectedId); });
 
     const copyPathBtn = this.makeBtn("Copy path", "Copy absolute path to clipboard", "persea-notes__btn persea-notes__menu-action");
     copyPathBtn.disabled = !tab;
@@ -4879,7 +4903,7 @@ export class NotesDrawer {
           "persea-notes__btn persea-notes__menu-action",
         );
         btn.dataset.menuKey = `target:${target.id}`;
-        btn.setAttribute("aria-pressed", String(target.id === this.activeSendTargetId));
+        btn.setAttribute("aria-pressed", String(target.id === selectedId));
         btn.addEventListener("click", () => {
           this.activeSendTargetId = target.id;
           this.renderSendMenu(`target:${target.id}`);

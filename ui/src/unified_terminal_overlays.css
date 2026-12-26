@@ -1171,7 +1171,11 @@
   cursor: pointer;
   touch-action: manipulation;
 }
-.persea-unified-identity__bar .persea-unified-identity__bar-btn[hidden] { display: none; }
+.persea-unified-identity__bar .persea-unified-identity__bar-btn[hidden],
+.persea-unified-terminal[data-theme] .persea-unified-toolbar a.persea-unified-identity__bar-btn[hidden],
+.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__bar-btn[hidden] {
+  display: none;
+}
 .persea-unified-identity__bar .persea-unified-identity__bar-btn:hover,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar a.persea-unified-identity__bar-btn:hover,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__bar-btn:hover {
@@ -1871,5 +1875,78 @@
     min-height: 44px;
     min-width: 44px;
     padding: 0.25rem 0.7rem;
+  }
+}
+
+/* Confirmation modal for discarding volatile Composer attachments or non-durable text. */
+dialog.persea-unified-confirm-dialog[open] {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  width: min(26rem, calc(100vw - 2rem));
+  max-width: calc(100vw - 2rem);
+  margin: auto;
+  padding: 1rem 1.1rem;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 35%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.65rem;
+  background: var(--persea-chrome-bg, #1b1e25);
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 400 0.86rem/1.45 system-ui, -apple-system, sans-serif;
+  box-shadow: 0 18px 42px rgb(0 0 0 / 48%);
+}
+dialog.persea-unified-confirm-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.persea-unified-confirm-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.persea-unified-confirm-dialog__title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.persea-unified-confirm-dialog__body {
+  margin: 0;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+}
+.persea-unified-confirm-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+.persea-unified-confirm-dialog__btn {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 0.35rem 0.85rem;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 36%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.45rem;
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 600 0.8rem/1.2 system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.persea-unified-confirm-dialog__btn:hover {
+  border-color: var(--persea-accent, #8fc7ff);
+}
+.persea-unified-confirm-dialog__btn--discard {
+  border-color: color-mix(in srgb, #f87171 65%, var(--persea-chrome-bg, #1b1e25));
+  background: color-mix(in srgb, #f87171 22%, var(--persea-chrome-bg, #1b1e25));
+}
+.persea-unified-confirm-dialog__btn:focus-visible {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .persea-unified-confirm-dialog__btn {
+    min-height: 44px;
+    padding: 0.45rem 1rem;
   }
 }

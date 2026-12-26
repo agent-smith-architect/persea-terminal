@@ -728,6 +728,9 @@ export class FileBrowserView {
   private mobileBarPressTarget?: FileBrowserView["mobileActionTarget"];
   private composerHasUnsavedText?: () => boolean;
   private composerShowAlert?: (msg: string) => void;
+  private composerShowLeavePrompt?: (proceed: () => void) => void;
+  private composerClearLeavePrompt?: (restoreFocus?: boolean) => boolean;
+  private composerDiscardActionLabel = "Cancel";
   private vvRect?: Readonly<{ top: number; left: number; width: number; height: number; kbInset: number }>;
   private vvFocusTimer?: ReturnType<typeof setTimeout>;
   private inlineMarkerTops = new Map<string, number>();
@@ -1292,31 +1295,13 @@ export class FileBrowserView {
     });
     reviewSheet.addEventListener("pointerup", (ev) => {
       if (sheetPressedOutside && isOutsideSheetPanel(ev)) {
-        if (this.composerHasUnsavedText?.()) {
-          // On iOS/Android, tapping outside a textarea is the reflex to hide the
-          // keyboard — keep the typed draft instead of silently destroying it.
-          const active = this.doc.activeElement;
-          if (active instanceof HTMLElement && reviewSheet.contains(active)) {
-            active.blur();
-          }
-          this.composerShowAlert?.("Draft kept \u2014 tap Cancel to discard.");
-        } else {
-          this.closeInlineDock();
-        }
+        this.requestDismissInlineDock();
       }
       sheetPressedOutside = false;
     });
     reviewSheet.addEventListener("cancel", (ev) => {
       ev.preventDefault();
-      if (this.composerHasUnsavedText?.()) {
-        const active = this.doc.activeElement;
-        if (active instanceof HTMLElement && reviewSheet.contains(active)) {
-          active.blur();
-        }
-        this.composerShowAlert?.("Draft kept \u2014 tap Cancel to discard.");
-        return;
-      }
-      this.closeInlineDock();
+      this.requestDismissInlineDock();
     });
     reviewSheet.addEventListener("close", () => {
       if (this.inlineDockHost === "sheet" && this.inlineDockMode !== "none") {
@@ -1325,6 +1310,9 @@ export class FileBrowserView {
         this.inlineDockThreadId = undefined;
         this.composerHasUnsavedText = undefined;
         this.composerShowAlert = undefined;
+        this.composerShowLeavePrompt = undefined;
+        this.composerClearLeavePrompt = undefined;
+        this.composerDiscardActionLabel = "Cancel";
         reviewSheet.replaceChildren();
         this.syncDynamicOverlayCSS();
       }
@@ -1435,8 +1423,9 @@ export class FileBrowserView {
         if (this.inlineDockMode !== "none") {
           event.preventDefault();
           event.stopPropagation();
-          this.closeInlineDock();
-          this.body.focus({ preventScroll: true });
+          if (this.requestDismissInlineDock()) {
+            this.body.focus({ preventScroll: true });
+          }
         } else if (this.reviewTrayOpen && this.doc.activeElement && this.reviewTray.contains(this.doc.activeElement)) {
           event.preventDefault();
           event.stopPropagation();
@@ -1672,7 +1661,21 @@ export class FileBrowserView {
    * discarded.
    */
   guardLeave(proceed: () => void): boolean {
-    return this.textEditor.requestClose(proceed);
+    if (!this.textEditor.requestClose(proceed)) return false;
+    return this.guardReviewDraft(proceed);
+  }
+
+  private guardReviewDraft(proceed: () => void): boolean {
+    if (this.inlineDockMode !== "none" && this.composerHasUnsavedText?.()) {
+      if (this.composerShowLeavePrompt) {
+        this.composerShowLeavePrompt(proceed);
+      } else {
+        const verb = this.inlineDockHost === "sheet" ? "tap" : "click";
+        this.composerShowAlert?.(`Draft kept \u2014 ${verb} ${this.composerDiscardActionLabel} to discard.`);
+      }
+      return false;
+    }
+    return true;
   }
 
   /** Moves keyboard focus to the file: its editor if open, else its preview. */
@@ -1684,13 +1687,16 @@ export class FileBrowserView {
   async open(target: FileLocation, navOpts?: OpenNavOptions): Promise<void> {
     if (this.disposed) return;
     const editing = this.textEditor.file;
-    if (editing) {
-      // The file being edited is already on screen, with what was typed.
-      if (target.path?.trim() === editing.path && target.realm === editing.realm) return;
-      if (!this.guardLeave(() => { void this.open(target, navOpts); })) {
-        if (this.realmSelect) this.realmSelect.value = this.activeRealm;
-        return;
-      }
+    const targetRealm = target.realm && this.realms.includes(target.realm)
+      ? target.realm
+      : (this.activeRealm || this.realms[0] || "");
+    const targetPath = target.path?.trim() ?? "";
+    if (editing && targetPath === editing.path && targetRealm === editing.realm) return;
+    // Always guard before open() reaches resetReviewState(), including same-file
+    // line jumps (e.g. notes.txt:2), so active review drafts are never discarded.
+    if (!this.guardLeave(() => { void this.open(target, navOpts); })) {
+      if (this.realmSelect) this.realmSelect.value = this.activeRealm;
+      return;
     }
     // Save outgoing realm's tree scroll offset ONCE against the actual rendered realm.
     if (!this.treePanel.hidden && this.treeRenderedRealm) {
@@ -2137,6 +2143,7 @@ export class FileBrowserView {
   private beginTextEdit(): void {
     const limit = this.activeStaged?.edit_max_bytes;
     if (!limit || !this.activeEditable || !this.activeFileSha256 || this.textEditor.file) return;
+    if (!this.guardReviewDraft(() => this.beginTextEdit())) return;
     this.closeFindBar(false);
     this.body.hidden = true;
     this.element.dataset.editing = "true";
@@ -3392,6 +3399,12 @@ export class FileBrowserView {
       this.syncViewToggleButton();
       return;
     }
+    if (this.activeFileKind === "markdown"
+      || this.activeFileKind === "csv"
+      || this.activeFileKind === "tsv"
+      || (this.activeFileKind === "json" && this.activePrettyJsonText !== undefined)) {
+      if (!this.guardReviewDraft(() => this.toggleViewMode())) return;
+    }
     if (this.activeFileKind === "markdown") {
       this.activeViewMode = this.activeViewMode === "rendered" ? "plain" : "rendered";
     } else if (this.activeFileKind === "csv" || this.activeFileKind === "tsv") {
@@ -3409,6 +3422,12 @@ export class FileBrowserView {
   }
 
   private syncViewToggleButton(): void {
+    if (this.activeFileKind === "markdown"
+      || this.activeFileKind === "csv"
+      || this.activeFileKind === "tsv"
+      || (this.activeFileKind === "json" && this.activePrettyJsonText !== undefined)) {
+      if (!this.guardReviewDraft(() => this.toggleViewMode())) return;
+    }
     if (this.activeFileKind === "markdown") {
       const rendered = this.activeViewMode === "rendered";
       this.viewToggleBtn.textContent = rendered ? "Raw" : "Rendered";
@@ -4029,12 +4048,38 @@ export class FileBrowserView {
     this.reviewSheet.replaceChildren();
   }
 
+  private requestDismissInlineDock(): boolean {
+    if (this.inlineDockMode === "none") return true;
+    if (this.composerClearLeavePrompt?.(true)) {
+      return false;
+    }
+    if (this.composerHasUnsavedText?.()) {
+      if (this.inlineDockHost === "sheet") {
+        // On iOS/Android, tapping outside or pressing Escape hides the
+        // software keyboard without silently destroying the typed draft.
+        const active = this.doc.activeElement;
+        if (active instanceof HTMLElement && this.reviewSheet.contains(active)) {
+          active.blur();
+        }
+        this.composerShowAlert?.(`Draft kept \u2014 tap ${this.composerDiscardActionLabel} to discard.`);
+      } else {
+        this.composerShowAlert?.(`Draft kept \u2014 click ${this.composerDiscardActionLabel} to discard.`);
+      }
+      return false;
+    }
+    this.closeInlineDock();
+    return true;
+  }
+
   private closeInlineDock(): void {
     this.inlineDockToken += 1;
     this.inlineDockMode = "none";
     this.inlineDockThreadId = undefined;
     this.composerHasUnsavedText = undefined;
     this.composerShowAlert = undefined;
+    this.composerShowLeavePrompt = undefined;
+    this.composerClearLeavePrompt = undefined;
+    this.composerDiscardActionLabel = "Cancel";
     this.inlineDock.hidden = true;
     this.inlineDock.replaceChildren();
     this.closeSheetModal();
@@ -4276,6 +4321,7 @@ export class FileBrowserView {
       const capturedTop = top;
       btn.addEventListener("click", (event) => {
         event.stopPropagation();
+        if (!this.guardReviewDraft(() => this.openInlineThreadCard(note.id, capturedTop))) return;
         this.openInlineThreadCard(note.id, capturedTop);
       });
       buttons.push(btn);
@@ -4375,6 +4421,7 @@ export class FileBrowserView {
     editingNote?: ReviewNote;
   }>): void {
     if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
+    if (!this.guardReviewDraft(() => this.openReviewComposer(opts))) return;
     this.hideSelectionPill();
     this.hideMobileSelectionBar();
 
@@ -4450,6 +4497,8 @@ export class FileBrowserView {
     );
 
     const dismissComposer = () => {
+      // Explicit Cancel / Back button is the operator's intentional discard.
+      this.composerHasUnsavedText = undefined;
       if (editing) {
         this.openInlineThreadCard(editing.id, anchorTopPx);
       } else {
@@ -4493,11 +4542,57 @@ export class FileBrowserView {
     const inlineErrEl = el("div", "persea-fb__inline-error", "", this.doc);
     inlineErrEl.setAttribute("role", "alert");
     inlineErrEl.hidden = true;
+
+    const leavePromptEl = el("div", "persea-fb__inline-leave-prompt", undefined, this.doc);
+    leavePromptEl.setAttribute("role", "group");
+    leavePromptEl.setAttribute("aria-label", "Unsaved review draft");
+    leavePromptEl.hidden = true;
+    const leavePromptMsg = el("span", "persea-fb__inline-leave-msg", "Unsaved review draft \u2014 discard and leave?", this.doc);
+    const leavePromptBtns = el("div", "persea-fb__inline-leave-btns", undefined, this.doc);
+    const leaveKeepBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn persea-fb__inline-leave-keep", "Keep editing", this.doc);
+    leaveKeepBtn.type = "button";
+    const leaveDiscardBtn = el("button", "persea-fb__btn persea-fb__btn--danger persea-fb__review-mini-btn persea-fb__inline-leave-discard", "Discard", this.doc);
+    leaveDiscardBtn.type = "button";
+    leavePromptBtns.append(leaveKeepBtn, leaveDiscardBtn);
+    leavePromptEl.append(leavePromptMsg, leavePromptBtns);
+
+    let pendingLeaveProceed: (() => void) | undefined;
+    const focusComposerEditor = (): void => {
+      if (inlineSuggestEnabled) suggestInput.focus({ preventScroll: !useSheet });
+      else commentInput.focus({ preventScroll: !useSheet });
+    };
+    const clearLeavePrompt = (restoreFocus = false): boolean => {
+      if (leavePromptEl.hidden && !pendingLeaveProceed) return false;
+      pendingLeaveProceed = undefined;
+      leavePromptEl.hidden = true;
+      if (restoreFocus) focusComposerEditor();
+      return true;
+    };
     const showInlineAlert = (msg: string) => {
+      clearLeavePrompt(false);
       inlineErrEl.textContent = msg;
       inlineErrEl.hidden = !msg;
     };
     this.composerShowAlert = showInlineAlert;
+    this.composerClearLeavePrompt = clearLeavePrompt;
+    this.composerDiscardActionLabel = editing ? "Back" : "Cancel";
+    this.composerShowLeavePrompt = (proceed: () => void) => {
+      pendingLeaveProceed = proceed;
+      inlineErrEl.hidden = true;
+      inlineErrEl.textContent = "";
+      leavePromptEl.hidden = false;
+      if (!useSheet) card.scrollIntoView?.({ block: "nearest" });
+      leaveKeepBtn.focus({ preventScroll: true });
+    };
+    leaveKeepBtn.addEventListener("click", () => {
+      clearLeavePrompt(true);
+    });
+    leaveDiscardBtn.addEventListener("click", () => {
+      const proceed = pendingLeaveProceed;
+      pendingLeaveProceed = undefined;
+      this.closeInlineDock();
+      proceed?.();
+    });
 
     // Compact location + quoted snippet strip
     const targetStrip = el("div", "persea-fb__review-target", undefined, this.doc);
@@ -4634,7 +4729,7 @@ export class FileBrowserView {
     const initialCommentVal = editing ? editing.comment : "";
     const initialSuggestVal = editing && editing.suggestion !== undefined ? editing.suggestion : origText;
     this.composerHasUnsavedText = () => {
-      if (commentInput.value !== initialCommentVal && commentInput.value.trim() !== "") return true;
+      if (commentInput.value !== initialCommentVal && (Boolean(editing) || commentInput.value.trim() !== "")) return true;
       if (inlineSuggestEnabled && (inlineDeletePassage || suggestInput.value !== initialSuggestVal)) return true;
       return false;
     };
@@ -4737,13 +4832,13 @@ export class FileBrowserView {
       } else if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        this.closeInlineDock();
+        this.requestDismissInlineDock();
       }
     };
     commentInput.addEventListener("keydown", onKey);
     suggestInput.addEventListener("keydown", onKey);
 
-    bodyWrap.append(inlineErrEl, suggestWrap, commentInput, commentCounter);
+    bodyWrap.append(inlineErrEl, leavePromptEl, suggestWrap, commentInput, commentCounter);
     card.append(bodyWrap);
 
     if (!useSheet) {
@@ -4785,6 +4880,7 @@ export class FileBrowserView {
       this.closeInlineDock();
       return;
     }
+    if (!this.guardReviewDraft(() => this.openInlineThreadCard(threadId, anchorTopPx))) return;
     const viewNote = note ?? hostThreadToReviewNote(hostTh!);
     this.activeReviewNoteId = viewNote.id;
     applyCustomReviewHighlights(this.win, this, this.docContent, this.resolvedReviewAnchors, this.activeReviewNoteId);
@@ -4918,11 +5014,54 @@ export class FileBrowserView {
     const threadErrEl = el("div", "persea-fb__inline-error", "", this.doc);
     threadErrEl.setAttribute("role", "alert");
     threadErrEl.hidden = true;
+    const threadLeavePromptEl = el("div", "persea-fb__inline-leave-prompt", undefined, this.doc);
+    threadLeavePromptEl.setAttribute("role", "group");
+    threadLeavePromptEl.setAttribute("aria-label", "Unsaved reply draft");
+    threadLeavePromptEl.hidden = true;
+    const threadLeaveMsg = el("span", "persea-fb__inline-leave-msg", "Unsaved reply draft \u2014 discard and leave?", this.doc);
+    const threadLeaveBtns = el("div", "persea-fb__inline-leave-btns", undefined, this.doc);
+    const threadKeepBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn persea-fb__inline-leave-keep", "Keep editing", this.doc);
+    threadKeepBtn.type = "button";
+    const threadDiscardBtn = el("button", "persea-fb__btn persea-fb__btn--danger persea-fb__review-mini-btn persea-fb__inline-leave-discard", "Discard", this.doc);
+    threadDiscardBtn.type = "button";
+    threadLeaveBtns.append(threadKeepBtn, threadDiscardBtn);
+    threadLeavePromptEl.append(threadLeaveMsg, threadLeaveBtns);
+
+    let pendingThreadLeaveProceed: (() => void) | undefined;
+    let focusThreadReply: (() => void) | undefined;
+    const clearThreadLeavePrompt = (restoreFocus = false): boolean => {
+      if (threadLeavePromptEl.hidden && !pendingThreadLeaveProceed) return false;
+      pendingThreadLeaveProceed = undefined;
+      threadLeavePromptEl.hidden = true;
+      if (restoreFocus) focusThreadReply?.();
+      return true;
+    };
+    this.composerHasUnsavedText = undefined;
+    this.composerDiscardActionLabel = "\u00d7";
+    this.composerClearLeavePrompt = clearThreadLeavePrompt;
     this.composerShowAlert = (msg: string) => {
+      clearThreadLeavePrompt(false);
       threadErrEl.textContent = msg;
       threadErrEl.hidden = !msg;
     };
-    bodyWrap.append(threadErrEl, actions);
+    this.composerShowLeavePrompt = (proceed: () => void) => {
+      pendingThreadLeaveProceed = proceed;
+      threadErrEl.hidden = true;
+      threadErrEl.textContent = "";
+      threadLeavePromptEl.hidden = false;
+      if (!useSheet) card.scrollIntoView?.({ block: "nearest" });
+      threadKeepBtn.focus({ preventScroll: true });
+    };
+    threadKeepBtn.addEventListener("click", () => {
+      clearThreadLeavePrompt(true);
+    });
+    threadDiscardBtn.addEventListener("click", () => {
+      const proceed = pendingThreadLeaveProceed;
+      pendingThreadLeaveProceed = undefined;
+      this.closeInlineDock();
+      proceed?.();
+    });
+    bodyWrap.append(threadErrEl, threadLeavePromptEl, actions);
     card.append(bodyWrap);
 
     if (this.hostReviewEnabled && hostTh) {
@@ -4935,7 +5074,14 @@ export class FileBrowserView {
       const replySendBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-mini-btn", "Reply", this.doc);
       replySendBtn.type = "button";
       let replyOpId = newReviewOpId();
-      replyInput.addEventListener("input", () => { replyOpId = newReviewOpId(); });
+      focusThreadReply = () => { replyInput.focus({ preventScroll: !useSheet }); };
+      this.composerHasUnsavedText = () => replyInput.value.trim() !== "";
+      replyInput.addEventListener("input", () => {
+        replyOpId = newReviewOpId();
+        clearThreadLeavePrompt(false);
+        threadErrEl.hidden = true;
+        threadErrEl.textContent = "";
+      });
       const sendReply = async () => {
         const body = replyInput.value.trim();
         if (!body) return;
@@ -4958,7 +5104,7 @@ export class FileBrowserView {
         } else if (ev.key === "Escape") {
           ev.preventDefault();
           ev.stopPropagation();
-          this.closeInlineDock();
+          this.requestDismissInlineDock();
         }
       });
       replyRow.append(replyInput, replySendBtn);

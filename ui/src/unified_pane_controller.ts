@@ -512,7 +512,7 @@ export class UnifiedPaneController {
         currentDraftScope: () => this.currentIdentity.incarnationKey,
         inventory: (refresh: boolean, signal: AbortSignal, readAfter?: number) => this.sessionInventory(refresh, signal, readAfter),
         blockedMessage: (session: DashboardSession) => this.blockedSessionMessage(session),
-        select: (session: DashboardSession) => this.switchSession(session),
+        select: (session: DashboardSession, approvedVolatileToken?: string) => this.switchSession(session, approvedVolatileToken),
         ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
         ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
         ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
@@ -1301,7 +1301,10 @@ export class UnifiedPaneController {
     }
   }
 
-  private async switchSession(session: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>> {
+  private async switchSession(
+    session: DashboardSession,
+    approvedVolatileToken = "",
+  ): Promise<Readonly<{ ok: boolean; message: string }>> {
     if (this.disposed || this.options.capabilityMode !== "control") return Object.freeze({ ok: false, message: "Switch unavailable" });
     if (this.promotionPending) return Object.freeze({ ok: false, message: "Opening workspace…" });
     if (this.refitPending) return Object.freeze({ ok: false, message: "Width refit is still finishing" });
@@ -1344,8 +1347,34 @@ export class UnifiedPaneController {
         }
       }
       if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
-      const switchCsrf = await refreshCSRFToken(switchAbort.signal);
+      let switchCsrf = await refreshCSRFToken(switchAbort.signal);
       if (operation !== this.operationToken || this.disposed || switchAbort.signal.aborted) return Object.freeze({ ok: false, message: "Switch superseded" });
+
+      // Revalidate volatile Composer content immediately before committing so
+      // attachments or non-durable text added while adoption was pending are
+      // never silently discarded.
+      let confirmedToken = approvedVolatileToken;
+      let promptedPreCommit = false;
+      for (;;) {
+        const liveToken = this.page.volatileComposerContentToken();
+        if (!liveToken || liveToken === confirmedToken) break;
+        promptedPreCommit = true;
+        const confirmed = await this.page.confirmDiscardVolatileComposer("switch", session.name);
+        if (operation !== this.operationToken || this.disposed || switchAbort.signal.aborted) {
+          return Object.freeze({ ok: false, message: "Switch superseded" });
+        }
+        if (!confirmed) {
+          return Object.freeze({ ok: false, message: "Switch cancelled — Composer draft kept." });
+        }
+        confirmedToken = liveToken;
+        switchCsrf = await refreshCSRFToken(switchAbort.signal);
+        if (operation !== this.operationToken || this.disposed || switchAbort.signal.aborted) {
+          return Object.freeze({ ok: false, message: "Switch superseded" });
+        }
+      }
+      if (promptedPreCommit && this.page.volatileComposerContentToken() !== "" && this.page.volatileComposerContentToken() !== confirmedToken) {
+        return Object.freeze({ ok: false, message: "Switch cancelled — Composer draft kept." });
+      }
 
       const prepared = this.prepareSessionSwitch(session, switchAbort, switchCsrf);
       this.host.beforeSessionSwitch?.(session);
