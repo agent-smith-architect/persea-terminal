@@ -510,8 +510,9 @@ async function main(){
         await check("disconnect invalidates an already open row Paste action",async()=>{
           const beforeDisconnect=(await inputs()).length;
           await openTerminal();
+          const beforeAttachments=(await get("/__fixture/control")).attachments.length;
           const fresh=(await get("/api/inventory")).realms[0].servers[0].sessions[0];const imagePage=await newPage("stale-image");await imagePage.goto(`${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({handle:fresh.handles.control,mode:"control",history:"1000",name:fresh.name,draft_scope:fixture.draftScope,engine:"unified-dev",image_realm:"local"})}`);await imagePage.waitForSelector(".persea-unified-xterm .xterm-helper-textarea");
-          await until(async()=>(await get("/__fixture/control")).attachments.at(-1)?.mode==="CONTROL","image control granted");
+          await until(async()=>{const list=(await get("/__fixture/control")).attachments;return list.length>beforeAttachments&&list.at(-1)?.mode==="CONTROL";},"image control granted");
           await imagePage.locator(".persea-unified-toolbar-paste").click();
           await imageControl({delayReadMs:400});
           const staged=(await get("/__clipboard/control")).stages.length;await clipboard(imagePage).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();
