@@ -1495,13 +1495,15 @@ async function main() {
       await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__live').click();
       await control({ session: "ws01", writeLive: "BOUNDARY_BEFORE\rBOUNDARY_FINALIZED_OK\r\n" + Array.from({ length: 30 }, (_, i) => `PUSH_${i}`).join("\r\n") + "\r\n" });
       await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("PUSH_29"));
-      const finalizedFound = await page.evaluate(() => {
+      const finalizedFound = await page.evaluate(async () => {
         const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll');
         const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-        // Step upwards to scan the newly scrolled-off boundary region.
+        // Step upwards to scan the newly scrolled-off boundary region, yielding
+        // one animation frame per step for frame-batched Reader Split rendering.
         for (let top = maxTop; top >= 0; top -= Math.max(80, Math.floor(scroller.clientHeight * 0.6))) {
           scroller.scrollTop = top;
           scroller.dispatchEvent(new Event("scroll"));
+          await new Promise((r) => requestAnimationFrame(r));
           const text = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.textContent ?? "";
           if (text.includes("BOUNDARY_FINALIZED_OK") && !text.includes("BOUNDARY_BEFORE")) return true;
         }
