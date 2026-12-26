@@ -476,7 +476,7 @@ func TestCompletePaneReleaseInterruptsMaximumRotationBackoff(t *testing.T) {
 	}
 	effects.rotationAttempt = func(context.Context, string) error { attempts++; return nil }
 	effects.rotationStates[target.Session] = &unifiedRotationState{
-		key: target, armed: true, backoff: unifiedRotationRetryMaximum,
+		key: target, logicalArmed: true, backoff: unifiedRotationRetryMaximum,
 		nextAttempt: now.Add(unifiedRotationRetryMaximum),
 	}
 	effects.mu.Unlock()

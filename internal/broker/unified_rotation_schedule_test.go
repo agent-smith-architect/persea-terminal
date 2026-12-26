@@ -79,8 +79,58 @@ func TestUnifiedRotationTriggerThresholdEdgesAndPhysicalWinner(t *testing.T) {
 	if !reflect.DeepEqual(attempts, []string{"physical"}) {
 		t.Fatalf("attempts=%v want physical threshold winner", attempts)
 	}
-	if state := effects.rotationState("logical"); state != nil && state.armed {
+	if state := effects.rotationState("logical"); state != nil && state.armed() {
 		t.Fatalf("logical pane armed below exact HIGH edge: %+v", state)
+	}
+}
+
+func TestUnifiedRotationPressureDoesNotTransferBetweenPaneAndRealm(t *testing.T) {
+	for _, test := range []struct {
+		name                      string
+		logical, physical         int64
+		nextLogical, nextPhysical int64
+		want                      int
+	}{
+		// The pane rolled over. Other panes keep the realm in the band
+		// but the realm itself never crossed its high threshold.
+		{"small successor in busy realm", 75, 70, 12, 63, 1},
+		{"realm relieved with medium pane", 70, 75, 65, 59, 1},
+		{"physical pressure still armed at low edge", 12, 75, 12, 60, 2},
+		{"both armed and logical still elevated", 75, 75, 60, 59, 2},
+		{"both armed and physical still elevated", 75, 75, 12, 65, 2},
+		{"new realm pressure", 75, 65, 12, 75, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := &rotationScheduleClock{now: time.Unix(1_000, 0)}
+			old := rotationScheduleKey("target", 1)
+			next := rotationScheduleKey("target", 2)
+			pressure := map[unifiedjournal.PaneKey]unifiedRotationPressure{
+				old:  {logical: test.logical, logicalCap: 100, physical: test.physical, physicalCap: 100},
+				next: {logical: test.nextLogical, logicalCap: 100, physical: test.nextPhysical, physicalCap: 100},
+			}
+			var attempts []string
+			var outcomes []error
+			effects := newRotationScheduleEffects(clock, pressure, &attempts, &outcomes)
+			effects.active[old.Session] = old
+			effects.runRotationScheduler(context.Background())
+			effects.active[old.Session] = next
+			effects.runRotationScheduler(context.Background())
+			if len(attempts) != 1 {
+				t.Fatalf("want exactly one initial rotation, got %v", attempts)
+			}
+			clock.advance(unifiedRotationCadence)
+			effects.runRotationScheduler(context.Background())
+			if len(attempts) != test.want {
+				t.Fatalf("got %d rotations, want %d", len(attempts), test.want)
+			}
+			// A later genuine high must still re-arm a relieved session.
+			pressure[next] = unifiedRotationPressure{logical: 75, logicalCap: 100, physicalCap: 100}
+			clock.advance(unifiedRotationCadence)
+			effects.runRotationScheduler(context.Background())
+			if len(attempts) != test.want+1 {
+				t.Fatalf("missing subsequent high-pressure rotation: %v", attempts)
+			}
+		})
 	}
 }
 
@@ -125,7 +175,7 @@ func TestUnifiedRotationTriggerHysteresisAndSuccessOnlyCadence(t *testing.T) {
 	pressure[key] = unifiedRotationPressure{logical: 59, logicalCap: 100, physical: 1, physicalCap: 100}
 	effects.requestRotationEvaluation(key)
 	effects.runRotationScheduler(context.Background())
-	if state := effects.rotationState("target"); state != nil && state.armed {
+	if state := effects.rotationState("target"); state != nil && state.armed() {
 		t.Fatalf("state remained armed below LOW: %+v", state)
 	}
 }
@@ -151,7 +201,7 @@ func TestUnifiedRotationTriggerWakeLossFairnessAndPerPaneRetry(t *testing.T) {
 	if !reflect.DeepEqual(attempts, []string{"a"}) {
 		t.Fatalf("oldest/tie fairness attempts=%v", attempts)
 	}
-	if state := effects.rotationState("a"); state == nil || !state.armed || !state.lastSuccess.IsZero() {
+	if state := effects.rotationState("a"); state == nil || !state.armed() || !state.lastSuccess.IsZero() {
 		t.Fatalf("alternate-screen refusal consumed arm/cadence: %+v", state)
 	}
 
@@ -221,7 +271,7 @@ func TestUnifiedRotationTriggerBackoffCapsWithoutDisarming(t *testing.T) {
 	for index := 0; index < 12; index++ {
 		effects.runRotationScheduler(context.Background())
 		state := effects.rotationState("deferred")
-		if state == nil || !state.armed || !state.lastSuccess.IsZero() {
+		if state == nil || !state.armed() || !state.lastSuccess.IsZero() {
 			t.Fatalf("attempt %d consumed arm/cadence: %+v", index, state)
 		}
 		if state.backoff > unifiedRotationRetryMaximum {
@@ -332,7 +382,7 @@ func TestExplicitWidthRefitSuccessSharesRotationCadenceFloor(t *testing.T) {
 	var outcomes []error
 	effects := newRotationScheduleEffects(clock, pressure, &attempts, &outcomes)
 	effects.active[key.Session] = key
-	effects.rotationStates[key.Session] = &unifiedRotationState{key: key, armed: true}
+	effects.rotationStates[key.Session] = &unifiedRotationState{key: key, logicalArmed: true}
 
 	effects.recordExplicitRefitSuccess(key.Session, key)
 	for range 4 {
@@ -364,7 +414,7 @@ func TestGeometryOwnerReleaseWakesEligibilityOnlyForExactOwner(t *testing.T) {
 	effects := newRotationScheduleEffects(clock, pressure, &attempts, &outcomes)
 	effects.active[key.Session] = key
 	effects.rotationStates[key.Session] = &unifiedRotationState{
-		key: key, armed: true, backoff: unifiedRotationRetryMaximum,
+		key: key, logicalArmed: true, backoff: unifiedRotationRetryMaximum,
 		nextAttempt: clock.now.Add(unifiedRotationRetryMaximum),
 	}
 	runtime := &retentionTrialRuntime{
@@ -399,7 +449,7 @@ func TestEligibilityReleaseInterruptsMaximumBackoffWithoutBusyLoop(t *testing.T)
 	effects := newRotationScheduleEffects(clock, pressure, &attempts, &outcomes)
 	effects.active[key.Session] = key
 	effects.rotationStates[key.Session] = &unifiedRotationState{
-		key: key, armed: true, backoff: unifiedRotationRetryMaximum,
+		key: key, logicalArmed: true, backoff: unifiedRotationRetryMaximum,
 		nextAttempt: clock.now.Add(unifiedRotationRetryMaximum),
 	}
 
@@ -425,15 +475,15 @@ func TestRotationBackoffClearsBelowLowAndTracksSessionReplacement(t *testing.T) 
 	outcomes := []error{}
 	effects := newRotationScheduleEffects(clock, pressure, &attempts, &outcomes)
 	effects.active[oldKey.Session] = oldKey
-	effects.rotationStates[oldKey.Session] = &unifiedRotationState{key: oldKey, armed: true, backoff: unifiedRotationRetryMaximum}
+	effects.rotationStates[oldKey.Session] = &unifiedRotationState{key: oldKey, logicalArmed: true, backoff: unifiedRotationRetryMaximum}
 	effects.updateRotationPressure(unifiedRotationCandidate{session: oldKey.Session, key: oldKey}, unifiedRotationPressure{logical: 59, logicalCap: 100, physicalCap: 100}, clock.now)
-	if state := effects.rotationState(oldKey.Session); state.armed || state.backoff != 0 {
+	if state := effects.rotationState(oldKey.Session); state.armed() || state.backoff != 0 {
 		t.Fatalf("below-LOW state retained backoff: %+v", state)
 	}
 
 	effects.mu.Lock()
 	effects.active[newKey.Session] = newKey
-	effects.rotationStates[newKey.Session] = &unifiedRotationState{key: oldKey, armed: true, backoff: unifiedRotationRetryMaximum}
+	effects.rotationStates[newKey.Session] = &unifiedRotationState{key: oldKey, logicalArmed: true, backoff: unifiedRotationRetryMaximum}
 	effects.mu.Unlock()
 	effects.updateRotationPressure(unifiedRotationCandidate{session: newKey.Session, key: newKey}, unifiedRotationPressure{logical: 80, logicalCap: 100, physicalCap: 100}, clock.now)
 	if state := effects.rotationState(newKey.Session); state.key != newKey {
@@ -449,7 +499,7 @@ func TestUnitReapClearsRotationBackoff(t *testing.T) {
 	}
 	unit := &unifiedDevUnit{sessionID: "reaped", birth: unifiedDevCommand{}}
 	effects.units[unit.sessionID] = unit
-	effects.rotationStates[unit.sessionID] = &unifiedRotationState{armed: true, backoff: unifiedRotationRetryMaximum}
+	effects.rotationStates[unit.sessionID] = &unifiedRotationState{logicalArmed: true, backoff: unifiedRotationRetryMaximum}
 	effects.reapUnitOnce(unit)
 	if state := effects.rotationState(unit.sessionID); state != nil {
 		t.Fatalf("unit reap retained rotation backoff: %+v", state)

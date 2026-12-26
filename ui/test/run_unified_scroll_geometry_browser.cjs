@@ -1467,6 +1467,112 @@ async function checkLiveProjection() {
       check(syncs === 1 && readers === 1 && scans === 0,
         JSON.stringify({ text, syncs, readers, scans }));
     }
+    // Measure the real parser and render order. Put the previous projection
+    // four milliseconds before the decision regardless of CI scheduling.
+    const deferredRewrite = async (afterParse) => {
+      const decide = p.liveScrollDecision;
+      p.liveScrollDecision = function () {
+        p.liveScrollDecision = decide;
+        p.lastLiveSyncAt = performance.now() - 4;
+        return decide.call(this);
+      };
+      let queued = false;
+      const parsed = p.terminal.onWriteParsed(() => {
+        queued = p.liveScrollFrame !== undefined;
+        afterParse?.();
+      });
+      try {
+        await h.live("\rprogress");
+        check(queued, "rewrite did not enter the deferred LIVE path");
+      } finally {
+        parsed.dispose();
+        p.liveScrollDecision = decide;
+      }
+    };
+    syncs = readers = 0;
+    await deferredRewrite();
+    check(syncs === 1 && readers === 1, JSON.stringify({ deferred: true, syncs, readers }));
+
+    // Title frames must still reach xterm and advance resume and flow control.
+    // A mixed or fragmented write cannot be classified as metadata alone.
+    const titles = [];
+    const titleEvents = p.terminal.onTitleChange(title => titles.push(title));
+    const origScheduleSearchRefresh = p.scheduleSearchRefresh;
+    let searchRescans = 0;
+    p.scheduleSearchRefresh = function (...args) {
+      searchRescans++;
+      return origScheduleSearchRefresh.apply(this, args);
+    };
+    try {
+      p.searchInput.value = "MIXED";
+      p.openSearch();
+      await h.settleAndState();
+      const version = p.terminalBufferVersion;
+      const { source, epoch, cut } = p.prepared;
+      p.resumePoint = { stream: "title-test", seq: 1, offset: 100, generation: p.generation };
+      syncs = readers = searchRescans = 0;
+      let seq = 1, offset = 100;
+      const acknowledgments = [];
+      for (const text of ["\x1b]0;⠋ working\x07", "\x1b]2;⠙ working\x1b\\"]) {
+        const data = new TextEncoder().encode(text);
+        seq++;
+        offset += data.length;
+        p.receiveDecoded(p.generation, { version: 1, source, epoch, type: "LIVE", cut, data, position: { seq, offset } });
+        p.afterConsumed(p.generation, () => acknowledgments.push([titles.length, p.resumePoint?.seq, p.resumePoint?.offset]));
+        await h.settleAndState();
+        check(acknowledgments.length === seq - 1 && acknowledgments.at(-1).join() === [seq - 1, seq, offset].join(),
+          "title flow ACK preceded parse/resume or was lost: " + JSON.stringify(acknowledgments));
+      }
+      check(titles.join("/") === "⠋ working/⠙ working", "xterm lost title updates");
+      check(searchRescans === 0 && p.searchRefreshTimer === undefined,
+        "title-only render triggered a search rescan: " + JSON.stringify({ searchRescans, timer: p.searchRefreshTimer !== undefined }));
+      check(syncs === 0 && readers === 0 && p.terminalBufferVersion === version,
+        JSON.stringify({ titles, syncs, readers, version, after: p.terminalBufferVersion }));
+      syncs = readers = 0;
+      await h.live("\x1b]2;mixed\x07\rMIXED\x1b]0;end\x07");
+      check(syncs === 1 && readers === 1 && p.host.textContent.includes("MIXED"), "mixed OSC write lost its projection");
+      await h.live("\x1b]2;frag");
+      await h.live("ment\x1b\\\rSPLIT");
+      check(titles.at(-1) === "fragment" && p.host.textContent.includes("SPLIT"), "split OSC damaged the stream");
+    } finally {
+      p.scheduleSearchRefresh = origScheduleSearchRefresh;
+      p.closeSearch(false);
+      titleEvents.dispose();
+    }
+
+    p.scrollToSearchMatch({ firstRow: 65 });
+    await h.settleAndState();
+    const beforeJump = p.viewport.scrollTop;
+    let target;
+    await deferredRewrite(() => {
+      p.scrollToSearchMatch({ firstRow: 36 });
+      target = p.viewport.scrollTop;
+    });
+    check(target > 0 && target < beforeJump - p.cellHeightPixels && p.viewport.scrollTop === target,
+      JSON.stringify({ beforeJump, target, afterLive: p.viewport.scrollTop }));
+
+    p.scrollToBottom();
+    await h.settleAndState();
+    const tail = p.viewport.scrollTop;
+    const bounds = p.viewport.getBoundingClientRect();
+    const x = p.renderedScreen().getBoundingClientRect().left + p.cellWidthPixels * 3;
+    check(p.scrollBottomButton.hidden && p.followingTail, "drag must start at the tail");
+    p.historyBackdrop.element.dispatchEvent(new MouseEvent("mousedown", {
+      clientX: x, clientY: bounds.top + 40, buttons: 1, bubbles: true,
+    }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: bounds.top - 32, buttons: 1 }));
+    for (let i = 0; i < 10; i++) await new Promise(requestAnimationFrame);
+    check(p.historyDrag?.active && p.terminal.hasSelection() && !p.followingTail
+      && tail - p.viewport.scrollTop >= Math.max(120, p.cellHeightPixels * 6) && !p.scrollBottomButton.hidden,
+      JSON.stringify({ drag: p.historyDrag?.active, tail, top: p.viewport.scrollTop, hidden: p.scrollBottomButton.hidden }));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    p.terminal.clearSelection();
+    p.scrollToBottom();
+    await h.settleAndState();
+    p.terminal.scrollLines(-12);
+    check(!p.followingTail && !p.scrollBottomButton.hidden, "xterm scroll lost return-to-live button");
+    p.scrollToBottom();
+    await h.settleAndState();
     // Enter DEC 2026 outside the page's LIVE callback, so only the queued
     // reconcile can mark the unfinished frame for projection on completion.
     await new Promise(resolve => p.terminal.write("\x1b[?2026h", resolve));
@@ -1537,8 +1643,53 @@ async function checkLiveProjection() {
   const boundary = reader.cellAtClientPoint(x, y, "boundary");
   check(link?.row === 2 && link.col === 6 && cell?.row === 2 && cell.col === 6 &&
     boundary?.row === 2 && boundary.col === 7, JSON.stringify({ link, cell, boundary }));
-  reader.setOpen(false);
   await h.setZoom(1);
+
+  // Pre-frame hidden eviction must sync eviction before independent Reader
+  // Copy (fresh state arg) AND before Reader syncNow() repaints cached rows.
+  const prevScrollback = p.terminal.options.scrollback;
+  p.terminal.options.scrollback = 120;
+  try {
+    const seed = [];
+    for (let i = 1; i <= 160; i++) seed.push(`EVICT-${String(i).padStart(4, "0")}`);
+    await h.live("\r\n" + seed.join("\r\n"));
+    const targetRow = 40;
+    const targetText = normal.getLine(targetRow).translateToString(true);
+    reader.scroller.scrollTop = Math.max(0, (targetRow - 2) * reader.lastCellHeight);
+    reader.syncNow();
+    const startOffset = reader.lastSyncState.evictionOffset;
+    reader.selection = {
+      anchorAbsRow: targetRow + startOffset,
+      anchorCol: 0,
+      focusAbsRow: targetRow + startOffset,
+      focusCol: targetText.length,
+    };
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    try {
+      h.pushLiveNoSettle(5, "EVICT-COPY");
+      await new Promise(resolve => p.afterConsumed(p.generation, resolve));
+      const copied = reader.extractSelectionRichCopy()?.plain?.trim();
+      check(copied === targetText, "pre-frame Reader copy drifted on hidden eviction: " + JSON.stringify({ copied, targetText }));
+
+      h.pushLiveNoSettle(5, "EVICT-SYNC");
+      await new Promise(resolve => p.afterConsumed(p.generation, resolve));
+      const expectedRow = targetRow - 10;
+      reader.scroller.scrollTop = Math.max(0, (expectedRow - 2) * reader.lastCellHeight);
+      reader.invalidate();
+      reader.syncNow();
+      const paintedEl = reader.backdrop.element.querySelector(`[data-row="${expectedRow}"]`);
+      const paintedText = paintedEl?.textContent?.trim();
+      const copiedAfter = reader.extractSelectionRichCopy()?.plain?.trim();
+      check(paintedText === targetText && copiedAfter === targetText,
+        "pre-frame Reader syncNow/copy drifted on hidden eviction: " + JSON.stringify({ expectedRow, paintedText, copiedAfter, targetText }));
+    } finally {
+      delete document.hidden;
+    }
+    reader.clearSelection();
+  } finally {
+    p.terminal.options.scrollback = prevScrollback;
+  }
+  reader.setOpen(false);
 
   // The flow callback and first MODE must complete without waiting for paint.
   await h.bootStreamingBacklog(120);
