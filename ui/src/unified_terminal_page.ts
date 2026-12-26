@@ -3,7 +3,7 @@ export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, Uni
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, InputTraceEntry } from "./unified_terminal_state_types";
-import { Terminal, type IBuffer, type IBufferRange, type IMarker } from "@xterm/xterm";
+import { Terminal, type IBuffer, type IBufferRange, type IDisposable, type IEvent, type IMarker } from "@xterm/xterm";
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
@@ -354,6 +354,15 @@ function openTerminalWithStyleNonce(terminal: Terminal, host: HTMLElement, nonce
 let toolbarSerial = 0;
 let geometrySerial = 0;
 
+type XtermNormalBuffer = {
+  scrollTop: number;
+  scrollBottom: number;
+  lines?: {
+    onTrim?: IEvent<number>;
+    onInsert?: IEvent<{ index: number; amount: number }>;
+  };
+};
+
 // UnifiedTerminalPage has one VT100 and transcript authority: xterm. The page
 // keeps only protocol coordinates and forwards journal bytes directly to the
 // emulator (pinned strictly to committedRows). Read-only history rows painted
@@ -540,12 +549,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private rowZeroY = 8;
   // Free vertical space remaining below the transcript (viewportHeight - contentHeight).
   private gridFreeHeight = 0;
-  // Monotonic count of lines evicted from the top of xterm's normal scrollback
-  // ring since the last reset, tracked via one IMarker so parked readers and
-  // cached backdrop rows never drift on ring wrap.
+  // Keep the laid-out offset stable until the parked anchor has been captured.
   private evictionOffset = 0;
-  private evictionMarker?: IMarker;
-  private evictionMarkerRow = -1;
+  private pendingEvictions = 0;
+  private trackedBufferLength = 0;
+  private normalBuffer?: XtermNormalBuffer;
+  private normalTrimListener?: IDisposable;
+  private regionArchive?: { base: number; offset: number; count: number; selection?: IBufferRange };
+  private liveSelectionMarker?: IMarker;
+  private readonly reconcileLiveSelection: () => void;
   private historyDrag?: {
     anchorAbsRow: number;
     anchorCol: number;
@@ -2858,7 +2870,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         && movedDistance < 0.5
         && movedLeft < 0.5
         && Math.abs(this.viewport.scrollTop - this.historyBackdrop.syncedScrollTop) < 0.5
-        && (this.evictionMarker === undefined || this.evictionMarker.line === this.evictionMarkerRow)
+        && this.pendingEvictions === 0
       ) {
         // Ignore the asynchronous scroll echo after a synchronous render
         // (e.g. syncNativeScroll, Shift+PageUp/PageDown, or search jump) when
@@ -3146,7 +3158,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     );
     this.installLinkInteractions();
 
+    this.observeNormalTrims();
     this.terminalDisposables.push(
+      { dispose: () => this.normalTrimListener?.dispose() },
       this.terminal.onTitleChange(title => { this.parsedTitle = title; }),
       this.terminal.onWriteParsed(() => {
         if (this.writeParsedCoalesced) {
@@ -3158,6 +3172,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.terminal.onResize(() => { this.terminalBufferVersion += 1; }),
       this.terminal.onRender(() => this.handleTerminalRender()),
       this.terminal.buffer.onBufferChange((buffer) => {
+        // A terminal reset replaces the normal ring even if its type is unchanged.
+        if (buffer.type === "normal") this.observeNormalTrims();
         this.terminalBufferVersion += 1;
         this.bufferChanged(buffer.type);
       }),
@@ -3280,7 +3296,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         () => this.keyInteractionGeneration,
       ),
     );
-    this.terminalDisposables.push(this.terminal.onSelectionChange(() => {
+    const onLiveSelectionChange = () => {
       // A new selection retires the previous outcome: "Selection copied" left
       // standing over a different selection is a lie, and an active dwell must
       // never block copying a newly chosen selection.
@@ -3296,11 +3312,30 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.pasteCopyFailedTimer = undefined;
         this.pasteCopyFailed = false;
       }
-      this.historyBackdrop.syncSelection(this.terminal.getSelectionPosition());
+      const selection = this.terminal.getSelectionPosition();
+      this.trackLiveSelection(selection?.start.y);
+      this.historyBackdrop.syncSelection(selection);
       if (this.sheetOpen) this.renderSheetState();
       // A mouse selection turns the Paste slot into Copy on a fine pointer too.
       this.renderContextualSelectionState();
-    }));
+    };
+    this.terminalDisposables.push(this.terminal.onSelectionChange(onLiveSelectionChange));
+    // xterm 6 retains the last notified coordinates across clearSelection().
+    // An identical select() or native mouseup can therefore skip the event.
+    this.reconcileLiveSelection = () => {
+      if (this.closed) return;
+      const selection = this.terminal.getSelectionPosition();
+      if (selection && this.liveSelectionMarker?.line !== selection.start.y && this.terminal.buffer.active.type === "normal") {
+        onLiveSelectionChange();
+      }
+    };
+    // Bubble after xterm's document mouseup, including drags ending outside the host.
+    window.addEventListener("mouseup", this.reconcileLiveSelection);
+    host.addEventListener("contextmenu", this.reconcileLiveSelection);
+    this.cleanupListeners.push(
+      () => window.removeEventListener("mouseup", this.reconcileLiveSelection),
+      () => host.removeEventListener("contextmenu", this.reconcileLiveSelection),
+    );
     this.terminalDisposables.push(this.terminal.onData((value) => {
       const fromUserKey = this.inUserKeyEvent;
       this.inUserKeyEvent = false;
@@ -3635,8 +3670,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const previewTile = tile(previewEyeIcon("persea-unified-sheet-icon"), "Preview formatted", "Preview formatted selection");
     previewTile.hidden = true;
     bind(previewTile, () => {
-      const text = this.contextualSelectionText();
-      if (/\S/.test(text)) this.showFormattedPreview(text, this.contextualSelectionLead());
+      this.previewContextualSelection();
       return false;
     });
     const quickShellTile = tile(shellIcon("persea-unified-sheet-icon"), "Quick shell", "Open ephemeral quick shell");
@@ -3930,9 +3964,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const anchor = this.captureAnchor();
     this.scrollbackRows = rows;
     this.terminal.options.scrollback = rows;
+    // xterm can trim the normal buffer here without a write or resize event.
+    this.terminalBufferVersion += 1;
     this.syncEvictionOffset();
     this.historyBackdrop.invalidate();
     this.syncNativeScroll(anchor.following, anchor);
+    if (this.searchOpen && this.searchInput.value) this.runSearch(false);
     this.syncScrollbackControl();
     this.onScrollbackChangedCb?.(rows);
   }
@@ -5209,6 +5246,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!this.selectMode) return liveSelectionLead(this.terminal);
     const first = this.selectSelectionRange?.first;
     return first ? this.selectSnapshot?.lines[first.row]?.text.slice(0, first.offset) ?? "" : "";
+  }
+
+  private previewContextualSelection(): void {
+    const text = this.contextualSelectionText();
+    if (/\S/.test(text)) this.showFormattedPreview(text, this.contextualSelectionLead());
   }
 
   // The text is captured here: later output, a lost connection or a new
@@ -6907,6 +6949,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
     this.discardBacklogCoalesce();
+    this.resetEvictionTracking();
     this.terminalBufferVersion += 1;
     this.terminal.reset();
     this.terminalCursorHidden = false;
@@ -8743,13 +8786,68 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     };
   }
 
+  private observeNormalTrims(): void {
+    // Pinned xterm 6 exposes the actual trim count only on its CircularList.
+    // Screen edits also move/dispose markers, and onScroll includes inner
+    // regions and buffer switches. Neither identifies a top-of-ring trim.
+    const normal = (this.terminal as unknown as {
+      _core?: { buffers?: { normal?: XtermNormalBuffer } };
+    })._core?.buffers?.normal;
+    const lines = normal?.lines;
+    if (this.normalBuffer && this.normalBuffer.lines === lines) return;
+    this.normalTrimListener?.dispose();
+    if (this.normalBuffer) {
+      // RIS replaces the ring in-band. No pending trims or selections from
+      // the previous screen have meaning in the replacement.
+      this.resetEvictionTracking();
+      this.historyBackdrop.invalidate();
+      this.readerSplit.reset();
+    }
+    this.normalBuffer = normal;
+    const trim = lines?.onTrim?.(count => { this.pendingEvictions += count; });
+    const insert = lines?.onInsert?.(({ index, amount }) => {
+      if (!normal || (normal.scrollTop === 0 && normal.scrollBottom === this.terminal.rows - 1)) return;
+      // Both partial LF at the top and patched SU splice a blank just past
+      // the region bottom, before any trim. SU can batch several per scroll.
+      const base = this.terminal.buffer.normal.baseY;
+      if (index !== base + normal.scrollBottom + 1) return;
+      this.regionArchive ??= {
+        base, offset: this.evictionOffset + this.pendingEvictions, count: 0,
+        selection: this.terminal.getSelectionPosition(),
+      };
+      this.regionArchive.count += amount;
+    });
+    this.normalTrimListener = { dispose: () => { trim?.dispose(); insert?.dispose(); } };
+  }
+
   private resetEvictionTracking(): void {
+    this.normalBuffer = undefined;
+    this.regionArchive = undefined;
     this.finishHistoryDrag(false);
     this.selectionAnchor = undefined;
-    this.evictionMarker?.dispose();
-    this.evictionMarker = undefined;
-    this.evictionMarkerRow = -1;
+    this.trackLiveSelection(undefined);
+    this.pendingEvictions = 0;
+    this.trackedBufferLength = 0;
     this.evictionOffset = 0;
+  }
+
+  // xterm clamps a length-based selection to row zero when its start is
+  // trimmed. Retire that selection before Copy or Preview can read a new row.
+  private trackLiveSelection(row: number | undefined): void {
+    const previous = this.liveSelectionMarker;
+    if (previous?.line === row) return;
+    this.liveSelectionMarker = undefined;
+    previous?.dispose();
+    const buffer = this.terminal.buffer.active;
+    if (row === undefined || buffer.type !== "normal") return;
+    const marker = this.terminal.registerMarker(row - buffer.baseY - buffer.cursorY);
+    this.liveSelectionMarker = marker;
+    marker?.onDispose(() => {
+      if (this.liveSelectionMarker !== marker) return;
+      this.liveSelectionMarker = undefined;
+      this.selectionAnchor = undefined;
+      this.terminal.clearSelection();
+    });
   }
 
   private resolveSelectionAnchor(): { absRow: number; col: number } | undefined {
@@ -8763,54 +8861,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncEvictionOffset(): number {
-    if (this.terminal.buffer.active.type !== "normal") return 0;
-    const normal = this.terminal.buffer.normal;
-    const baseY = normal.baseY;
-    let evicted = 0;
-    if (baseY <= 0) {
-      if (this.evictionMarker !== undefined) {
-        this.evictionMarker.dispose();
-        this.evictionMarker = undefined;
-        this.evictionMarkerRow = -1;
-        this.historyBackdrop.invalidate();
-      }
-      this.evictionOffset = 0;
-      return 0;
-    }
-    if (this.evictionMarker !== undefined) {
-      const currentLine = this.evictionMarker.line;
-      if (currentLine < 0) {
-        // Burst eviction past the marker or buffer clear: exact row identity
-        // across the burst is lost, so bump evictionOffset monotonically,
-        // drop pre-burst selection anchors, and invalidate Reader cache.
-        evicted = Math.max(1, this.evictionMarkerRow + 1);
-        this.evictionOffset += evicted;
-        this.selectionAnchor = undefined;
-        this.historyBackdrop.invalidate();
-        this.evictionMarker.dispose();
-        this.evictionMarker = undefined;
-        this.evictionMarkerRow = -1;
-        this.readerSplit.handleEvictionOverflow();
-      } else if (currentLine < this.evictionMarkerRow) {
-        evicted = this.evictionMarkerRow - currentLine;
-        this.evictionOffset += evicted;
-        this.evictionMarkerRow = currentLine;
-      }
-    }
-    const targetRow = baseY - 1;
-    if (this.evictionMarker === undefined || this.evictionMarkerRow !== targetRow) {
-      this.evictionMarker?.dispose();
-      const offset = targetRow - (baseY + normal.cursorY);
-      const next = this.terminal.registerMarker(offset);
-      this.evictionMarker = next;
-      this.evictionMarkerRow = next ? next.line : -1;
+    const evicted = this.pendingEvictions;
+    const previousLength = this.trackedBufferLength;
+    this.trackedBufferLength = this.terminal.buffer.normal.length;
+    this.pendingEvictions = 0;
+    this.evictionOffset += evicted;
+    if (previousLength > 0 && evicted >= previousLength) {
+      this.selectionAnchor = undefined;
+      this.historyBackdrop.invalidate();
+      this.readerSplit.handleEvictionOverflow();
     }
     return evicted;
   }
 
   private syncEvictionForInteractiveRead(): number {
     const evicted = this.syncEvictionOffset();
-    if (evicted <= 0) return 0;
+    if (evicted <= 0 || this.terminal.buffer.active.type !== "normal") return evicted;
     const cellHeight = this.cellHeightPixels || this.measureCellHeight();
     if (cellHeight !== undefined && !this.followingTail) {
       const nextTop = Math.max(0, this.viewport.scrollTop - evicted * cellHeight);
@@ -9712,10 +9778,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readerSplitSyncState(letterSpacing?: string): ReaderSplitSyncState | undefined {
     if (this.closed) return undefined;
     // Reader can render independently of LIVE (preferences, fonts, selection
-    // and its own scroll frame). Never key new rows against a pre-trim offset.
-    if (this.evictionMarker && this.evictionMarker.line !== this.evictionMarkerRow) {
-      this.syncEvictionForInteractiveRead();
-    }
+    // and its own scroll frame). Track both the offset and the length it saw.
+    this.syncEvictionForInteractiveRead();
     const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
     const cellWidth = this.cellWidthPixels;
     if (!(cellHeight > 0) || !(cellWidth > 0)) return undefined;
@@ -9875,8 +9939,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.scheduleReconcile();
       return;
     }
-    const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
-    const rowsChanged = buffer.baseY !== this.syncedBaseY || evicted;
+    const rowsChanged = buffer.baseY !== this.syncedBaseY || this.pendingEvictions > 0;
     if (this.backlogCoalesce === undefined && buffer.type === "normal" && rowsChanged) {
       if (this.deferHiddenLiveScroll(this.generation)) return;
       const decision = this.liveScrollDecision();
@@ -9902,18 +9965,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private handleXtermScroll(line: number): void {
-    if (
-      this.closed
-      || this.applyingProjection
-      || this.replaying
-      || this.fitting
-      || this.terminal.buffer.active.type !== "normal"
-    ) return;
+    if (this.closed || this.applyingProjection || this.terminal.buffer.active.type !== "normal") return;
+    const baseY = this.terminal.buffer.normal.baseY;
+    const normal = this.normalBuffer;
+    // Reconcile while the parser still has the scrolling margins. The same
+    // write may reset them before any LIVE callback or paint.
+    const innerScroll = normal && normal.scrollTop > 0 && line === baseY
+      && this.activeBufferType === "normal" && this.writesInFlight > 0;
+    if (normal && (this.regionArchive || innerScroll)) this.reconcileRegionScroll(normal);
+    if (this.replaying || this.fitting) return;
     if (this.terminal.modes.synchronizedOutputMode) {
       this.syncOutputScrollDeferred = true;
       return;
     }
-    const baseY = this.terminal.buffer.active.baseY;
     if (line < baseY) {
       const cellHeight = this.cellHeightPixels || this.measureCellHeight();
       if (cellHeight !== undefined && !this.historyDrag?.active) {
@@ -9925,6 +9989,52 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.pinXtermToLiveTail();
       this.renderHistoryBackdrop();
+    }
+  }
+
+  private reconcileRegionScroll(normal: XtermNormalBuffer): void {
+    const archive = this.regionArchive;
+    this.regionArchive = undefined;
+    const offset = archive?.offset ?? this.evictionOffset + this.pendingEvictions;
+    const base = offset + (archive?.base ?? this.terminal.buffer.normal.baseY);
+    const count = archive?.count ?? 0;
+    const top = base + normal.scrollTop, bottom = base + normal.scrollBottom;
+    // History retains absolute row ids. Fixed rows above and below the
+    // region advance with the screen. An inner LF moves rows in place,
+    // whereas inner SU takes rows out of order. Drop ambiguous ranges.
+    const shift = (first: number, last: number): number | undefined => {
+      if (last < base || (top === base && last <= bottom)) return 0;
+      if ((first >= base && last < top) || first > bottom) return count;
+      return undefined;
+    };
+    // A burst can trim more than a screen without displacing fixed rows.
+    this.trackedBufferLength += count;
+    this.readerSplit.reconcileRegionScroll(shift);
+    const anchor = this.selectionAnchor;
+    if (anchor) {
+      const delta = shift(anchor.absRow, anchor.absRow);
+      if (delta === undefined) {
+        this.selectionAnchor = undefined;
+        this.finishHistoryDrag(false);
+      } else {
+        anchor.absRow += delta;
+        if (this.historyDrag) this.historyDrag.anchorAbsRow += delta;
+      }
+    }
+    const range = archive ? archive.selection : this.terminal.getSelectionPosition();
+    if (!range) return;
+    const { start, end } = range;
+    const delta = shift(offset + start.y, offset + end.y);
+    if (delta === undefined) {
+      this.selectionAnchor = undefined;
+      this.finishHistoryDrag(false);
+      this.terminal.clearSelection();
+    } else if (archive && delta > 0) {
+      // xterm adjusts its selection on trim only. Restore the original
+      // screen-relative range after the complete series of inserts and trims.
+      const row = this.terminal.buffer.normal.baseY + (start.y - archive.base);
+      this.terminal.select(start.x, row, (end.y - start.y) * this.terminal.cols + end.x - start.x);
+      this.reconcileLiveSelection();
     }
   }
 
@@ -9943,6 +10053,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     while (end < cols && isSep(charAt(end)) === clickedSep) end += 1;
     this.selectionAnchor = { absRow: this.evictionOffset + row, col: start };
     this.terminal.select(start, row, Math.max(1, end - start));
+    this.reconcileLiveSelection();
   }
 
   private selectHistoryLogicalLine(row: number): void {
@@ -9953,6 +10064,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     while (end + 1 < normal.length && normal.getLine(end + 1)?.isWrapped) end += 1;
     this.selectionAnchor = { absRow: this.evictionOffset + start, col: 0 };
     this.terminal.selectLines(start, end);
+    this.reconcileLiveSelection();
   }
 
   private updateHistoryDragSelection(clientX: number, clientY: number): void {
@@ -9985,6 +10097,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.terminal.clearSelection();
     } else {
       this.terminal.select(Math.max(0, Math.min(cols - 1, startCol)), startRow, length);
+      this.reconcileLiveSelection();
     }
   }
 
