@@ -109,7 +109,9 @@ func buildGuardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID 
 }
 
 func guardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, metadataSentinel, staleSentinel string) ([]string, error) {
-	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|" + want.SessionID
+	colSent := metadataSentinel + "C"
+	endSent := metadataSentinel + "E"
+	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|" + want.SessionID + colSent + "#{=128:pane_current_command}" + colSent + "#{=512:pane_current_path}" + endSent
 	return buildGuardedSnapshotArgv(s, want, paneID, depth, "", metadata, staleSentinel)
 }
 
@@ -206,6 +208,8 @@ type snapshotCapture struct {
 	Height      int
 	Alternate   bool
 	HistorySize int
+	PaneCommand string
+	PanePath    string
 }
 
 func guardedSnapshot(s config.TmuxServer, want proto.Authority, paneID string, depth int) (snapshotCapture, error) {
@@ -225,7 +229,7 @@ func guardedSnapshot(s config.TmuxServer, want proto.Authority, paneID string, d
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var out tailLimitedBuffer
-	out.max = SnapshotByteLimit + proto.MaxData + 1024
+	out.max = SnapshotByteLimit + proto.MaxData + 4096
 	var stderr limitedBuffer
 	stderr.max = 64 * 1024
 	cmd.Stdout = &out
@@ -447,11 +451,25 @@ func parseSnapshotCapture(out string, truncated bool, want proto.Authority, sent
 	if index < 0 {
 		return snapshotCapture{}, errStaleTarget
 	}
-	line := strings.TrimSuffix(out[dataEnd:], "\n")
-	if strings.Contains(line, "\n") {
+	metaRaw := strings.TrimSuffix(out[dataEnd:], "\n")
+	colSent := sentinel + "C"
+	endSent := sentinel + "E"
+	fixed := metaRaw
+	var paneCommand, panePath string
+	if strings.HasSuffix(metaRaw, endSent) {
+		trimmed := strings.TrimSuffix(metaRaw, endSent)
+		parts := strings.Split(trimmed, colSent)
+		if len(parts) != 3 {
+			return snapshotCapture{}, errStaleTarget
+		}
+		fixed = parts[0]
+		paneCommand = sanitizePaneFact(parts[1], 64)
+		panePath = sanitizePaneFact(parts[2], 256)
+	}
+	if strings.Contains(fixed, "\n") {
 		return snapshotCapture{}, errStaleTarget
 	}
-	fields := strings.Split(line, "|")
+	fields := strings.Split(fixed, "|")
 	if len(fields) != 7 || fields[0] != sentinel || !validPaneID(fields[1]) || fields[1] == "" || fields[6] != want.SessionID {
 		return snapshotCapture{}, errStaleTarget
 	}
@@ -461,7 +479,17 @@ func parseSnapshotCapture(out string, truncated bool, want proto.Authority, sent
 	if widthErr != nil || heightErr != nil || historyErr != nil || width < 1 || width > 1000 || height < 1 || height > 1000 || historySize < 0 || (fields[4] != "0" && fields[4] != "1") {
 		return snapshotCapture{}, errStaleTarget
 	}
-	return snapshotCapture{Output: out[:dataEnd], Truncated: truncated, PaneID: fields[1], Width: width, Height: height, Alternate: fields[4] == "1", HistorySize: historySize}, nil
+	return snapshotCapture{
+		Output:      out[:dataEnd],
+		Truncated:   truncated,
+		PaneID:      fields[1],
+		Width:       width,
+		Height:      height,
+		Alternate:   fields[4] == "1",
+		HistorySize: historySize,
+		PaneCommand: paneCommand,
+		PanePath:    panePath,
+	}, nil
 }
 
 // The buffers below are io.Writers only. Embedding bytes.Buffer would also

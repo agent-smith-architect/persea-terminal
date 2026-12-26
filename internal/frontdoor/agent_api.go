@@ -680,12 +680,34 @@ func (s *Server) resolvePinnedAgentSessionWithMeta(ctx context.Context, realm co
 }
 
 func (s *Server) fetchSessionSnapshotCtx(ctx context.Context, a proto.Authority, depth int) (proto.Control, []byte, bool, error) {
-	c, _, err := s.brokerRequestCtx(ctx, a, proto.Control{Type: "snapshot", Authority: &a, Depth: depth})
+	meta, data, bounded, _, err := s.fetchSessionSnapshotWithFactsCtx(ctx, a, depth)
+	return meta, data, bounded, err
+}
+
+func (s *Server) fetchSessionSnapshotWithFactsCtx(ctx context.Context, a proto.Authority, depth int) (proto.Control, []byte, bool, bool, error) {
+	r, err := s.realmFor(a)
 	if err != nil {
-		return proto.Control{}, nil, false, err
+		return proto.Control{}, nil, false, false, err
+	}
+	c, err := dialContext(ctx, r.Socket, r.BrokerUID)
+	if err != nil {
+		return proto.Control{}, nil, false, false, err
 	}
 	defer c.Close()
-	return readSnapshot(c)
+	caps, err := helloCaps(c)
+	if err != nil {
+		return proto.Control{}, nil, false, false, err
+	}
+	req := proto.Control{Type: "snapshot", Authority: &a, Depth: depth}
+	hasFacts := caps.HasCapability(proto.BrokerCapabilitySnapshotFacts)
+	if hasFacts {
+		req.Mode = proto.BrokerCapabilitySnapshotFacts
+	}
+	if err := writeControl(c, req); err != nil {
+		return proto.Control{}, nil, false, hasFacts, err
+	}
+	meta, data, bounded, err := readSnapshot(c)
+	return meta, data, bounded, hasFacts, err
 }
 
 func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -720,7 +742,7 @@ func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, status, code, "")
 		return
 	}
-	meta, data, bounded, err := s.fetchSessionSnapshotCtx(r.Context(), target.session.Authority, lines)
+	meta, data, bounded, hasFacts, err := s.fetchSessionSnapshotWithFactsCtx(r.Context(), target.session.Authority, lines)
 	if err != nil {
 		if meta.Code == "stale_target" {
 			writeAgentError(w, http.StatusGone, "stale_target", "")
@@ -737,6 +759,14 @@ func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
 	if meta.HistoryRows != nil {
 		historyRows = *meta.HistoryRows
 	}
+	paneCommand := target.session.PaneCommand
+	panePath := target.session.PanePath
+	if hasFacts {
+		paneCommand = meta.PaneCommand
+		panePath = meta.PanePath
+	} else if meta.PaneCommand != "" {
+		paneCommand = meta.PaneCommand
+	}
 	writeAgentJSON(w, http.StatusOK, map[string]any{
 		"realm":        realmName,
 		"server":       serverLabel,
@@ -746,8 +776,8 @@ func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
 		"width":        meta.Width,
 		"height":       meta.Height,
 		"alternate_on": meta.Alternate,
-		"pane_command": target.session.PaneCommand,
-		"pane_path":    target.session.PanePath,
+		"pane_command": paneCommand,
+		"pane_path":    panePath,
 		"frozen_at":    meta.FrozenAt,
 		"lines":        lines,
 		"history_rows": historyRows,
@@ -849,7 +879,8 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 
 	var lastText string
 	var lastChangeAt time.Time
-	var lastSession proto.Session
+	lastPaneCommand := initialTarget.session.PaneCommand
+	lastPanePath := initialTarget.session.PanePath
 	var lastMeta proto.Control
 	var lastTruncated bool
 	haveSample := false
@@ -859,22 +890,9 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			return false, false, "", 0, ""
 		}
-		var sess proto.Session
-		if firstPoll {
-			firstPoll = false
-			sess = initialTarget.session
-		} else {
-			var st int
-			var c string
-			sess, st, c = s.resolvePinnedAgentSession(ctx, pinnedRealm, pinnedAuth)
-			if c != "" {
-				if ctx.Err() != nil {
-					return false, false, "", 0, ""
-				}
-				return true, false, "", st, c
-			}
-		}
-		meta, data, bounded, err := s.fetchSessionSnapshotCtx(ctx, pinnedAuth, lines)
+		isFirst := firstPoll
+		firstPoll = false
+		meta, data, bounded, hasFacts, err := s.fetchSessionSnapshotWithFactsCtx(ctx, pinnedAuth, lines)
 		if ctx.Err() != nil {
 			return false, false, "", 0, ""
 		}
@@ -884,13 +902,33 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 			}
 			return true, false, "", http.StatusBadGateway, "snapshot_failed"
 		}
+		paneCommand := lastPaneCommand
+		panePath := lastPanePath
+		if hasFacts {
+			paneCommand = meta.PaneCommand
+			panePath = meta.PanePath
+		} else if !isFirst {
+			// Backwards compatibility with older brokers that do not advertise
+			// BrokerCapabilitySnapshotFacts: refresh pane_command and pane_path
+			// from the pinned session inventory across all wait modes.
+			sess, st, c := s.resolvePinnedAgentSession(ctx, pinnedRealm, pinnedAuth)
+			if c != "" {
+				if ctx.Err() != nil {
+					return false, false, "", 0, ""
+				}
+				return true, false, "", st, c
+			}
+			paneCommand = sess.PaneCommand
+			panePath = sess.PanePath
+		}
 		plain := stripANSIText(string(data))
 		now := time.Now()
 		if !haveSample || plain != lastText {
 			lastChangeAt = now
 		}
 		lastText = plain
-		lastSession = sess
+		lastPaneCommand = paneCommand
+		lastPanePath = panePath
 		lastMeta = meta
 		lastTruncated = meta.Truncated || bounded
 		haveSample = true
@@ -901,10 +939,10 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 		if compiled != nil && compiled.MatchString(plain) {
 			return true, true, "match", 0, ""
 		}
-		if req.ExpectCommand != "" && sess.PaneCommand == req.ExpectCommand {
+		if req.ExpectCommand != "" && paneCommand == req.ExpectCommand {
 			return true, true, "command", 0, ""
 		}
-		if req.CommandChangedFrom != "" && sess.PaneCommand != req.CommandChangedFrom {
+		if req.CommandChangedFrom != "" && paneCommand != req.CommandChangedFrom {
 			return true, true, "command", 0, ""
 		}
 		if idleDur > 0 && now.Sub(lastChangeAt) >= idleDur {
@@ -926,8 +964,8 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 				"matched":      false,
 				"reason":       "timeout",
 				"elapsed_ms":   time.Since(started).Milliseconds(),
-				"pane_command": lastSession.PaneCommand,
-				"pane_path":    lastSession.PanePath,
+				"pane_command": lastPaneCommand,
+				"pane_path":    lastPanePath,
 				"alternate_on": lastMeta.Alternate,
 				"truncated":    lastTruncated,
 				"text":         lastText,
@@ -943,8 +981,8 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 				"matched":      matched,
 				"reason":       reason,
 				"elapsed_ms":   time.Since(started).Milliseconds(),
-				"pane_command": lastSession.PaneCommand,
-				"pane_path":    lastSession.PanePath,
+				"pane_command": lastPaneCommand,
+				"pane_path":    lastPanePath,
 				"alternate_on": lastMeta.Alternate,
 				"truncated":    lastTruncated,
 				"text":         lastText,
@@ -960,8 +998,8 @@ func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
 				"matched":      false,
 				"reason":       "timeout",
 				"elapsed_ms":   time.Since(started).Milliseconds(),
-				"pane_command": lastSession.PaneCommand,
-				"pane_path":    lastSession.PanePath,
+				"pane_command": lastPaneCommand,
+				"pane_path":    lastPanePath,
 				"alternate_on": lastMeta.Alternate,
 				"truncated":    lastTruncated,
 				"text":         lastText,
@@ -1003,9 +1041,12 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 	// enter=true, keys=[..., "Enter"/"Return"], or a trailing CR in text — so
 	// interactive TUI paste-burst detectors flush the text before CR arrives as
 	// a submit keystroke. Single-byte CR payloads are sent immediately in one step.
-	splitEnter := len(payload) > 1 && payload[len(payload)-1] == '\r'
+	// Split-Enter is only enabled when the broker advertises
+	// BrokerCapabilityAgentInputPanePin so legacy brokers without pane-ID pinning
+	// fall back to a single atomic send rather than an unpinned 2-step split.
+	wantSplitEnter := len(payload) > 1 && payload[len(payload)-1] == '\r'
 	var bodyPayload []byte
-	if splitEnter {
+	if wantSplitEnter {
 		bodyPayload = payload[:len(payload)-1]
 	}
 	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
@@ -1089,7 +1130,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q outcome=%q", caller, cleanAgentID, realmName, serverLabel, sessionName, outcome)
 	}
 
-	sendStep := func(stepBytes []byte, deliveredBytes int) (proto.Control, bool) {
+	sendStep := func(stepBytes []byte, deliveredBytes int, expectedPaneID string, negotiateSplit bool) (proto.Control, bool, bool) {
 		partial := deliveredBytes > 0
 		// Use a broker deadline strictly greater than the broker's 3s tmux timeout
 		// so normal broker refusals never look like transport timeouts.
@@ -1102,32 +1143,64 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 			// CR arrives; incarnation, pane, pane_in_mode, and sync guards still run.
 			expectCommand, expectNormalScreen = "", false
 		}
-		c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
-			Type:               "agent_input",
-			Authority:          &a,
-			InputBytes:         stepBytes,
-			ExpectCommand:      expectCommand,
-			ExpectNormalScreen: expectNormalScreen,
-		})
-		if err != nil {
-			if dispatched {
-				logStepOutcome("delivery_unknown", deliveredBytes)
-				detail := "input was dispatched to the broker but confirmation timed out; inspect session output before retrying"
-				if partial {
-					detail = "input text was delivered, but Enter confirmation timed out; inspect session output before retrying"
-				}
-				writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
-				return proto.Control{}, false
-			}
+		realmCfg, realmErr := s.realmFor(a)
+		if realmErr != nil {
 			logStepOutcome("broker_unavailable", deliveredBytes)
 			detail := ""
 			if partial {
 				detail = "input text was delivered, but the broker was unavailable before Enter was sent; inspect session output before retrying"
 			}
 			writeStepError(http.StatusServiceUnavailable, "broker_unavailable", detail, nil, deliveredBytes)
-			return proto.Control{}, false
+			return proto.Control{}, false, false
+		}
+		c, err := dialContext(brokerCtx, realmCfg.Socket, realmCfg.BrokerUID)
+		if err != nil {
+			logStepOutcome("broker_unavailable", deliveredBytes)
+			detail := ""
+			if partial {
+				detail = "input text was delivered, but the broker was unavailable before Enter was sent; inspect session output before retrying"
+			}
+			writeStepError(http.StatusServiceUnavailable, "broker_unavailable", detail, nil, deliveredBytes)
+			return proto.Control{}, false, false
 		}
 		defer c.Close()
+		caps, err := helloCaps(c)
+		if err != nil {
+			logStepOutcome("broker_unavailable", deliveredBytes)
+			detail := ""
+			if partial {
+				detail = "input text was delivered, but the broker was unavailable before Enter was sent; inspect session output before retrying"
+			}
+			writeStepError(http.StatusServiceUnavailable, "broker_unavailable", detail, nil, deliveredBytes)
+			return proto.Control{}, false, false
+		}
+		actualSplit := false
+		actualBytes := stepBytes
+		if negotiateSplit {
+			if caps.HasCapability(proto.BrokerCapabilityAgentInputPanePin) {
+				actualSplit = true
+				actualBytes = bodyPayload
+			} else {
+				actualSplit = false
+				actualBytes = payload
+			}
+		}
+		if err := writeControl(c, proto.Control{
+			Type:               "agent_input",
+			Authority:          &a,
+			InputBytes:         actualBytes,
+			ExpectCommand:      expectCommand,
+			ExpectNormalScreen: expectNormalScreen,
+			ExpectedPaneID:     expectedPaneID,
+		}); err != nil {
+			logStepOutcome("delivery_unknown", deliveredBytes)
+			detail := "input was dispatched to the broker but confirmation timed out; inspect session output before retrying"
+			if partial {
+				detail = "input text was delivered, but Enter confirmation timed out; inspect session output before retrying"
+			}
+			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
+			return proto.Control{}, false, false
+		}
 
 		frame, err := readControlFrame(c)
 		if err != nil || frame.Type != proto.FrameControl {
@@ -1137,7 +1210,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 				detail = "input text was delivered, but Enter acknowledgement was lost; inspect session output before retrying"
 			}
 			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
-			return proto.Control{}, false
+			return proto.Control{}, false, false
 		}
 		resp, err := proto.DecodeControl(frame.Payload)
 		if err != nil {
@@ -1147,11 +1220,11 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 				detail = "input text was delivered, but Enter confirmation could not be decoded; inspect session output before retrying"
 			}
 			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
-			return proto.Control{}, false
+			return proto.Control{}, false, false
 		}
 		switch resp.Type {
 		case "agent_input_ok":
-			return resp, true
+			return resp, actualSplit, true
 		case "agent_input_refused":
 			outcome := canonicalFailureCode(resp.Code)
 			logStepOutcome(outcome, deliveredBytes)
@@ -1177,6 +1250,12 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 					detail = "input text was delivered, but Enter was rejected as a bad request; inspect session output before retrying"
 				}
 				writeStepError(http.StatusBadRequest, "bad_request", detail, nil, deliveredBytes)
+			case "delivery_unknown":
+				detail := "input was dispatched to tmux but confirmation was not received; inspect session output before retrying"
+				if partial {
+					detail = "input text was delivered, but Enter delivery could not be confirmed; inspect session output before retrying"
+				}
+				writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
 			default:
 				detail := ""
 				if partial {
@@ -1184,7 +1263,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 				}
 				writeStepError(http.StatusBadGateway, "input_failed", detail, nil, deliveredBytes)
 			}
-			return proto.Control{}, false
+			return proto.Control{}, false, false
 		default:
 			logStepOutcome("delivery_unknown", deliveredBytes)
 			detail := "unexpected broker reply; inspect session output before retrying"
@@ -1192,25 +1271,27 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 				detail = "input text was delivered, but Enter returned an unexpected broker reply; inspect session output before retrying"
 			}
 			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
-			return proto.Control{}, false
+			return proto.Control{}, false, false
 		}
 	}
 
-	firstPayload := payload
-	if splitEnter {
-		firstPayload = bodyPayload
-	}
-	resp, okStep := sendStep(firstPayload, 0)
+	resp, splitEnter, okStep := sendStep(payload, 0, "", wantSplitEnter)
 	if !okStep {
 		return
 	}
 	totalBytes := resp.Bytes
+	deliveredPaneID := resp.Pane
 	// Record the live agent write as soon as bytes reach the PTY so partial
 	// deliveries (text delivered, Enter later aborted/failed) still surface on
 	// the UI badge unless a human keystroke or takeover bumped humanEpoch.
 	s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
 
 	if splitEnter {
+		if !proto.ValidAgentPaneID(deliveredPaneID) {
+			logStepOutcome("input_failed", totalBytes)
+			writeStepError(http.StatusBadGateway, "input_failed", "input text was delivered, but broker omitted a valid pane ID for pinned Enter; inspect session output before retrying", nil, totalBytes)
+			return
+		}
 		if s.agentInputAfterBodyHook != nil {
 			s.agentInputAfterBodyHook()
 		}
@@ -1248,7 +1329,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 			}, totalBytes)
 			return
 		}
-		enterResp, okEnter := sendStep([]byte{'\r'}, totalBytes)
+		enterResp, _, okEnter := sendStep([]byte{'\r'}, totalBytes, deliveredPaneID, false)
 		if !okEnter {
 			return
 		}

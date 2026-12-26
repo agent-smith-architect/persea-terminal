@@ -266,6 +266,10 @@ func (unit *unifiedDevUnit) serve(ctx context.Context) error {
 				}
 				continue
 			}
+			if request.blocks < 1 {
+				request.done <- unifiedDevCommandResult{err: errors.New("unified observer command requires a block count")}
+				continue
+			}
 			line := make([]string, len(request.args))
 			for index, argument := range request.args {
 				line[index] = shellQuote(argument)
@@ -274,8 +278,13 @@ func (unit *unifiedDevUnit) serve(ctx context.Context) error {
 				request.done <- unifiedDevCommandResult{err: err}
 				continue
 			}
-			if err := unit.finishCommand(ctx, decoder, read, readResult, request); err != nil {
-				request.done <- unifiedDevCommandResult{err: err}
+			err, fatal := unit.finishCommand(ctx, decoder, read, readResult, request)
+			request.done <- unifiedDevCommandResult{err: err}
+			if fatal {
+				if ctx.Err() != nil || errors.Is(err, io.EOF) {
+					return ctx.Err()
+				}
+				return err
 			}
 		case chunk := <-read:
 			unit.progress.setStage(observerStageDecode)
@@ -540,7 +549,6 @@ func (unit *unifiedDevUnit) verifyObserverClientFlags(ctx context.Context, decod
 		args:            []string{"list-clients", "-F", "#{client_pid}|#{client_flags}"},
 		consumeResponse: func(raw string) error { return rejectObserverClientInventory(raw, unit.process.Process.Pid) },
 		blocks:          1,
-		done:            make(chan unifiedDevCommandResult, 1),
 	}
 	line := make([]string, len(request.args))
 	for index, argument := range request.args {
@@ -549,10 +557,8 @@ func (unit *unifiedDevUnit) verifyObserverClientFlags(ctx context.Context, decod
 	if _, err := io.WriteString(unit.ptmx, strings.Join(line, " ")+"\n"); err != nil {
 		return err
 	}
-	if err := unit.finishCommand(ctx, decoder, read, readResult, request); err != nil {
-		return err
-	}
-	return (<-request.done).err
+	err, _ := unit.finishCommand(ctx, decoder, read, readResult, request)
+	return err
 }
 
 func rejectObserverClientInventory(raw string, observerPID int) error {
@@ -596,68 +602,75 @@ func rejectObserverClientFlags(raw string) error {
 // event keeps its decoded order, including the remainder of the chunk that
 // carried the final %end or a rejection.
 //
+// The caller (serve or verifyObserverClientFlags) is the sole reply owner for
+// request.done; finishCommand never sends on request.done. The boolean result
+// distinguishes fatal stream/observer errors (which must tear down the unit)
+// from ordinary tmux command rejections (where the control stream stays synced).
+//
 // A refused guard is not distinguishable here. tmux reports a guarded if-shell
 // whose guard evaluates false as an ordinary %end with an empty response, so
 // this returns success and the caller's exact witness recheck is the only
 // rejection detector. That is a property of tmux, established by the Phase-1
 // proof, not an assumption.
-func (unit *unifiedDevUnit) finishCommand(ctx context.Context, decoder *controlmode.Decoder, read <-chan []byte, readResult *observerReadResult, request unifiedDevCommand) error {
+func (unit *unifiedDevUnit) finishCommand(ctx context.Context, decoder *controlmode.Decoder, read <-chan []byte, readResult *observerReadResult, request unifiedDevCommand) (error, bool) {
 	var batch controlmode.EventBatch
 	defer batch.Release()
 	remaining := request.blocks
 	if remaining < 1 {
-		return errors.New("unified observer command requires a block count")
+		return errors.New("unified observer command requires a block count"), false
 	}
 	response := recordingResponse{owner: unit.memory}
 	defer response.release()
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return ctx.Err(), true
 		case <-readResult.done():
-			err := readResult.err
-			return err
+			unit.progress.setStage(observerStageRead)
+			return readResult.err, true
 		case chunk := <-read:
 			events, err := batch.Feed(decoder, chunk)
 			if err != nil {
-				return fmt.Errorf("decode unified observer command: %w", err)
+				return fmt.Errorf("decode unified observer command: %w", err), true
 			}
 			for index, event := range events {
 				switch event.Kind {
 				case controlmode.EventCommandResponse:
 					if err := response.Write(event.Data); err != nil {
-						return err
+						return err, true
 					}
 				case controlmode.EventCommandError:
 					// Same-connection live pane bytes can share the decoded
 					// chunk with a rejection; consume the remainder before
-					// returning so none of them are silently dropped.
+					// returning so none of them are silently dropped. Any
+					// stream fault in the remainder is fatal to the observer.
 					for _, rest := range events[index+1:] {
 						if err := unit.owner.consumeObserverEvent(rest); err != nil {
-							return err
+							return err, true
 						}
 					}
-					return errors.New("tmux rejected a unified observer command")
+					return errors.New("tmux rejected a unified observer command"), false
 				case controlmode.EventCommandEnd:
 					remaining--
 					if remaining != 0 {
 						continue
 					}
+					var cmdErr error
 					if request.consumeResponse != nil {
-						if err := request.consumeResponse(response.String()); err != nil {
-							return err
-						}
+						cmdErr = request.consumeResponse(response.String())
 					}
-					request.done <- unifiedDevCommandResult{}
 					for _, rest := range events[index+1:] {
 						if err := unit.owner.consumeObserverEvent(rest); err != nil {
-							return err
+							return err, true
 						}
 					}
-					return nil
+					if cmdErr != nil {
+						return cmdErr, true
+					}
+					return nil, false
 				default:
 					if err := unit.owner.consumeObserverEvent(event); err != nil {
-						return err
+						return err, true
 					}
 				}
 			}

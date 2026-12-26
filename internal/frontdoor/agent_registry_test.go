@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2782,5 +2783,413 @@ func TestBuildAgentRefDescriptorCrossRealmRedactsPanePath(t *testing.T) {
 	}
 	if len(crossRealm.Terminals) != 1 || crossRealm.Terminals[0].PanePath != "" || crossRealm.Terminals[0].PanePathLossy {
 		t.Fatalf("cross-realm Terminals retained pane_path: %+v", crossRealm.Terminals)
+	}
+}
+
+func TestAgentRegistryRecoveryBackoffAndImmediateReset(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openAgentRegistryStore(filepath.Join(dir, "aliases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.close() })
+
+	baseNow := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	store.now = func() time.Time { return curNow }
+
+	uid := uint32(os.Getuid())
+	auth := testRegistryAuthority("local", "default", "$1", baseNow.Unix()-60)
+
+	// No live records -> idle 55s cadence.
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryRecoveryMaxAge {
+		t.Fatalf("empty realm recovery maxAge = %v, want %v", got, agentRegistryRecoveryMaxAge)
+	}
+
+	makeObs := func(clock uint64, state string, incomplete bool, activePane string, absent bool) agentRealmObservation {
+		sess := agentObservedSession{
+			Server:    "default",
+			Terminal:  "work",
+			Authority: auth,
+		}
+		if !absent {
+			sess.Agent = &proto.AgentOccupant{
+				Kind:       "codex",
+				ID:         "01a2991c-0001-7000-8000-000000000001",
+				State:      state,
+				Presence:   proto.AgentPresenceReported,
+				ReportedAt: baseNow.Unix(),
+			}
+			sess.Witness = &proto.AgentWitness{
+				PaneID:       "%1",
+				MarkerGen:    "proc-501-9001",
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       proto.AgentWitnessSourceInferred,
+				ProcessPID:   501,
+				ProcessStart: 9001,
+			}
+		} else {
+			sess.Witness = &proto.AgentWitness{
+				PaneID:   activePane,
+				Evidence: proto.AgentWitnessAbsent,
+			}
+		}
+		return agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: clock, ended: clock + 1},
+			CompleteServers: map[string]bool{"default": !incomplete},
+			IncompleteRealm: incomplete,
+			Sessions:        []agentObservedSession{sess},
+		}
+	}
+
+	// Pass 0: new live agent minted -> fast 9s recovery.
+	if _, _, _, err := store.observeRealm(makeObs(1, proto.AgentStateIdle, false, "%1", false)); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryLiveRecoveryMaxAge {
+		t.Fatalf("after new live record maxAge = %v, want %v", got, agentRegistryLiveRecoveryMaxAge)
+	}
+
+	// Consecutive unchanged, fully corroborated passes step up toward 45s cap: 19s -> 29s -> 39s -> 45s -> 45s.
+	wantSteps := []time.Duration{19 * time.Second, 29 * time.Second, 39 * time.Second, 45 * time.Second, 45 * time.Second}
+	clock := uint64(3)
+	for i, want := range wantSteps {
+		curNow = curNow.Add(10 * time.Second)
+		if _, _, _, err := store.observeRealm(makeObs(clock, proto.AgentStateIdle, false, "%1", false)); err != nil {
+			t.Fatal(err)
+		}
+		clock += 2
+		if got := store.realmRecoveryMaxAge("local"); got != want {
+			t.Fatalf("clean pass %d maxAge = %v, want %v", i+1, got, want)
+		}
+	}
+
+	// Volatile state change (idle -> working) immediately resets to fast 9s cadence.
+	curNow = curNow.Add(45 * time.Second)
+	if _, _, _, err := store.observeRealm(makeObs(clock, proto.AgentStateWorking, false, "%1", false)); err != nil {
+		t.Fatal(err)
+	}
+	clock += 2
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryLiveRecoveryMaxAge {
+		t.Fatalf("volatile state change did not reset backoff: got %v want %v", got, agentRegistryLiveRecoveryMaxAge)
+	}
+
+	// Step up once, then verify occupancy-notify reset returns to 9s immediately.
+	curNow = curNow.Add(10 * time.Second)
+	_, _, _, _ = store.observeRealm(makeObs(clock, proto.AgentStateWorking, false, "%1", false))
+	clock += 2
+	if got := store.realmRecoveryMaxAge("local"); got != 19*time.Second {
+		t.Fatalf("expected stepped-up 19s maxAge, got %v", got)
+	}
+	store.resetRealmRecoveryBackoff("local")
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryLiveRecoveryMaxAge {
+		t.Fatalf("resetRealmRecoveryBackoff did not reset to 9s: got %v", got)
+	}
+
+	// Step up once, then incomplete server evidence resets immediately to 9s.
+	curNow = curNow.Add(10 * time.Second)
+	_, _, _, _ = store.observeRealm(makeObs(clock, proto.AgentStateWorking, false, "%1", false))
+	clock += 2
+	if got := store.realmRecoveryMaxAge("local"); got != 19*time.Second {
+		t.Fatalf("expected 19s before incomplete pass, got %v", got)
+	}
+	curNow = curNow.Add(20 * time.Second)
+	_, _, _, _ = store.observeRealm(makeObs(clock, proto.AgentStateWorking, true, "%1", false))
+	clock += 2
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryLiveRecoveryMaxAge {
+		t.Fatalf("incomplete evidence did not reset backoff to 9s: got %v", got)
+	}
+
+	// Active-pane switch produces unresolved pane + Unverified -> stays at fast 9s cadence,
+	// and carries inferred WitnessSource/ProcessPID/ProcessStart so targeted probe can confirm exit.
+	curNow = curNow.Add(10 * time.Second)
+	_, unresolved, _, err := store.observeRealm(makeObs(clock, proto.AgentStateWorking, false, "%2", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unresolved) != 1 {
+		t.Fatalf("expected 1 unresolved pane after active-pane switch, got %+v", unresolved)
+	}
+	u := unresolved[0]
+	if u.WitnessSource != proto.AgentWitnessSourceInferred || u.ProcessPID != 501 || u.ProcessStart != 9001 || u.MarkerGen != "proc-501-9001" {
+		t.Fatalf("unresolved inferred Codex pane lost process witness: %+v", u)
+	}
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryLiveRecoveryMaxAge {
+		t.Fatalf("unresolved/unverified realm must stay on fast 9s cadence, got %v", got)
+	}
+
+	// Unavailable probe keeps record live+Unverified and fast recovery.
+	store.reconcilePaneProbe(u, proto.AgentWitnessUnavailable)
+	rec, ok, _ := store.get(u.Handle)
+	if !ok || rec.Status != "live" || !rec.Unverified {
+		t.Fatalf("unavailable probe should keep inferred Codex live+unverified, got %+v", rec)
+	}
+
+	// Absent probe (broker confirmed definitive PID death) closes visit with EndReason="exited"
+	// and transitions realm back to 55s idle cadence.
+	store.reconcilePaneProbe(u, proto.AgentWitnessAbsent)
+	rec, ok, _ = store.get(u.Handle)
+	if !ok || rec.Status != "ended" || rec.Unverified || len(rec.Visits) != 1 || rec.Visits[0].EndedAt == nil || rec.Visits[0].EndReason != "exited" {
+		t.Fatalf("absent probe on inferred Codex did not close cleanly as exited: %+v", rec)
+	}
+	if got := store.realmRecoveryMaxAge("local"); got != agentRegistryRecoveryMaxAge {
+		t.Fatalf("ended realm should return to idle 55s cadence, got %v", got)
+	}
+}
+
+func TestAgentRegistryFrequentInventoryPollingDoesNotSuppressExitProbes(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ptfd-5s-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	uid := uint32(os.Getuid())
+	auth := testRegistryAuthority("main", "default", "$1", 1700002001)
+	auth.UID = uid
+
+	var probeCalls atomic.Int32
+	var processExited atomic.Bool
+	brokerSock := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					frame, err := proto.ReadFrame(conn)
+					if err != nil || frame.Type != proto.FrameControl {
+						return
+					}
+					ctrl, err := proto.DecodeControl(frame.Payload)
+					if err != nil {
+						return
+					}
+					switch ctrl.Type {
+					case "hello":
+						_ = writeControl(conn, proto.Control{
+							Type: "hello_ok",
+							V:    1,
+							Capabilities: []string{
+								proto.BrokerCapabilityAgentWitness,
+								proto.BrokerCapabilityAgentWitnessV2,
+								proto.BrokerCapabilityAgentSnapshot,
+							},
+						})
+					case "inventory":
+						// Active pane switched to %2 (plain shell) while inferred Codex lives on %1.
+						_ = writeControl(conn, proto.Control{
+							Type: "inventory_ok",
+							Servers: []proto.ServerInventory{{
+								Label:  "default",
+								Status: "ok",
+								Sessions: []proto.Session{{
+									Authority: auth,
+									Name:      "work",
+									AgentWitness: &proto.AgentWitness{
+										PaneID:   "%2",
+										Evidence: proto.AgentWitnessAbsent,
+									},
+								}},
+							}},
+						})
+					case proto.ControlAgentProbe:
+						probeCalls.Add(1)
+						mode := proto.AgentWitnessUnavailable
+						if processExited.Load() {
+							mode = proto.AgentWitnessAbsent
+						}
+						_ = writeControl(conn, proto.Control{
+							Type: proto.ControlAgentProbeOK,
+							Mode: mode,
+						})
+					default:
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	stateDir := filepath.Join(dir, "state")
+	_ = os.Mkdir(stateDir, 0o700)
+	_ = os.Chmod(stateDir, 0o700)
+	staticDir := filepath.Join(dir, "static")
+	_ = os.Mkdir(staticDir, 0o700)
+	cfg := config.Front{
+		Ingress: config.Ingress{
+			SocketPath:        filepath.Join(dir, "front.sock"),
+			PeerUID:           uid,
+			PeerUIDConfigured: true,
+			CanonicalHost:     "127.0.0.1:8443",
+			OperatorLogin:     "operator@example.com",
+			MaxConnections:    16,
+		},
+		Realms: []config.Realm{
+			{Name: "main", DisplayName: "Main", Socket: brokerSock, BrokerUID: uid, BrokerUIDConfigured: true},
+		},
+		AliasStorePath:   filepath.Join(stateDir, "aliases.json"),
+		HandleTTLSeconds: 120,
+		HandleCapacity:   64,
+	}
+	srv := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	t.Cleanup(func() { srv.agentRegistry.close() })
+
+	curNow := time.Date(2026, 12, 26, 5, 0, 0, 0, time.UTC)
+	srv.agentRegistry.now = func() time.Time { return curNow }
+
+	// Seed live inferred Codex on pane %1.
+	sums, _, _, err := srv.agentRegistry.observeRealm(agentRealmObservation{
+		Realm:           "main",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "work",
+			Authority: auth,
+			Agent:     &proto.AgentOccupant{Kind: "codex", ID: "01a2991c-0001-7000-8000-000000000001", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+			Witness:   &proto.AgentWitness{PaneID: "%1", MarkerGen: "proc-601-9002", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceInferred, ProcessPID: 601, ProcessStart: 9002},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := sums[agentSummaryKey(auth, "codex", "01a2991c-0001-7000-8000-000000000001")].Handle
+	srv.inventoryClock.Store(10)
+
+	simulate5sBrowserPoll := func() {
+		started := srv.inventoryClock.Add(1)
+		res := fetchRealmInventoryCtx(context.Background(), cfg.Realms[0])
+		if res.err != nil {
+			t.Fatalf("simulated 5s poll: %v", res.err)
+		}
+		res.fetch = realmFetch{started: started, ended: srv.inventoryClock.Add(1)}
+		srv.observeRealmAgentInventory(cfg.Realms[0], res, res.fetch, nil, nil, nil)
+	}
+
+	// t=+5s: 5s browser poll observes active pane switched to %2. Even though
+	// realmLastSeen is 0s old, pending unresolved pane %1 MUST be due for probe!
+	curNow = curNow.Add(5 * time.Second)
+	simulate5sBrowserPoll()
+	if !srv.agentRegistry.realmNeedsRecovery("main", srv.agentRegistry.realmRecoveryMaxAge("main")) {
+		t.Fatal("pending unresolved pane must make recovery probe due immediately despite fresh 5s inventory")
+	}
+	srv.runAgentRegistryRecoveryPass(context.Background())
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 probe call on initial recovery pass, got %d", probeCalls.Load())
+	}
+
+	// t=+10s: another 5s browser poll runs; probe was only 5s ago (<9s), so no redundant probe yet.
+	curNow = curNow.Add(5 * time.Second)
+	simulate5sBrowserPoll()
+	if srv.agentRegistry.realmNeedsRecovery("main", srv.agentRegistry.realmRecoveryMaxAge("main")) {
+		t.Fatal("probe should not re-fire before 9s probe interval elapses")
+	}
+
+	// t=+15s: Codex on inactive pane %1 has now exited, and another 5s browser
+	// poll JUST refreshed realmLastSeen (age=0s!). Probe age is 10s >= 9s, so
+	// recovery pass MUST still run and close the dead inferred Codex as exited!
+	processExited.Store(true)
+	curNow = curNow.Add(5 * time.Second)
+	simulate5sBrowserPoll()
+	if !srv.agentRegistry.realmNeedsRecovery("main", srv.agentRegistry.realmRecoveryMaxAge("main")) {
+		t.Fatal("5s UI polling suppressed 9s unresolved-pane exit probe")
+	}
+	srv.runAgentRegistryRecoveryPass(context.Background())
+	if probeCalls.Load() != 2 {
+		t.Fatalf("expected 2nd probe call after 10s elapsed, got %d", probeCalls.Load())
+	}
+	rec, ok, _ := srv.agentRegistry.get(handle)
+	if !ok || rec.Status != "ended" || rec.Unverified || len(rec.Visits) != 1 || rec.Visits[0].EndReason != "exited" {
+		t.Fatalf("inferred Codex did not close as exited under 5s UI polling: %+v", rec)
+	}
+}
+
+func TestAgentRegistryUnavailableActivePaneStillProbesPriorPane(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openAgentRegistryStore(filepath.Join(dir, "aliases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.close() })
+
+	now := time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	uid := uint32(os.Getuid())
+	auth := testRegistryAuthority("local", "default", "$1", now.Unix()-60)
+
+	// 1. Live inferred Codex A on pane %1.
+	sums, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "work",
+			Authority: auth,
+			Agent:     &proto.AgentOccupant{Kind: "codex", ID: "01a2991c-0001-7000-8000-000000000001", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+			Witness:   &proto.AgentWitness{PaneID: "%1", MarkerGen: "proc-701-8001", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceInferred, ProcessPID: 701, ProcessStart: 8001},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := sums[agentSummaryKey(auth, "codex", "01a2991c-0001-7000-8000-000000000001")].Handle
+
+	// 2. User switches active pane to %2, where an unmatched agent produces
+	// session-wide AgentWitnessUnavailable on %2 (different pane ID from %1!).
+	now = now.Add(5 * time.Second)
+	_, unresolved, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "work",
+			Authority: auth,
+			Agent:     &proto.AgentOccupant{Kind: "codex", State: proto.AgentStateUnknown, Presence: proto.AgentPresenceDetected},
+			Witness:   &proto.AgentWitness{PaneID: "%2", Evidence: proto.AgentWitnessUnavailable},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unresolved) != 1 || unresolved[0].Handle != handle || unresolved[0].PaneID != "%1" || unresolved[0].ProcessPID != 701 || unresolved[0].ProcessStart != 8001 {
+		t.Fatalf("unavailable witness on active pane %%2 suppressed targeted probe of prior pane %%1: unresolved=%+v", unresolved)
+	}
+
+	// 3. Targeted probe confirms prior pane %1's inferred Codex exited -> closes cleanly.
+	store.reconcilePaneProbe(unresolved[0], proto.AgentWitnessAbsent)
+	rec, ok, _ := store.get(handle)
+	if !ok || rec.Status != "ended" || rec.Unverified || len(rec.Visits) != 1 || rec.Visits[0].EndReason != "exited" {
+		t.Fatalf("prior pane inferred Codex failed to close as exited when active pane %%2 was unavailable: %+v", rec)
 	}
 }

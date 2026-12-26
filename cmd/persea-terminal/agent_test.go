@@ -191,6 +191,34 @@ func TestAgentClientSecurityAndFailClosedResolution(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "partially delivered") || !strings.Contains(err.Error(), "text delivered, Enter not confirmed") || strings.Contains(err.Error(), "send refused") {
 		t.Fatalf("expected partial-delivery wording on partial HTTP 409, got: %v", err)
 	}
+
+	// Verify delivery_unknown JSON error (even on non-504 or 504 with partial_delivery) never says "send refused".
+	tsUnknown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/csrf":
+			http.SetCookie(w, &http.Cookie{Name: agentCSRFCookieName, Value: "tok-test", Path: "/"})
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/agent/v1/sessions/main/default/step1/input":
+			// Use non-504 HTTP status so the JSON error=="delivery_unknown" check
+			// (not only status==504) is directly exercised.
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"delivery_unknown","detail":"input was dispatched to tmux"}`))
+		case "/api/agent/v1/sessions/main/default/step2/input":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`{"error":"delivery_unknown","partial_delivery":true,"bytes_sent":5}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tsUnknown.Close()
+	err = runAgentCommand([]string{"--url", tsUnknown.URL, "send", "main/default/step1", "--text", "hello", "--enter"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || strings.Contains(err.Error(), "send refused") {
+		t.Fatalf("step-1 delivery_unknown wording mismatch: %v", err)
+	}
+	err = runAgentCommand([]string{"--url", tsUnknown.URL, "send", "main/default/step2", "--text", "hello", "--enter"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "partially delivered") || strings.Contains(err.Error(), "send refused") {
+		t.Fatalf("step-2 partial delivery_unknown wording mismatch: %v", err)
+	}
 }
 
 func TestRunAgentCommandClipboardLargeText(t *testing.T) {

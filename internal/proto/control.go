@@ -434,7 +434,9 @@ type Control struct {
 	InputBytes         []byte `json:"input_bytes,omitempty"`
 	ExpectCommand      string `json:"expect_command,omitempty"`
 	ExpectNormalScreen bool   `json:"expect_normal_screen,omitempty"`
+	ExpectedPaneID     string `json:"expected_pane_id,omitempty"`
 	PaneCommand        string `json:"pane_command,omitempty"`
+	PanePath           string `json:"pane_path,omitempty"`
 	// Guarded agent snapshot expectations (only on ControlAgentSnapshot).
 	AgentGen  string `json:"agent_gen,omitempty"`
 	AgentKind string `json:"agent_kind,omitempty"`
@@ -603,12 +605,15 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid history")
 		}
 	case "snapshot":
-		allowed["authority"], allowed["depth"] = true, true
+		allowed["authority"], allowed["depth"], allowed["mode"] = true, true, true
 		if c.Authority == nil || !c.Authority.Valid() {
 			return Control{}, fmt.Errorf("invalid snapshot")
 		}
 		if _, present := fields["depth"]; present && c.Depth <= 0 {
 			return Control{}, fmt.Errorf("invalid snapshot depth")
+		}
+		if c.Mode != "" && c.Mode != BrokerCapabilitySnapshotFacts {
+			return Control{}, fmt.Errorf("invalid snapshot mode")
 		}
 	case ControlAgentSnapshot:
 		allowed["authority"], allowed["depth"], allowed["pane"], allowed["agent_gen"], allowed["agent_kind"], allowed["agent_id"] = true, true, true, true, true, true
@@ -646,8 +651,8 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid agent_probe_ok mode")
 		}
 	case "agent_input":
-		allowed["authority"], allowed["input_bytes"], allowed["expect_command"], allowed["expect_normal_screen"] = true, true, true, true
-		if c.Authority == nil || !c.Authority.Valid() || len(c.InputBytes) == 0 || len(c.InputBytes) > MaxAgentInputBytes || len(c.ExpectCommand) > 128 {
+		allowed["authority"], allowed["input_bytes"], allowed["expect_command"], allowed["expect_normal_screen"], allowed["expected_pane_id"] = true, true, true, true, true
+		if c.Authority == nil || !c.Authority.Valid() || len(c.InputBytes) == 0 || len(c.InputBytes) > MaxAgentInputBytes || len(c.ExpectCommand) > 128 || (c.ExpectedPaneID != "" && !ValidAgentPaneID(c.ExpectedPaneID)) {
 			return Control{}, fmt.Errorf("invalid agent_input")
 		}
 	case ControlFileRoots:

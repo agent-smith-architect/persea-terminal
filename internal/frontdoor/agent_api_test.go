@@ -13,11 +13,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"persea-terminal/internal/broker"
 	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
 )
 
 func startRealBrokerForAgentTest(t *testing.T) (string, string, config.TmuxServer) {
@@ -864,5 +866,525 @@ func TestAgentInputSplitsEnterAndAbortsEnterOnHumanTakeover(t *testing.T) {
 	}
 	if st := s.agentActivity.status("main", "default", "work"); st.AgentActive == nil || st.AgentActive.AgentID != "partial-badge-agent" {
 		t.Fatalf("expected step-1 agent write badge to be recorded on partial delivery, got %+v", st.AgentActive)
+	}
+}
+
+func TestAgentInputSplitEnterPinsPaneIDAndRefusesPaneSwitch(t *testing.T) {
+	dir, brokerSock, tmuxSrv := startRealBrokerForAgentTest(t)
+	s, _ := newAgentTestFrontServer(t, dir, brokerSock)
+	h := s.handler()
+	uid := uint32(os.Geteuid())
+
+	// Create a second pane (paneB) in `work` running the SAME command ("sh") and
+	// pre-stage an unsubmitted command in paneB that MUST NEVER be executed.
+	paneAOut, err := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "display-message", "-p", "-t", "=work:", "#{pane_id}").Output()
+	if err != nil {
+		t.Fatalf("get paneA: %v", err)
+	}
+	paneA := strings.TrimSpace(string(paneAOut))
+	paneBOut, err := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=work:", "sh").Output()
+	if err != nil {
+		t.Fatalf("split paneB: %v", err)
+	}
+	paneB := strings.TrimSpace(string(paneBOut))
+
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	if csrfRec.Code != http.StatusNoContent {
+		t.Fatalf("csrf GET failed: %d", csrfRec.Code)
+	}
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	csrf := csrfCookieObj.Value
+
+	// Wait for both panes to settle on sh.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cmdA, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "display-message", "-p", "-t", paneA, "#{pane_current_command}").Output()
+		cmdB, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "display-message", "-p", "-t", paneB, "#{pane_current_command}").Output()
+		if strings.TrimSpace(string(cmdA)) == "sh" && strings.TrimSpace(string(cmdB)) == "sh" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Pre-stage an unsubmitted draft in paneB (without Enter).
+	markerFileB := filepath.Join(dir, "pane_b_must_not_submit")
+	draftB := "touch " + markerFileB
+	if out, err := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "send-keys", "-l", "-t", paneB, draftB).CombinedOutput(); err != nil {
+		t.Fatalf("stage draft in paneB: %v (%s)", err, string(out))
+	}
+
+	// Ensure paneA is active before step 1, then switch active pane to paneB
+	// during the settle window between step 1 (body) and step 2 (Enter).
+	if out, err := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "select-pane", "-t", paneA).CombinedOutput(); err != nil {
+		t.Fatalf("select paneA: %v (%s)", err, string(out))
+	}
+	bodyText := "printf 'PANE_A_ONLY_DRAFT'"
+	s.agentInputEnterDelay = 25 * time.Millisecond
+	s.agentInputAfterBodyHook = func() {
+		_ = exec.Command("tmux", "-S", tmuxSrv.SocketPath, "select-pane", "-t", paneB).Run()
+	}
+	rec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           bodyText,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "pane-pin-tester",
+	}, csrfCookieObj, csrf, nil)
+	s.agentInputAfterBodyHook = nil
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 precondition_failed on active pane switch before Enter, got %d %s", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Error           string `json:"error"`
+		Detail          string `json:"detail"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp.Error != "precondition_failed" || !errResp.PartialDelivery || errResp.BytesSent != len(bodyText) {
+		t.Fatalf("unexpected pane-switch partial delivery response: %+v (want precondition_failed, partial=true, bytes=%d)", errResp, len(bodyText))
+	}
+
+	// Pane B must NEVER have received Enter (its pre-staged draft must NOT execute).
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(markerFileB); !os.IsNotExist(err) {
+		outB, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "capture-pane", "-p", "-t", paneB).CombinedOutput()
+		t.Fatalf("pane B draft was submitted by split-Enter after active pane switch! paneB=%q", string(outB))
+	}
+}
+
+func TestAgentInputDeliveryUnknownAndLegacyBrokerPaneCompat(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "pt-ag-du-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	uid := uint32(os.Getuid())
+	auth := proto.Authority{
+		Realm:          "main",
+		Server:         "default",
+		UID:            uid,
+		SelectorKind:   "socket_name",
+		SelectorValue:  "default",
+		BootID:         "11111111-2222-3333-4444-555555555555",
+		ServerPID:      1234,
+		ServerStart:    5678,
+		SessionID:      "$1",
+		SessionCreated: 1700000000,
+	}
+
+	var mode atomic.Int32 // 1=step1 delivery_unknown, 2=step2 delivery_unknown, 3=legacy broker (no cap), 4=capable broker omitting Pane
+	var step2SawExpectedPane atomic.Bool
+	var inputCallCount atomic.Int32
+	var sawAtomicPayload atomic.Bool
+	var enterStepCount atomic.Int32
+	brokerSock := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := proto.ReadFrame(c)
+					if err != nil || frame.Type != proto.FrameControl {
+						return
+					}
+					ctrl, err := proto.DecodeControl(frame.Payload)
+					if err != nil {
+						return
+					}
+					switch ctrl.Type {
+					case "hello":
+						var caps []string
+						if mode.Load() != 3 {
+							caps = []string{proto.BrokerCapabilityAgentInputPanePin}
+						}
+						_ = writeControl(c, proto.Control{Type: "hello_ok", V: 1, Capabilities: caps})
+					case "inventory":
+						_ = writeControl(c, proto.Control{
+							Type: "inventory_ok",
+							Servers: []proto.ServerInventory{{
+								Label:  "default",
+								Status: "ok",
+								Sessions: []proto.Session{{
+									Authority:   auth,
+									Name:        "work",
+									Width:       80,
+									Height:      24,
+									PaneCommand: "sh",
+									PanePath:    "/tmp",
+								}},
+							}},
+						})
+					case "agent_input":
+						inputCallCount.Add(1)
+						m := mode.Load()
+						isEnter := len(ctrl.InputBytes) == 1 && ctrl.InputBytes[0] == '\r'
+						if isEnter {
+							enterStepCount.Add(1)
+						}
+						switch m {
+						case 1:
+							_ = writeControl(c, proto.Control{Type: "agent_input_refused", Code: "delivery_unknown"})
+						case 2:
+							if !isEnter {
+								_ = writeControl(c, proto.Control{Type: "agent_input_ok", Bytes: len(ctrl.InputBytes), Pane: "%1", PaneCommand: "sh"})
+							} else {
+								if ctrl.ExpectedPaneID == "%1" {
+									step2SawExpectedPane.Store(true)
+								}
+								_ = writeControl(c, proto.Control{Type: "agent_input_refused", Code: "delivery_unknown"})
+							}
+						case 3:
+							// Legacy broker without agent_input_pane_pin: must receive one atomic
+							// payload (text + CR) with empty ExpectedPaneID, never an unpinned split.
+							if ctrl.ExpectedPaneID != "" {
+								_ = writeControl(c, proto.Control{Type: "agent_input_refused", Code: "bad_request"})
+								continue
+							}
+							if string(ctrl.InputBytes) == "hello\r" {
+								sawAtomicPayload.Store(true)
+							}
+							_ = writeControl(c, proto.Control{Type: "agent_input_ok", Bytes: len(ctrl.InputBytes), PaneCommand: "sh"})
+						case 4:
+							// Capable broker that unexpectedly omits Pane on step 1: frontdoor
+							// must abort step 2 rather than sending an unpinned CR.
+							_ = writeControl(c, proto.Control{Type: "agent_input_ok", Bytes: len(ctrl.InputBytes), PaneCommand: "sh"})
+						}
+					default:
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	s, _ := newAgentTestFrontServer(t, dir, brokerSock)
+	s.agentInputEnterDelay = 10 * time.Millisecond
+	h := s.handler()
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	csrf := csrfCookieObj.Value
+
+	// Case 1: broker delivery_unknown on step 1 -> HTTP 504 delivery_unknown, partial_delivery=false.
+	mode.Store(1)
+	rec1 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text": "hello", "enter": true,
+	}, csrfCookieObj, csrf, nil)
+	if rec1.Code != http.StatusGatewayTimeout {
+		t.Fatalf("step-1 delivery_unknown status=%d want=504 body=%s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		Error           string `json:"error"`
+		PartialDelivery bool   `json:"partial_delivery"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil || resp1.Error != "delivery_unknown" || resp1.PartialDelivery {
+		t.Fatalf("unexpected step-1 delivery_unknown body: %+v (%s)", resp1, rec1.Body.String())
+	}
+
+	// Case 2: broker delivery_unknown on step 2 -> HTTP 504 delivery_unknown, partial_delivery=true, bytes_sent=5.
+	mode.Store(2)
+	rec2 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text": "hello", "enter": true,
+	}, csrfCookieObj, csrf, nil)
+	if rec2.Code != http.StatusGatewayTimeout {
+		t.Fatalf("step-2 delivery_unknown status=%d want=504 body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		Error           string `json:"error"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil || resp2.Error != "delivery_unknown" || !resp2.PartialDelivery || resp2.BytesSent != 5 {
+		t.Fatalf("unexpected step-2 delivery_unknown body: %+v (%s)", resp2, rec2.Body.String())
+	}
+	if !step2SawExpectedPane.Load() {
+		t.Fatalf("step 2 did not pass ExpectedPaneID=%%1 from step 1")
+	}
+
+	// Case 3: legacy broker without agent_input_pane_pin receives a single atomic send (no unpinned split).
+	mode.Store(3)
+	inputCallCount.Store(0)
+	enterStepCount.Store(0)
+	sawAtomicPayload.Store(false)
+	s.agentInputEnterDelay = 2 * time.Second
+	startLegacy := time.Now()
+	rec3 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text": "hello", "enter": true,
+	}, csrfCookieObj, csrf, nil)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("legacy broker atomic send failed: status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	if inputCallCount.Load() != 1 || enterStepCount.Load() != 0 || !sawAtomicPayload.Load() || time.Since(startLegacy) >= time.Second {
+		t.Fatalf("legacy broker did not fall back to single atomic send: calls=%d enters=%d atomic=%v elapsed=%v",
+			inputCallCount.Load(), enterStepCount.Load(), sawAtomicPayload.Load(), time.Since(startLegacy))
+	}
+
+	// Case 4: broker advertising agent_input_pane_pin but omitting Pane on step 1
+	// MUST abort step 2 with partial_delivery=true rather than sending an unpinned CR.
+	mode.Store(4)
+	inputCallCount.Store(0)
+	enterStepCount.Store(0)
+	s.agentInputEnterDelay = 10 * time.Millisecond
+	rec4 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text": "hello", "enter": true,
+	}, csrfCookieObj, csrf, nil)
+	if rec4.Code != http.StatusBadGateway {
+		t.Fatalf("missing Pane from capable broker status=%d want=502 body=%s", rec4.Code, rec4.Body.String())
+	}
+	var resp4 struct {
+		Error           string `json:"error"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+	}
+	if err := json.Unmarshal(rec4.Body.Bytes(), &resp4); err != nil || resp4.Error != "input_failed" || !resp4.PartialDelivery || resp4.BytesSent != 5 {
+		t.Fatalf("unexpected missing-pane partial delivery response: %+v (%s)", resp4, rec4.Body.String())
+	}
+	if inputCallCount.Load() != 1 || enterStepCount.Load() != 0 {
+		t.Fatalf("frontdoor sent unpinned step-2 Enter despite missing Pane: calls=%d enters=%d", inputCallCount.Load(), enterStepCount.Load())
+	}
+}
+
+func TestAgentWaitPollsPinnedSnapshotWithoutRepeatedInventory(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "pt-ag-wait-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	uid := uint32(os.Getuid())
+	auth := proto.Authority{
+		Realm:          "main",
+		Server:         "default",
+		UID:            uid,
+		SelectorKind:   "socket_name",
+		SelectorValue:  "default",
+		BootID:         "11111111-2222-3333-4444-555555555555",
+		ServerPID:      1234,
+		ServerStart:    5678,
+		SessionID:      "$1",
+		SessionCreated: 1700000000,
+	}
+
+	var invCalls atomic.Int32
+	var snapCalls atomic.Int32
+	var advertiseFacts atomic.Bool
+	advertiseFacts.Store(true)
+
+	brokerSock := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := proto.ReadFrame(c)
+					if err != nil || frame.Type != proto.FrameControl {
+						return
+					}
+					ctrl, err := proto.DecodeControl(frame.Payload)
+					if err != nil {
+						return
+					}
+					switch ctrl.Type {
+					case "hello":
+						var caps []string
+						if advertiseFacts.Load() {
+							caps = []string{proto.BrokerCapabilitySnapshotFacts}
+						}
+						_ = writeControl(c, proto.Control{Type: "hello_ok", V: 1, Capabilities: caps})
+					case "inventory":
+						n := invCalls.Add(1)
+						cmd := "sleep"
+						panePath := "/srv/initial"
+						if !advertiseFacts.Load() && n >= 3 {
+							cmd = "sh"
+							panePath = "/srv/legacy-refreshed"
+						}
+						_ = writeControl(c, proto.Control{
+							Type: "inventory_ok",
+							Servers: []proto.ServerInventory{{
+								Label:  "default",
+								Status: "ok",
+								Sessions: []proto.Session{{
+									Authority:   auth,
+									Name:        "work",
+									Width:       80,
+									Height:      24,
+									PaneCommand: cmd,
+									PanePath:    panePath,
+								}},
+							}},
+						})
+					case "snapshot":
+						n := snapCalls.Add(1)
+						rows := 1
+						meta := proto.Control{
+							Type:        "snapshot_ok",
+							Width:       80,
+							Height:      24,
+							Pane:        "%1",
+							FrozenAt:    time.Now().UnixMilli(),
+							Depth:       ctrl.Depth,
+							HistoryRows: &rows,
+						}
+						if advertiseFacts.Load() {
+							if ctrl.Mode != proto.BrokerCapabilitySnapshotFacts {
+								_ = writeControl(c, proto.Control{Type: "error", Code: "bad_mode"})
+								continue
+							}
+							if n < 3 {
+								meta.PaneCommand = "sleep"
+								meta.PanePath = "/srv/running"
+							} else {
+								meta.PaneCommand = "sh"
+								meta.PanePath = "/srv/done"
+							}
+						}
+						_ = writeControl(c, meta)
+						outText := "prompt$\n"
+						if n >= 3 {
+							outText = "READY_LEGACY_MATCH\n"
+						}
+						_ = proto.WriteFrame(c, proto.FrameData, []byte(outText))
+						_ = writeControl(c, proto.Control{Type: "snapshot_end"})
+					default:
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	s, _ := newAgentTestFrontServer(t, dir, brokerSock)
+	h := s.handler()
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	csrf := csrfCookieObj.Value
+
+	// 1. expect_command waits across 3 snapshot polls and matches WITHOUT repeating inventory!
+	invCalls.Store(0)
+	snapCalls.Store(0)
+	rec1 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"expect_command": "sh",
+		"timeout_ms":     3000,
+	}, csrfCookieObj, csrf, nil)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("wait expect_command failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var w1 struct {
+		Matched     bool   `json:"matched"`
+		Reason      string `json:"reason"`
+		PaneCommand string `json:"pane_command"`
+		PanePath    string `json:"pane_path"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &w1); err != nil {
+		t.Fatal(err)
+	}
+	if !w1.Matched || w1.Reason != "command" || w1.PaneCommand != "sh" || w1.PanePath != "/srv/done" {
+		t.Fatalf("unexpected wait expect_command result: %+v", w1)
+	}
+	if gotInv, gotSnap := invCalls.Load(), snapCalls.Load(); gotInv != 1 || gotSnap < 3 {
+		t.Fatalf("expect_command polled inventory=%d snapshot=%d, want inventory=1 snapshot>=3", gotInv, gotSnap)
+	}
+
+	// 2. command_changed_from also resolves from pinned snapshot facts with strictly 1 inventory!
+	invCalls.Store(0)
+	snapCalls.Store(0)
+	rec2 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"command_changed_from": "sleep",
+		"timeout_ms":           3000,
+	}, csrfCookieObj, csrf, nil)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("wait command_changed_from failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var w2 struct {
+		Matched     bool   `json:"matched"`
+		Reason      string `json:"reason"`
+		PaneCommand string `json:"pane_command"`
+		PanePath    string `json:"pane_path"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &w2); err != nil {
+		t.Fatal(err)
+	}
+	if !w2.Matched || w2.Reason != "command" || w2.PaneCommand != "sh" || w2.PanePath != "/srv/done" {
+		t.Fatalf("unexpected wait command_changed_from result: %+v", w2)
+	}
+	if gotInv, gotSnap := invCalls.Load(), snapCalls.Load(); gotInv != 1 || gotSnap < 3 {
+		t.Fatalf("command_changed_from polled inventory=%d snapshot=%d, want inventory=1 snapshot>=3", gotInv, gotSnap)
+	}
+
+	// 3. Backwards compatibility: older broker without snapshot_facts still succeeds via fallback.
+	advertiseFacts.Store(false)
+	invCalls.Store(0)
+	snapCalls.Store(0)
+	rec3 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"expect_command": "sh",
+		"timeout_ms":     3000,
+	}, csrfCookieObj, csrf, nil)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("legacy wait fallback failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+	var w3 struct {
+		Matched     bool   `json:"matched"`
+		PaneCommand string `json:"pane_command"`
+		PanePath    string `json:"pane_path"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &w3); err != nil || !w3.Matched || w3.PaneCommand != "sh" || w3.PanePath != "/srv/legacy-refreshed" {
+		t.Fatalf("unexpected legacy wait result: %+v body=%s", w3, rec3.Body.String())
+	}
+
+	// 4. Legacy broker text/match wait without snapshot_facts also refreshes pane_command and pane_path.
+	invCalls.Store(0)
+	snapCalls.Store(0)
+	rec4 := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"match":      "READY_LEGACY_MATCH",
+		"timeout_ms": 3000,
+	}, csrfCookieObj, csrf, nil)
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("legacy match wait failed: %d %s", rec4.Code, rec4.Body.String())
+	}
+	var w4 struct {
+		Matched     bool   `json:"matched"`
+		Reason      string `json:"reason"`
+		PaneCommand string `json:"pane_command"`
+		PanePath    string `json:"pane_path"`
+	}
+	if err := json.Unmarshal(rec4.Body.Bytes(), &w4); err != nil || !w4.Matched || w4.Reason != "match" || w4.PaneCommand != "sh" || w4.PanePath != "/srv/legacy-refreshed" {
+		t.Fatalf("legacy text wait returned stale pane metadata: %+v body=%s", w4, rec4.Body.String())
 	}
 }

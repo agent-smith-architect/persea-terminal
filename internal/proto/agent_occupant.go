@@ -41,10 +41,12 @@ const (
 	AgentWitnessUnavailable  = "unavailable"
 
 	// Broker capabilities negotiated via hello_ok for mixed-version safety.
-	BrokerCapabilityAgentWitness   = "agent_witness"
-	BrokerCapabilityAgentWitnessV2 = "agent_witness_v2"
-	BrokerCapabilityAgentSnapshot  = "agent_snapshot"
-	BrokerCapabilityFileHome       = "file_home"
+	BrokerCapabilityAgentWitness      = "agent_witness"
+	BrokerCapabilityAgentWitnessV2    = "agent_witness_v2"
+	BrokerCapabilityAgentSnapshot     = "agent_snapshot"
+	BrokerCapabilitySnapshotFacts     = "snapshot_facts"
+	BrokerCapabilityAgentInputPanePin = "agent_input_pane_pin"
+	BrokerCapabilityFileHome          = "file_home"
 
 	// AgentWitnessSource values distinguish hook-published markers from local
 	// foreground process witnesses and daemon-inferred identities.

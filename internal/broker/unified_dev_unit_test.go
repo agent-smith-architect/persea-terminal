@@ -3,7 +3,9 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,10 +194,14 @@ func TestUnifiedDevCommandErrorConsumesDecodedRemainder(t *testing.T) {
 		unit := &unifiedDevUnit{owner: effects, done: make(chan struct{})}
 		read := make(chan []byte, 1)
 		read <- chunk
-		err := unit.finishCommand(context.Background(), controlmode.NewDecoder(), read, newObserverReadResult(),
-			unifiedDevCommand{blocks: 1, done: make(chan unifiedDevCommandResult, 1)})
-		if err == nil {
-			t.Fatal("rejected command was accepted")
+		done := make(chan unifiedDevCommandResult, 1)
+		err, fatal := unit.finishCommand(context.Background(), controlmode.NewDecoder(), read, newObserverReadResult(),
+			unifiedDevCommand{blocks: 1, done: done})
+		if err == nil || fatal {
+			t.Fatalf("rejected command must return non-fatal error: err=%v fatal=%v", err, fatal)
+		}
+		if len(done) != 0 {
+			t.Fatalf("finishCommand must not send on request.done directly; got %d replies", len(done))
 		}
 		assertRemainderKept(t, holder)
 	})
@@ -299,4 +305,204 @@ func TestUnifiedDevPublishEventMovesWedgedSubscriberToCatchUp(t *testing.T) {
 	if healthy.closeReason() != "" {
 		t.Fatalf("healthy subscriber carries a close reason %q", healthy.closeReason())
 	}
+}
+
+// TestUnifiedDevObserverPostEndStreamErrorSingleReplyAndTeardown verifies
+// Finding #2: fatal stream errors (%pause, %extended-output, ingestion errors)
+// arriving after the final %end in the same decoded chunk have a single reply
+// owner (never double-sending on the one-slot done channel even if abandoned),
+// propagate to observer failure teardown, preserve ordinary %error rejections,
+// and respect the multi-block final-block boundary.
+func TestUnifiedDevObserverPostEndStreamErrorSingleReplyAndTeardown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("finishCommand_post_end_stream_faults_and_final_block_boundary", func(t *testing.T) {
+		newUnit := func(aborted bool) (*unifiedDevUnit, *unifiedDevBirth) {
+			effects := &UnifiedDevPaneEffects{panes: map[string]*unifiedDevBirth{}}
+			holder := &unifiedDevBirth{
+				owner: effects, server: "main", name: "target", ready: make(chan struct{}), aborted: aborted,
+				witness: controlmode.PaneWitness{
+					Session: controlmode.SessionWitness{Server: "main", Session: "$7", ControlGeneration: 1},
+					Window:  "@7", Pane: "%7", Incarnation: "incarnation-7",
+				},
+			}
+			effects.panes["%7"] = holder
+			return &unifiedDevUnit{owner: effects, done: make(chan struct{})}, holder
+		}
+
+		cases := []struct {
+			name    string
+			blocks  int
+			chunk   []byte
+			aborted bool
+			wantErr error
+		}{
+			{
+				name:    "pause_after_end_same_chunk",
+				blocks:  1,
+				chunk:   []byte("%begin 100 1 0\n%end 100 1 0\n%pause %7\n"),
+				wantErr: ErrUnifiedObserverFlowControl,
+			},
+			{
+				name:    "extended_output_after_end_same_chunk",
+				blocks:  1,
+				chunk:   []byte("%begin 100 1 0\n%end 100 1 0\n%extended-output %7 0 : hello\n"),
+				wantErr: ErrUnifiedObserverFlowControl,
+			},
+			{
+				name:    "ingestion_error_after_end_same_chunk",
+				blocks:  1,
+				chunk:   []byte("%begin 100 1 0\n%end 100 1 0\n%output %7 after-end\n"),
+				aborted: true,
+				wantErr: unifiedjournal.ErrInvalidated,
+			},
+			{
+				name:    "pause_after_second_block_boundary",
+				blocks:  2,
+				chunk:   []byte("%begin 100 1 0\n%end 100 1 0\n%output %7 between\n%begin 100 2 0\n%end 100 2 0\n%pause %7\n"),
+				wantErr: ErrUnifiedObserverFlowControl,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				unit, _ := newUnit(tc.aborted)
+				read := make(chan []byte, 1)
+				read <- tc.chunk
+				done := make(chan unifiedDevCommandResult, 1)
+				err, fatal := unit.finishCommand(context.Background(), controlmode.NewDecoder(), read, newObserverReadResult(),
+					unifiedDevCommand{blocks: tc.blocks, done: done})
+				if !fatal || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("finishCommand(%s) = (err=%v, fatal=%t), want (errors.Is %v, fatal=true)", tc.name, err, fatal, tc.wantErr)
+				}
+				if len(done) != 0 {
+					t.Fatalf("finishCommand wrote directly to request.done (%d items); caller must be single reply owner", len(done))
+				}
+			})
+		}
+
+		// Two-block command must wait for block 2 before completing, and keep post-block-2 output.
+		unit, holder := newUnit(false)
+		read := make(chan []byte, 2)
+		read <- []byte("%begin 100 1 0\n%end 100 1 0\n%output %7 mid\n")
+		read <- []byte("%begin 100 2 0\n%end 100 2 0\n%output %7 post\n")
+		done := make(chan unifiedDevCommandResult, 1)
+		err, fatal := unit.finishCommand(context.Background(), controlmode.NewDecoder(), read, newObserverReadResult(),
+			unifiedDevCommand{blocks: 2, done: done})
+		if err != nil || fatal {
+			t.Fatalf("valid 2-block command failed: err=%v fatal=%t", err, fatal)
+		}
+		if len(done) != 0 {
+			t.Fatalf("finishCommand wrote directly to request.done on success")
+		}
+		holder.mu.Lock()
+		defer holder.mu.Unlock()
+		var gotBytes bytes.Buffer
+		for _, obs := range holder.pending {
+			gotBytes.Write(obs.Data)
+		}
+		if gotBytes.String() != "midpost" {
+			t.Fatalf("2-block boundary lost output: got=%q pending=%+v", gotBytes.String(), holder.pending)
+		}
+	})
+
+	t.Run("serve_tears_down_on_post_end_pause_without_double_send_deadlock", func(t *testing.T) {
+		fixture := newAdoptionFixture(t, 4)
+		// Once adopted, switch the observer read stream to synthetic injection
+		// so the injected %begin/%end + %pause chunk is delivered deterministically
+		// without racing tmux's real display-message output.
+		switchToInject := make(chan struct{})
+		injectChunk := make(chan []byte, 1)
+		var hooked atomic.Bool
+		fixture.effects.observerReadLoop = func(unit *unifiedDevUnit, read chan []byte, result *observerReadResult) {
+			if hooked.Swap(true) {
+				unifiedDevReadLoop(unit.ptmx, read, result, unit.done, &unit.readFailed)
+				return
+			}
+			source := make(chan []byte, 16)
+			sourceResult := newObserverReadResult()
+			unit.memory.hold()
+			go func() {
+				defer unit.memory.done()
+				unifiedDevReadLoop(unit.ptmx, source, sourceResult, unit.done, &unit.readFailed)
+			}()
+			for {
+				select {
+				case <-switchToInject:
+					for {
+						select {
+						case chunk := <-injectChunk:
+							select {
+							case read <- chunk:
+							case <-unit.done:
+								return
+							}
+						case <-unit.done:
+							return
+						}
+					}
+				case chunk := <-source:
+					select {
+					case read <- chunk:
+					case <-switchToInject:
+						continue
+					case <-unit.done:
+						return
+					}
+				case <-sourceResult.done():
+					result.finish(sourceResult.err)
+					return
+				case <-unit.done:
+					return
+				}
+			}
+		}
+
+		reaped := make(chan *unifiedDevUnit, 1)
+		fixture.effects.unitReapEdge = func(unit *unifiedDevUnit, _ []controlmode.PaneWitness) {
+			select {
+			case reaped <- unit:
+			default:
+			}
+		}
+
+		session := fixture.startPaneCommand(t, "post-end-pause", "exec cat")
+		if _, err := fixture.effects.AdoptSession(context.Background(), session); err != nil {
+			t.Fatal(err)
+		}
+		close(switchToInject)
+		fixture.effects.mu.Lock()
+		unit := fixture.effects.units[session]
+		fixture.effects.mu.Unlock()
+		if unit == nil {
+			t.Fatal("missing observer unit")
+		}
+
+		// Submit a command with an UNCONSUMED 1-slot done channel (simulating a
+		// caller that timed out/abandoned result) AND inject a chunk carrying
+		// %begin/%end + %pause together. With a single reply owner, serve()
+		// delivers exactly one error reply and immediately tears down the unit.
+		abandoned := make(chan unifiedDevCommandResult, 1)
+		unit.commands <- unifiedDevCommand{
+			server: fixture.effects.server,
+			args:   []string{"display-message", "-p", "ok"},
+			blocks: 1,
+			done:   abandoned,
+		}
+		injectChunk <- []byte("%begin 999 1 0\n%end 999 1 0\n%pause %1\n")
+
+		select {
+		case deadUnit := <-reaped:
+			if deadUnit != unit || !errors.Is(deadUnit.exitErr, ErrUnifiedObserverFlowControl) {
+				t.Fatalf("observer did not tear down with flow-control error: same=%t err=%v", deadUnit == unit, deadUnit.exitErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("observer deadlocked or bypassed teardown after post-end pause")
+		}
+		if len(abandoned) != 1 {
+			t.Fatalf("expected exactly 1 reply on abandoned channel, got %d", len(abandoned))
+		}
+		if got := <-abandoned; !errors.Is(got.err, ErrUnifiedObserverFlowControl) {
+			t.Fatalf("reply on abandoned channel = %v, want ErrUnifiedObserverFlowControl", got.err)
+		}
+	})
 }

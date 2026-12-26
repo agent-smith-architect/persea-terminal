@@ -918,3 +918,58 @@ func TestBrokerImageStageExtendsDeadlinePastSetupTimeoutAndRestoresAfter(t *test
 		t.Fatalf("post-stage idle connection did not restore SetupTimeout: err=%v elapsed=%v", readErr, elapsed)
 	}
 }
+
+func TestImageStagerWriteFailurePreservesLiveManagedImages(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"random", "open", "write", "short-write", "file-sync", "close", "rename"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+			stager := deterministicImageStager(t, dir, now)
+
+			// Fill directory to exact imageFileLimit (64) with live unexpired managed images.
+			oldestName := fmt.Sprintf("img-%032x.png", 0)
+			for i := 0; i < imageFileLimit; i++ {
+				name := fmt.Sprintf("img-%032x.png", i)
+				writeSizedImageEntry(t, dir, name, 1024, now.Add(-time.Hour+time.Duration(i)*time.Second))
+			}
+
+			origOpen, origWrite := stager.openFile, stager.writeFile
+			origFileSync, origClose := stager.fileSync, stager.closeFile
+			switch failure {
+			case "random":
+				stager.randomRead = func([]byte) (int, error) { return 0, errors.New("injected rand") }
+			case "open":
+				stager.openFile = func(string, int, os.FileMode) (*os.File, error) { return nil, errors.New("injected open") }
+			case "write":
+				stager.writeFile = func(*os.File, []byte) (int, error) { return 0, errors.New("injected write") }
+			case "short-write":
+				stager.writeFile = func(f *os.File, d []byte) (int, error) { return len(d) - 1, nil }
+			case "file-sync":
+				stager.fileSync = func(*os.File) error { return errors.New("injected sync") }
+			case "close":
+				stager.closeFile = func(f *os.File) error { _ = origClose(f); return errors.New("injected close") }
+			case "rename":
+				stager.renameFile = func(string, string) error { return errors.New("injected rename") }
+			}
+			_ = origOpen
+			_ = origWrite
+			_ = origFileSync
+
+			got := stager.stage("image/png", imagePNG)
+			if !reflect.DeepEqual(got, proto.Control{Type: proto.ControlImageRefused, Code: proto.ImageRefusalIO}) {
+				t.Fatalf("failure %s response = %+v, want IO refusal", failure, got)
+			}
+			// Every single existing live managed image (including the oldest) must survive.
+			if _, err := os.Lstat(filepath.Join(dir, oldestName)); err != nil {
+				t.Fatalf("failing image upload (%s) evicted oldest live image %q: %v", failure, oldestName, err)
+			}
+			if names := imageNames(t, dir); len(names) != imageFileLimit {
+				t.Fatalf("failing image upload (%s) altered staging count: got %d want %d", failure, len(names), imageFileLimit)
+			}
+		})
+	}
+}

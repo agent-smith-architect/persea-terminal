@@ -92,8 +92,26 @@ func joinTmuxAnd(clauses []string) string {
 
 type agentInputOutcome struct {
 	code        string
+	paneID      string
 	paneCommand string
 	alternate   bool
+}
+
+var agentInputCommandRunner = runAgentInputExec
+
+func runAgentInputExec(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, stderr limitedBuffer
+	out.max = 64 * 1024
+	stderr.max = 64 * 1024
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return false, "", "", err
+	}
+	err := cmd.Wait()
+	return true, out.String(), stderr.String(), err
 }
 
 func tmuxDoubleQuote(s string) string {
@@ -137,6 +155,19 @@ func guardedAgentInputScript(
 	expectNormalScreen bool,
 	okSentinel, failSentinel, staleSentinel string,
 ) ([]string, string, error) {
+	return guardedAgentInputScriptPinned(s, want, paneID, false, input, expectCommand, expectNormalScreen, okSentinel, failSentinel, staleSentinel)
+}
+
+func guardedAgentInputScriptPinned(
+	s config.TmuxServer,
+	want proto.Authority,
+	paneID string,
+	pinPane bool,
+	input []byte,
+	expectCommand string,
+	expectNormalScreen bool,
+	okSentinel, failSentinel, staleSentinel string,
+) ([]string, string, error) {
 	if !validSessionID(want.SessionID) || !validPaneID(paneID) || !validBootIDForTmuxBlock(want.BootID) {
 		return nil, "", errStaleTarget
 	}
@@ -170,11 +201,12 @@ func guardedAgentInputScript(
 	// `persea-attach-*` shadow session). At `-t =<SessionID>:`, tmux resolves
 	// that session's active window and active pane, so `#{==:#{pane_id},%pane}`
 	// atomically verifies session ownership AND active window/pane state.
-	sessionCond := joinTmuxAnd([]string{
+	incCond := joinTmuxAnd([]string{
 		fmt.Sprintf("#{==:#{session_id},%s}", want.SessionID),
 		fmt.Sprintf("#{==:#{session_created},%s}", strconv.FormatInt(want.SessionCreated, 10)),
-		fmt.Sprintf("#{==:#{pane_id},%s}", paneID),
 	})
+	paneCond := fmt.Sprintf("#{==:#{pane_id},%s}", paneID)
+	sessionCond := joinTmuxAnd([]string{incCond, paneCond})
 
 	guardClauses := []string{
 		"#{==:#{pane_synchronized},0}",
@@ -197,27 +229,59 @@ func guardedAgentInputScript(
 	script.WriteByte(' ')
 	script.WriteString(tmuxDoubleQuote(incarnationCondition(want)))
 	script.WriteString(" {\n")
-	script.WriteString("  if-shell -F -t ")
-	script.WriteString(sessionTarget)
-	script.WriteString(" '")
-	script.WriteString(sessionCond)
-	script.WriteString("' {\n")
-	script.WriteString("    if-shell -F -t ")
-	script.WriteString(paneID)
-	script.WriteString(" '")
-	script.WriteString(guardCond)
-	script.WriteString("' {\n")
-	for _, cmdLine := range cmds {
-		script.WriteString("      ")
-		script.WriteString(cmdLine)
-		script.WriteByte('\n')
+	if pinPane {
+		script.WriteString("  if-shell -F -t ")
+		script.WriteString(sessionTarget)
+		script.WriteString(" '")
+		script.WriteString(incCond)
+		script.WriteString("' {\n")
+		script.WriteString("    if-shell -F -t ")
+		script.WriteString(sessionTarget)
+		script.WriteString(" '")
+		script.WriteString(paneCond)
+		script.WriteString("' {\n")
+		script.WriteString("      if-shell -F -t ")
+		script.WriteString(paneID)
+		script.WriteString(" '")
+		script.WriteString(guardCond)
+		script.WriteString("' {\n")
+		for _, cmdLine := range cmds {
+			script.WriteString("        ")
+			script.WriteString(cmdLine)
+			script.WriteByte('\n')
+		}
+		script.WriteString("      } {\n")
+		script.WriteString(fmt.Sprintf("        display-message -p -t %s -F '%s'\n", paneID, failFormat))
+		script.WriteString("      }\n")
+		script.WriteString("    } {\n")
+		script.WriteString(fmt.Sprintf("      display-message -p -t %s -F '%s'\n", sessionTarget, failFormat))
+		script.WriteString("    }\n")
+		script.WriteString("  } {\n")
+		script.WriteString(fmt.Sprintf("    display-message -p '%s'\n", staleSentinel))
+		script.WriteString("  }\n")
+	} else {
+		script.WriteString("  if-shell -F -t ")
+		script.WriteString(sessionTarget)
+		script.WriteString(" '")
+		script.WriteString(sessionCond)
+		script.WriteString("' {\n")
+		script.WriteString("    if-shell -F -t ")
+		script.WriteString(paneID)
+		script.WriteString(" '")
+		script.WriteString(guardCond)
+		script.WriteString("' {\n")
+		for _, cmdLine := range cmds {
+			script.WriteString("      ")
+			script.WriteString(cmdLine)
+			script.WriteByte('\n')
+		}
+		script.WriteString("    } {\n")
+		script.WriteString(fmt.Sprintf("      display-message -p -t %s -F '%s'\n", paneID, failFormat))
+		script.WriteString("    }\n")
+		script.WriteString("  } {\n")
+		script.WriteString(fmt.Sprintf("    display-message -p '%s'\n", staleSentinel))
+		script.WriteString("  }\n")
 	}
-	script.WriteString("    } {\n")
-	script.WriteString(fmt.Sprintf("      display-message -p -t %s -F '%s'\n", paneID, failFormat))
-	script.WriteString("    }\n")
-	script.WriteString("  } {\n")
-	script.WriteString(fmt.Sprintf("    display-message -p '%s'\n", staleSentinel))
-	script.WriteString("  }\n")
 	script.WriteString("} {\n")
 	script.WriteString(fmt.Sprintf("  display-message -p '%s'\n", staleSentinel))
 	script.WriteString("}\n")
@@ -229,6 +293,18 @@ func runGuardedAgentInput(
 	s config.TmuxServer,
 	want proto.Authority,
 	paneID string,
+	input []byte,
+	expectCommand string,
+	expectNormalScreen bool,
+) (agentInputOutcome, error) {
+	return runGuardedAgentInputPinned(s, want, paneID, false, input, expectCommand, expectNormalScreen)
+}
+
+func runGuardedAgentInputPinned(
+	s config.TmuxServer,
+	want proto.Authority,
+	paneID string,
+	pinPane bool,
 	input []byte,
 	expectCommand string,
 	expectNormalScreen bool,
@@ -245,21 +321,20 @@ func runGuardedAgentInput(
 	if err != nil {
 		return agentInputOutcome{}, err
 	}
-	argv, script, err := guardedAgentInputScript(s, want, paneID, input, expectCommand, expectNormalScreen, okSentinel, failSentinel, staleSentinel)
+	argv, script, err := guardedAgentInputScriptPinned(s, want, paneID, pinPane, input, expectCommand, expectNormalScreen, okSentinel, failSentinel, staleSentinel)
 	if err != nil {
+		if errors.Is(err, errStaleTarget) {
+			return agentInputOutcome{code: "stale_target"}, nil
+		}
 		return agentInputOutcome{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdin = strings.NewReader(script)
-	var out, stderr limitedBuffer
-	out.max = 64 * 1024
-	stderr.max = 64 * 1024
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	line := strings.TrimRight(out.String(), "\r\n")
+	started, stdout, _, runErr := agentInputCommandRunner(ctx, argv, script)
+	if !started {
+		return agentInputOutcome{}, fmt.Errorf("agent input start failed: %w", runErr)
+	}
+	line := strings.TrimRight(stdout, "\r\n")
 	if line == staleSentinel {
 		return agentInputOutcome{code: "stale_target"}, nil
 	}
@@ -267,6 +342,7 @@ func runGuardedAgentInput(
 		parts := strings.SplitN(line, "\t", 3)
 		if len(parts) == 3 && (parts[1] == "0" || parts[1] == "1") {
 			return agentInputOutcome{
+				paneID:      paneID,
 				paneCommand: sanitizePaneFact(parts[2], 64),
 				alternate:   parts[1] == "1",
 			}, nil
@@ -282,13 +358,11 @@ func runGuardedAgentInput(
 			}, nil
 		}
 	}
-	if runErr != nil {
-		if err := revalidateSnapshotTarget(s, want, paneID); errors.Is(err, errStaleTarget) {
-			return agentInputOutcome{code: "stale_target"}, nil
-		}
-		return agentInputOutcome{}, fmt.Errorf("agent input failed: %w", runErr)
-	}
-	return agentInputOutcome{code: "stale_target"}, nil
+	// Once tmux source-file - has started, one or more 512-byte input chunks
+	// may already have been delivered before a timeout, exit error, or missing
+	// sentinel. Never report a definitive refusal without an explicit rejection
+	// sentinel from tmux.
+	return agentInputOutcome{code: "delivery_unknown"}, nil
 }
 
 func (s *Server) agentInput(writer *lockedWriter, ctrl proto.Control) {
@@ -300,7 +374,7 @@ func (s *Server) agentInput(writer *lockedWriter, ctrl proto.Control) {
 			Alternate:   alternate,
 		})
 	}
-	if ctrl.Authority == nil || len(ctrl.InputBytes) == 0 || len(ctrl.InputBytes) > proto.MaxAgentInputBytes || !validExpectCommand(ctrl.ExpectCommand) {
+	if ctrl.Authority == nil || len(ctrl.InputBytes) == 0 || len(ctrl.InputBytes) > proto.MaxAgentInputBytes || !validExpectCommand(ctrl.ExpectCommand) || (ctrl.ExpectedPaneID != "" && !validPaneID(ctrl.ExpectedPaneID)) {
 		refuse("bad_request", "", false)
 		return
 	}
@@ -314,19 +388,29 @@ func (s *Server) agentInput(writer *lockedWriter, ctrl proto.Control) {
 		refuse("stale_target", "", false)
 		return
 	}
-	outcome, err := runGuardedAgentInput(server, *ctrl.Authority, d.PaneID, ctrl.InputBytes, ctrl.ExpectCommand, ctrl.ExpectNormalScreen)
+	targetPane := d.PaneID
+	pinPane := false
+	if ctrl.ExpectedPaneID != "" {
+		targetPane = ctrl.ExpectedPaneID
+		pinPane = true
+	}
+	outcome, err := runGuardedAgentInputPinned(server, *ctrl.Authority, targetPane, pinPane, ctrl.InputBytes, ctrl.ExpectCommand, ctrl.ExpectNormalScreen)
 	if err != nil {
 		brokerLogf("component=broker event=agent_input_failed realm=%q server=%q session=%q", s.config.Realm, server.Label, ctrl.Authority.SessionID)
 		refuse("input_failed", "", false)
 		return
 	}
 	if outcome.code != "" {
+		if outcome.code == "delivery_unknown" {
+			brokerLogf("component=broker event=agent_input_delivery_unknown realm=%q server=%q session=%q", s.config.Realm, server.Label, ctrl.Authority.SessionID)
+		}
 		refuse(outcome.code, outcome.paneCommand, outcome.alternate)
 		return
 	}
 	_ = writer.control(proto.Control{
 		Type:        "agent_input_ok",
 		Bytes:       len(ctrl.InputBytes),
+		Pane:        outcome.paneID,
 		PaneCommand: outcome.paneCommand,
 		Alternate:   outcome.alternate,
 	})

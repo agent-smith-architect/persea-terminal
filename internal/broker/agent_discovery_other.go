@@ -56,6 +56,16 @@ type agentDiscoveryEnv struct{}
 
 func defaultAgentDiscoveryEnv(uint32) agentDiscoveryEnv { return agentDiscoveryEnv{} }
 
+func procInspectorForEnv(agentDiscoveryEnv) agentProcInspector { return nil }
+
+func candidatesNeedProcScan([]discoveryCandidate) bool { return false }
+
+func parseSyntheticProcGen(string) (int, uint64, bool) { return 0, 0, false }
+
+func probeInferredCodexProcess(context.Context, agentDiscoveryEnv, string) discoveryOutcome {
+	return discoveryUnavailable
+}
+
 func discoverBatchAgents(context.Context, agentDiscoveryEnv, []discoveryCandidate, map[string]stickyCodexBinding) batchDiscoveryResult {
 	return batchDiscoveryResult{}
 }

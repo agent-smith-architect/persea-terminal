@@ -138,7 +138,10 @@ func (s *imageStager) stage(declared string, data []byte) proto.Control {
 	if media == "" || media != declared {
 		return imageRefused(proto.ImageRefusalUnsupportedType)
 	}
-	if _, _, err := s.reapAndAccount(int64(len(data)), true); err != nil {
+	incoming := int64(len(data))
+	// Phase 1: reap expired entries and confirm unmanaged files leave enough
+	// room, WITHOUT evicting live managed entries before the write succeeds.
+	if err := s.checkCapacityWithoutLiveEviction(incoming); err != nil {
 		if err == errImageCapacity {
 			return imageRefused(proto.ImageRefusalCapacity)
 		}
@@ -150,18 +153,23 @@ func (s *imageStager) stage(declared string, data []byte) proto.Control {
 		return imageRefused(proto.ImageRefusalIO)
 	}
 	id := hex.EncodeToString(rawID)
-	tempPath := filepath.Join(s.dir, ".img-"+id+".tmp")
+	tempBase := ".img-" + id + ".tmp"
+	tempPath := filepath.Join(s.dir, tempBase)
 	finalPath := filepath.Join(s.dir, "img-"+id+ext)
+	finalBase := filepath.Base(finalPath)
 	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY | syscall.O_NOFOLLOW
 	file, err := s.openFile(tempPath, flags, 0600)
 	if err != nil {
 		return imageRefused(proto.ImageRefusalIO)
 	}
 	failed := true
+	published := false
 	defer func() {
 		if failed {
 			_ = s.removeFile(tempPath)
-			_ = s.removeFile(finalPath)
+			if published {
+				_ = s.removeFile(finalPath)
+			}
 		}
 	}()
 	if n, err := s.writeFile(file, data); err != nil || n != len(data) {
@@ -176,6 +184,16 @@ func (s *imageStager) stage(declared string, data []byte) proto.Control {
 		return imageRefused(proto.ImageRefusalIO)
 	}
 	if err := s.renameFile(tempPath, finalPath); err != nil {
+		return imageRefused(proto.ImageRefusalIO)
+	}
+	published = true
+	// Phase 2: only after finalPath is atomically published, evict oldest
+	// unrelated managed files (excluding finalBase) to enforce quota before
+	// syncing the directory so a failed rename never destroys live attachments.
+	if err := s.evictForPendingTemp(incoming, finalBase); err != nil {
+		if err == errImageCapacity {
+			return imageRefused(proto.ImageRefusalCapacity)
+		}
 		return imageRefused(proto.ImageRefusalIO)
 	}
 	directory, err := s.openDirectory()

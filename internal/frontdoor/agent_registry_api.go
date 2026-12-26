@@ -17,11 +17,14 @@ import (
 )
 
 const (
-	agentRegistryRecoveryInterval     = 60 * time.Second
-	agentRegistryRecoveryMaxAge       = 55 * time.Second
-	agentRegistryLiveRecoveryInterval = 10 * time.Second
-	agentRegistryLiveRecoveryMaxAge   = 9 * time.Second
-	agentRefDescriptorMaxBytes        = 128 << 10
+	agentRegistryRecoveryInterval        = 60 * time.Second
+	agentRegistryRecoveryMaxAge          = 55 * time.Second
+	agentRegistryLiveRecoveryInterval    = 10 * time.Second
+	agentRegistryLiveRecoveryMaxAge      = 9 * time.Second
+	agentRegistryLiveRecoveryBackoffStep = 10 * time.Second
+	agentRegistryLiveRecoveryMaxBackoff  = 45 * time.Second
+	agentRegistryLiveRecoveryMaxSteps    = 4
+	agentRefDescriptorMaxBytes           = 128 << 10
 )
 
 var errBrokerAgentSnapshotUnsupported = errors.New("broker does not support guarded agent snapshots")
@@ -311,13 +314,18 @@ func (s *Server) observeRealmAgentInventory(
 	}
 	completeServers := map[string]bool{}
 	completeSessionServers := map[string]bool{}
+	incompleteRealm := false
 	var sessions []agentObservedSession
 	for _, bs := range res.servers {
 		if bs.Status == "ok" && bs.Error == "" {
 			completeSessionServers[bs.Label] = true
 			if !bs.AgentTruncated {
 				completeServers[bs.Label] = true
+			} else {
+				incompleteRealm = true
 			}
+		} else if bs.Status != "no_server" {
+			incompleteRealm = true
 		}
 		appendObserved := func(list []proto.Session, ephemeral bool) {
 			for _, ss := range list {
@@ -353,6 +361,7 @@ func (s *Server) observeRealmAgentInventory(
 		Fetch:                  fetch,
 		CompleteServers:        completeServers,
 		CompleteSessionServers: completeSessionServers,
+		IncompleteRealm:        incompleteRealm,
 		Sessions:               sessions,
 		ClearedHint:            clearedHint,
 	})
@@ -384,7 +393,11 @@ func (s *Server) probeAgentPaneCtx(ctx context.Context, pane agentUnresolvedPane
 	if !ok || realm.BrokerUID != pane.Authority.UID {
 		return proto.AgentWitnessUnavailable
 	}
-	if !proto.ValidAgentPaneID(pane.PaneID) || !proto.ValidAgentGen(pane.MarkerGen) || !proto.ValidAgentKind(pane.Kind) || !proto.ValidAgentID(pane.AgentID) {
+	probeGen := pane.MarkerGen
+	if probeGen == "" && pane.WitnessSource == proto.AgentWitnessSourceInferred && pane.ProcessPID > 0 && pane.ProcessStart > 0 {
+		probeGen = fmt.Sprintf("proc-%d-%d", pane.ProcessPID, pane.ProcessStart)
+	}
+	if !proto.ValidAgentPaneID(pane.PaneID) || !proto.ValidAgentGen(probeGen) || !proto.ValidAgentKind(pane.Kind) || !proto.ValidAgentID(pane.AgentID) {
 		return proto.AgentWitnessUnavailable
 	}
 	c, err := dialContext(ctx, realm.Socket, realm.BrokerUID)
@@ -400,7 +413,7 @@ func (s *Server) probeAgentPaneCtx(ctx context.Context, pane agentUnresolvedPane
 		Type:      proto.ControlAgentProbe,
 		Authority: &pane.Authority,
 		Pane:      pane.PaneID,
-		AgentGen:  pane.MarkerGen,
+		AgentGen:  probeGen,
 		AgentKind: proto.CanonicalAgentKind(pane.Kind),
 		AgentID:   pane.AgentID,
 	}
@@ -610,6 +623,7 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 				}
 				s.agentRegistry.reconcilePaneProbe(u, ev)
 			}
+			s.agentRegistry.recordRealmProbed(realm.Name)
 		}
 	}
 	return out
@@ -1657,6 +1671,7 @@ func (s *Server) agentOccupancyNotify(w http.ResponseWriter, r *http.Request) {
 	wsBySession := s.workspaceRefsBySession()
 	reconciled := 0
 	for _, realm := range eligibleRealms {
+		s.agentRegistry.resetRealmRecoveryBackoff(realm.Name)
 		started := s.inventoryClock.Add(1)
 		res := fetchRealmInventoryCtx(ctx, realm)
 		if res.err != nil {
@@ -1664,6 +1679,7 @@ func (s *Server) agentOccupancyNotify(w http.ResponseWriter, r *http.Request) {
 		}
 		res.fetch = realmFetch{started: started, ended: s.inventoryClock.Add(1)}
 		s.observeRealmAgentInventory(realm, res, res.fetch, aliasByAuth, wsBySession, clearedHint)
+		s.agentRegistry.resetRealmRecoveryBackoff(realm.Name)
 		reconciled++
 	}
 	writeAgentJSON(w, http.StatusOK, map[string]any{"ok": true, "reconciled_realms": reconciled})
@@ -1996,30 +2012,39 @@ func (s *Server) maintainAgentRegistry(ctx context.Context) {
 			flushC = nil
 			runFlush(false)
 		case <-recovery.C:
-			aliasByAuth := s.activeAliasMap()
-			wsBySession := s.workspaceRefsBySession()
-			for _, realm := range s.cfg.Realms {
-				maxAge := agentRegistryRecoveryMaxAge
-				if s.agentRegistry.realmHasLiveRecords(realm.Name) {
-					maxAge = agentRegistryLiveRecoveryMaxAge
-				}
-				if !s.agentRegistry.realmNeedsRecovery(realm.Name, maxAge) {
-					continue
-				}
-				scanCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				started := s.inventoryClock.Add(1)
-				res := fetchRealmInventoryCtx(scanCtx, realm)
-				if res.err == nil {
-					res.fetch = realmFetch{started: started, ended: s.inventoryClock.Add(1)}
-					_, unresolved, _ := s.observeRealmAgentInventory(realm, res, res.fetch, aliasByAuth, wsBySession, nil)
-					for _, u := range unresolved {
-						ev := s.probeAgentPaneCtx(scanCtx, u)
-						s.agentRegistry.reconcilePaneProbe(u, ev)
-					}
-				}
-				cancel()
-			}
+			s.runAgentRegistryRecoveryPass(ctx)
 			runFlush(false)
 		}
+	}
+}
+
+func (s *Server) runAgentRegistryRecoveryPass(ctx context.Context) {
+	if s.agentRegistry == nil || s.agentRegistryErr != nil {
+		return
+	}
+	aliasByAuth := s.activeAliasMap()
+	wsBySession := s.workspaceRefsBySession()
+	for _, realm := range s.cfg.Realms {
+		maxAge := s.agentRegistry.realmRecoveryMaxAge(realm.Name)
+		if !s.agentRegistry.realmNeedsRecovery(realm.Name, maxAge) {
+			continue
+		}
+		scanCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		started := s.inventoryClock.Add(1)
+		res := fetchRealmInventoryCtx(scanCtx, realm)
+		if res.err == nil {
+			res.fetch = realmFetch{started: started, ended: s.inventoryClock.Add(1)}
+			_, unresolved, _ := s.observeRealmAgentInventory(realm, res, res.fetch, aliasByAuth, wsBySession, nil)
+			if len(unresolved) > 0 {
+				for _, u := range unresolved {
+					ev := s.probeAgentPaneCtx(scanCtx, u)
+					s.agentRegistry.reconcilePaneProbe(u, ev)
+				}
+				s.agentRegistry.recordRealmProbed(realm.Name)
+			}
+		} else {
+			s.agentRegistry.resetRealmRecoveryBackoff(realm.Name)
+		}
+		cancel()
 	}
 }

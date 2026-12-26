@@ -164,14 +164,17 @@ type agentClearedHint struct {
 }
 
 type agentUnresolvedPane struct {
-	Handle     string
-	Visit      uint32
-	Authority  proto.Authority
-	PaneID     string
-	MarkerGen  string
-	Kind       string
-	AgentID    string
-	FetchClock uint64
+	Handle        string
+	Visit         uint32
+	Authority     proto.Authority
+	PaneID        string
+	MarkerGen     string
+	WitnessSource string
+	ProcessPID    int
+	ProcessStart  uint64
+	Kind          string
+	AgentID       string
+	FetchClock    uint64
 }
 
 type agentRealmObservation struct {
@@ -180,6 +183,7 @@ type agentRealmObservation struct {
 	Fetch                  realmFetch
 	CompleteServers        map[string]bool
 	CompleteSessionServers map[string]bool
+	IncompleteRealm        bool
 	Sessions               []agentObservedSession
 	ClearedHint            *agentClearedHint
 }
@@ -222,9 +226,12 @@ type agentRegistryStore struct {
 	byIdentity        map[agentIdentityKey]string
 	missingSince      map[string]map[uint32]time.Time // handle -> visit -> first missing time
 	liveAuthsByServer map[string]map[string]string    // "realm\x00server" -> authorityKey -> current terminal name (volatile cache)
-	realmLastEnded    map[string]uint64
-	realmLastSeen     map[string]time.Time
-	dirtyLifecycle    bool
+	realmLastEnded         map[string]uint64
+	realmLastSeen          map[string]time.Time
+	realmLastProbed        map[string]time.Time
+	realmHasUnresolved     map[string]bool
+	realmStableCleanPasses map[string]int
+	dirtyLifecycle         bool
 	dirtyActivity     bool
 	lastFlush         time.Time
 	persistDegraded   bool
@@ -404,9 +411,12 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 		byIdentity:        map[agentIdentityKey]string{},
 		missingSince:      map[string]map[uint32]time.Time{},
 		liveAuthsByServer: map[string]map[string]string{},
-		realmLastEnded:    map[string]uint64{},
-		realmLastSeen:     map[string]time.Time{},
-		notifyFlush:       make(chan struct{}, 1),
+		realmLastEnded:         map[string]uint64{},
+		realmLastSeen:          map[string]time.Time{},
+		realmLastProbed:        map[string]time.Time{},
+		realmHasUnresolved:     map[string]bool{},
+		realmStableCleanPasses: map[string]int{},
+		notifyFlush:            make(chan struct{}, 1),
 	}
 	data, exists, err := file.read()
 	if err == nil && exists {
@@ -940,6 +950,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 	existingDirty := false
 	activityDirty := false
 	existingActivityDirty := false
+	volatileDirty := false
 
 	// Phase 1: ingest all corroborated reported occupants with valid IDs.
 	for _, sess := range sessions {
@@ -1071,6 +1082,9 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		}
 
 		// Update volatile live state.
+		if rec.LiveState != occ.State || rec.LivePresence != occ.Presence || rec.Unverified {
+			volatileDirty = true
+		}
 		rec.LiveState = occ.State
 		rec.LivePresence = occ.Presence
 		rec.Unverified = false
@@ -1386,7 +1400,51 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 					continue
 				}
 			}
-			// Never infer termination from inconclusive process inspection.
+			// Active-pane switch protection (evaluated before the session-wide
+			// unavailable guard): inventory observes only the session's active
+			// pane. When the session is demonstrably focused on a DIFFERENT pane
+			// (activePane != v.PaneID), unavailable evidence on that newly active
+			// pane must NOT suppress targeted probing of this prior pane.
+			if liveAuths[ak] && v.PaneID != "" {
+				if activePane := activePaneByAuth[ak]; activePane != "" && activePane != v.PaneID {
+					if !sessionUnavailable[ak] &&
+						unambiguousClearOK &&
+						v.Authority.SessionID == obs.ClearedHint.SessionID &&
+						v.PaneID == obs.ClearedHint.PaneID &&
+						v.MarkerGen == obs.ClearedHint.MarkerGen &&
+						(obs.ClearedHint.Server == "" || obs.ClearedHint.Server == v.Server) {
+						endT := now
+						v.EndedAt = &endT
+						v.EndReason = "cleared"
+						if endT.After(latestEnded) {
+							latestEnded = endT
+						}
+						s.clearMissingVisitLocked(rec.Handle, v.Visit)
+						lifecycleDirty = true
+						existingDirty = true
+						continue
+					}
+					unresolvedOpen++
+					if v.MarkerGen != "" || (v.WitnessSource == proto.AgentWitnessSourceInferred && v.ProcessPID > 0 && v.ProcessStart > 0) {
+						unresolvedPanes = append(unresolvedPanes, agentUnresolvedPane{
+							Handle:        rec.Handle,
+							Visit:         v.Visit,
+							Authority:     v.Authority,
+							PaneID:        v.PaneID,
+							MarkerGen:     v.MarkerGen,
+							WitnessSource: v.WitnessSource,
+							ProcessPID:    v.ProcessPID,
+							ProcessStart:  v.ProcessStart,
+							Kind:          rec.Kind,
+							AgentID:       rec.AgentID,
+							FetchClock:    obs.Fetch.ended,
+						})
+					}
+					continue
+				}
+			}
+			// Never infer termination from inconclusive process inspection on
+			// the observed active pane.
 			if sessionUnavailable[ak] {
 				unresolvedOpen++
 				continue
@@ -1420,28 +1478,6 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 					s.clearMissingVisitLocked(rec.Handle, v.Visit)
 					lifecycleDirty = true
 					existingDirty = true
-					continue
-				}
-			}
-			// Active-pane switch protection: inventory observes only the
-			// session's active pane. If the session authority is still alive
-			// and focused on a different pane, treat this visit as unresolved
-			// and request a targeted pane probe instead of falsely ending it.
-			if liveAuths[ak] && v.PaneID != "" {
-				if activePane := activePaneByAuth[ak]; activePane != "" && activePane != v.PaneID {
-					unresolvedOpen++
-					if v.MarkerGen != "" {
-						unresolvedPanes = append(unresolvedPanes, agentUnresolvedPane{
-							Handle:     rec.Handle,
-							Visit:      v.Visit,
-							Authority:  v.Authority,
-							PaneID:     v.PaneID,
-							MarkerGen:  v.MarkerGen,
-							Kind:       rec.Kind,
-							AgentID:    rec.AgentID,
-							FetchClock: obs.Fetch.ended,
-						})
-					}
 					continue
 				}
 			}
@@ -1541,9 +1577,19 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		}
 	}
 
+	// Track pending unresolved-pane probes independently of realmLastSeen so
+	// frequent 5s UI inventory refreshes never suppress background exit probes.
+	if len(unresolvedPanes) > 0 {
+		s.realmHasUnresolved[obs.Realm] = true
+	} else {
+		delete(s.realmHasUnresolved, obs.Realm)
+		delete(s.realmLastProbed, obs.Realm)
+	}
+
 	// Crash-safe handle allocation: persist synchronously whenever any new
 	// handle was minted before exposing it in summaries or API responses.
 	if len(newlyAllocated) > 0 {
+		s.realmStableCleanPasses[obs.Realm] = 0
 		s.dirtyLifecycle = true
 		if err := s.persistLocked(); err != nil {
 			failedHandles := make(map[string]bool, len(newlyAllocated))
@@ -1593,6 +1639,43 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 
 	attachLineageSummaries()
 
+	realmCleanStable := !obs.IncompleteRealm &&
+		!lifecycleDirty &&
+		!activityDirty &&
+		!volatileDirty &&
+		obs.ClearedHint == nil &&
+		len(unresolvedPanes) == 0 &&
+		len(sessionUnavailable) == 0
+	if realmCleanStable {
+		hasLive := false
+		for _, rec := range s.byHandle {
+			if rec.Realm != obs.Realm {
+				continue
+			}
+			if rec.Status == "live" {
+				hasLive = true
+				if rec.Unverified {
+					realmCleanStable = false
+					break
+				}
+			}
+			if len(s.missingSince[rec.Handle]) > 0 {
+				realmCleanStable = false
+				break
+			}
+		}
+		if !hasLive {
+			realmCleanStable = false
+		}
+	}
+	if realmCleanStable {
+		if s.realmStableCleanPasses[obs.Realm] < agentRegistryLiveRecoveryMaxSteps {
+			s.realmStableCleanPasses[obs.Realm]++
+		}
+	} else {
+		s.realmStableCleanPasses[obs.Realm] = 0
+	}
+
 	if lifecycleDirty {
 		s.dirtyLifecycle = true
 		s.signalFlushLocked()
@@ -1631,7 +1714,8 @@ func (s *agentRegistryStore) reconcilePaneProbe(pane agentUnresolvedPane, eviden
 	var target *AgentVisitRecord
 	for i := range rec.Visits {
 		v := &rec.Visits[i]
-		if v.Visit == pane.Visit && v.EndedAt == nil && v.PaneID == pane.PaneID && v.MarkerGen == pane.MarkerGen {
+		if v.Visit == pane.Visit && v.EndedAt == nil && v.PaneID == pane.PaneID && v.MarkerGen == pane.MarkerGen &&
+			(pane.ProcessPID <= 0 || (v.ProcessPID == pane.ProcessPID && v.ProcessStart == pane.ProcessStart)) {
 			target = v
 			break
 		}
@@ -1639,6 +1723,7 @@ func (s *agentRegistryStore) reconcilePaneProbe(pane agentUnresolvedPane, eviden
 	if target == nil {
 		return
 	}
+	s.realmStableCleanPasses[rec.Realm] = 0
 	switch evidence {
 	case proto.AgentWitnessCorroborated:
 		rec.Unverified = false
@@ -1650,8 +1735,15 @@ func (s *agentRegistryStore) reconcilePaneProbe(pane agentUnresolvedPane, eviden
 		}
 	case proto.AgentWitnessAbsent:
 		endT := now
+		if target.LastActiveAt.After(endT) {
+			endT = target.LastActiveAt
+		}
 		target.EndedAt = &endT
-		target.EndReason = "disappeared"
+		if pane.WitnessSource == proto.AgentWitnessSourceInferred {
+			target.EndReason = "exited"
+		} else {
+			target.EndReason = "disappeared"
+		}
 		if ms := s.missingSince[pane.Handle]; ms != nil {
 			delete(ms, pane.Visit)
 			if len(ms) == 0 {
@@ -1674,6 +1766,18 @@ func (s *agentRegistryStore) reconcilePaneProbe(pane agentUnresolvedPane, eviden
 		}
 		s.dirtyLifecycle = true
 		s.signalFlushLocked()
+	}
+	// If no live unverified records remain in this realm after reconciling the
+	// probe, clear the pending-probe flag so backoff can resume cleanly.
+	stillUnverified := false
+	for _, r := range s.byHandle {
+		if r.Realm == rec.Realm && r.Status == "live" && r.Unverified {
+			stillUnverified = true
+			break
+		}
+	}
+	if !stillUnverified {
+		delete(s.realmHasUnresolved, rec.Realm)
 	}
 }
 
@@ -2724,6 +2828,64 @@ func (s *agentRegistryStore) realmHasLiveRecords(realm string) bool {
 	return false
 }
 
+func (s *agentRegistryStore) resetRealmRecoveryBackoff(realm string) {
+	if s == nil || realm == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.realmStableCleanPasses[realm] = 0
+}
+
+// realmRecoveryMaxAge returns the background recovery freshness threshold for
+// realm. Realms with no live records scan at the 55s idle cadence; realms with
+// live records start at the fast 9s cadence and back off smoothly toward 45s
+// across consecutive unchanged, fully corroborated observations, resetting
+// immediately on any change, notification, or unresolved/incomplete evidence.
+func (s *agentRegistryStore) realmRecoveryMaxAge(realm string) time.Duration {
+	if s == nil {
+		return agentRegistryRecoveryMaxAge
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hasLive := false
+	for _, rec := range s.byHandle {
+		if rec.Realm != realm {
+			continue
+		}
+		if rec.Status == "live" {
+			hasLive = true
+			if rec.Unverified {
+				return agentRegistryLiveRecoveryMaxAge
+			}
+		}
+		if len(s.missingSince[rec.Handle]) > 0 {
+			return agentRegistryLiveRecoveryMaxAge
+		}
+	}
+	if !hasLive {
+		return agentRegistryRecoveryMaxAge
+	}
+	passes := s.realmStableCleanPasses[realm]
+	if passes <= 0 {
+		return agentRegistryLiveRecoveryMaxAge
+	}
+	maxAge := agentRegistryLiveRecoveryMaxAge + time.Duration(passes)*agentRegistryLiveRecoveryBackoffStep
+	if maxAge > agentRegistryLiveRecoveryMaxBackoff {
+		maxAge = agentRegistryLiveRecoveryMaxBackoff
+	}
+	return maxAge
+}
+
+func (s *agentRegistryStore) recordRealmProbed(realm string) {
+	if s == nil || realm == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.realmLastProbed[realm] = s.now().UTC()
+}
+
 func (s *agentRegistryStore) realmNeedsRecovery(realm string, maxAge time.Duration) bool {
 	if s == nil {
 		return false
@@ -2733,11 +2895,18 @@ func (s *agentRegistryStore) realmNeedsRecovery(realm string, maxAge time.Durati
 	if s.file.fault != nil {
 		return false
 	}
+	now := s.now().UTC()
+	if s.realmHasUnresolved[realm] {
+		lastProbe, probed := s.realmLastProbed[realm]
+		if !probed || now.Sub(lastProbe) >= agentRegistryLiveRecoveryMaxAge {
+			return true
+		}
+	}
 	last, ok := s.realmLastSeen[realm]
 	if !ok {
 		return true
 	}
-	return s.now().UTC().Sub(last) >= maxAge
+	return now.Sub(last) >= maxAge
 }
 
 func (s *agentRegistryStore) close() {
