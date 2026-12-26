@@ -725,6 +725,7 @@ export class FileBrowserView {
     topPx: number;
   }>;
   private mobileBarPressing = false;
+  private addNoteBtnPressing = false;
   private mobileBarPressTarget?: FileBrowserView["mobileActionTarget"];
   private composerHasUnsavedText?: () => boolean;
   private composerShowAlert?: (msg: string) => void;
@@ -963,13 +964,26 @@ export class FileBrowserView {
     addNoteBtn.hidden = true;
     addNoteBtn.title = "Add comment (Alt+Shift+N)";
     addNoteBtn.addEventListener("pointerdown", (event) => {
+      this.addNoteBtnPressing = true;
       const captured = this.captureLiveBodySelection();
       this.pendingPointerSelection = captured;
       // Preserve selection visually on click so clicking + Note does not wipe
       // the live browser range before the click handler opens the composer.
       if (captured) event.preventDefault();
     });
+    const releaseAddNotePress = () => {
+      if (!this.addNoteBtnPressing) return;
+      setTimeout(() => {
+        this.addNoteBtnPressing = false;
+        if (!this.disposed && !this.addNoteBtn.hidden) {
+          this.syncSelectionNoteAffordance();
+        }
+      }, 0);
+    };
+    addNoteBtn.addEventListener("pointerup", releaseAddNotePress);
+    addNoteBtn.addEventListener("pointercancel", releaseAddNotePress);
     addNoteBtn.addEventListener("click", () => {
+      this.addNoteBtnPressing = false;
       const snapped = this.pendingPointerSelection;
       this.pendingPointerSelection = undefined;
       this.openNoteComposerFromCapture(snapped ?? this.captureLiveBodySelection());
@@ -5172,15 +5186,20 @@ export class FileBrowserView {
     if (!this.isReviewableTextFile()) return;
     const selCapture = this.captureLiveBodySelection();
     this.hasBodySelection = Boolean(selCapture);
+    const nextLabel = selCapture ? "+ Comment" : "Comment";
     if (selCapture) {
       this.addNoteBtn.dataset.selection = "ready";
-      this.addNoteBtn.textContent = "+ Comment";
+      if (!this.addNoteBtnPressing && this.addNoteBtn.textContent !== nextLabel) {
+        this.addNoteBtn.textContent = nextLabel;
+      }
       this.addNoteBtn.title = selCapture.oversizedSelection
         ? `Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} chars \u2014 adds line-range comment (Alt+Shift+N)`
         : "Add comment on selection (Alt+Shift+N)";
     } else {
       delete this.addNoteBtn.dataset.selection;
-      this.addNoteBtn.textContent = "Comment";
+      if (!this.addNoteBtnPressing && this.addNoteBtn.textContent !== nextLabel) {
+        this.addNoteBtn.textContent = nextLabel;
+      }
       if (this.activeViewMode !== "pretty" && this.activeLine !== undefined) {
         const span = this.activeEndLine && this.activeEndLine > this.activeLine
           ? `L${this.activeLine}\u2013L${this.activeEndLine}`
