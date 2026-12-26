@@ -88,7 +88,12 @@ async function main() {
     context.on("page", (page) => {
       page.on("console", (message) => {
         const text = message.text();
+        const url = message.location()?.url || "";
         if (phase === "network-cut" && /net::ERR_INTERNET_DISCONNECTED/.test(text)) return;
+        // Conditional reclaim when a previously hidden holder returns to view
+        // expects 409 lease_owner_changed on /api/control-takeovers when another
+        // tab now owns control.
+        if (scenario === "hidden_recovery" && /\/api\/control-takeovers/.test(url) && /\b409\b/.test(text)) return;
         findings.push(`${scenario}/${phase}: console ${message.type()}: ${text}`);
       });
       page.on("pageerror", (error) => findings.push(`${scenario}/${phase}: page error: ${String(error)}`));
@@ -242,7 +247,9 @@ async function main() {
     await live(newOwner, "the page that holds control, after the other page's restore", 1_000);
 
     // A page recovering on its own must not take control from where the
-    // operator moved it: here a hidden page comes back while another holds it.
+    // operator moved it: a hidden page defers retries while backgrounded and,
+    // when it comes back into view while another holds control, stops with
+    // lease_held rather than taking over.
     await newScenario("hidden_recovery");
     const away = await open();
     let awayCut = true;
@@ -251,11 +258,24 @@ async function main() {
     await control({ closeLive: "websocket_read" });
     await lost(away);
     const holder = await open();
+    let awayVisibility = "hidden";
     await away.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      window.__testVisibility = "hidden";
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => window.__testVisibility });
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    const beforeHiddenReturn = (await attachments()).length;
     awayCut = false;
+    // While hidden, automatic retries stay deferred and emit no new attachment.
+    await away.waitForTimeout(1_200);
+    assert((await attachments()).length === beforeHiddenReturn, "hidden page unexpectedly retried attachment while backgrounded");
+    // Once the page comes back into view, automatic recovery probes without
+    // takeover and yields to the active holder.
+    awayVisibility = "visible";
+    await away.evaluate((v) => {
+      window.__testVisibility = v;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, awayVisibility);
     await notice(away, "lease_held", FAST_PHASE_BOUND_MS);
     // Chromium reports a request aborted just before the network returned a
     // moment later; leave the cut phase only once a request has succeeded.

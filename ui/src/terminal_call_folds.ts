@@ -635,12 +635,19 @@ export class CallFoldTracker {
   private lastCols = 0;
   private lastEvictionOffset = 0;
   private lastSourceCount = 0;
+  private lastMutableFrom = -1;
+  private lastContentVersion?: number;
   private scannedImmutableUntilAbs = 0;
   private revision = 0;
+  private scanCount = 0;
   private cachedProjection?: FoldProjection;
 
   get projection(): FoldProjection | undefined {
     return this.cachedProjection;
+  }
+
+  get scans(): number {
+    return this.scanCount;
   }
 
   isExpanded(foldId: number): boolean {
@@ -680,6 +687,8 @@ export class CallFoldTracker {
     this.lastCols = 0;
     this.lastEvictionOffset = 0;
     this.lastSourceCount = 0;
+    this.lastMutableFrom = -1;
+    this.lastContentVersion = undefined;
     this.scannedImmutableUntilAbs = 0;
     this.revision += 1;
     this.cachedProjection = undefined;
@@ -699,9 +708,23 @@ export class CallFoldTracker {
     cols: number,
     evictionOffset: number,
     mutableFrom: number,
+    contentVersion?: number,
   ): FoldProjection {
     const total = Math.max(0, buffer.length);
     const clampedMutable = Math.max(0, Math.min(total, mutableFrom));
+
+    if (
+      contentVersion !== undefined
+      && this.hasInitialScan
+      && this.cachedProjection !== undefined
+      && contentVersion === this.lastContentVersion
+      && cols === this.lastCols
+      && evictionOffset === this.lastEvictionOffset
+      && total === this.lastSourceCount
+      && clampedMutable === this.lastMutableFrom
+    ) {
+      return this.cachedProjection;
+    }
 
     if (total === 0 || cols <= 0) {
       const changed = this.lastSourceCount !== 0
@@ -712,6 +735,8 @@ export class CallFoldTracker {
       this.lastCols = cols;
       this.lastEvictionOffset = evictionOffset;
       this.lastSourceCount = 0;
+      this.lastMutableFrom = 0;
+      this.lastContentVersion = contentVersion;
       this.scannedImmutableUntilAbs = evictionOffset;
       this.hasInitialScan = true;
       if (changed) {
@@ -737,6 +762,7 @@ export class CallFoldTracker {
         this.expandedIds.clear();
       }
       this.pruneEvictedExpansions(evictionOffset);
+      this.scanCount += 1;
       nextFolds = scanCallFolds(buffer, cols, {
         evictionOffset,
         startRow: 0,
@@ -793,6 +819,7 @@ export class CallFoldTracker {
         }
       }
 
+      this.scanCount += 1;
       const tailFolds = scanCallFolds(buffer, cols, {
         evictionOffset,
         startRow: rescanFrom,
@@ -816,6 +843,8 @@ export class CallFoldTracker {
     this.lastCols = cols;
     this.lastEvictionOffset = evictionOffset;
     this.lastSourceCount = total;
+    this.lastMutableFrom = clampedMutable;
+    this.lastContentVersion = contentVersion;
     this.scannedImmutableUntilAbs = evictionOffset + clampedMutable;
 
     if (changed) {

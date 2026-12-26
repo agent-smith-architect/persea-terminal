@@ -1295,7 +1295,12 @@ async function runDashboardAgentsGate(browser) {
       assert.ok(dashWave2.firstSessionTmux.includes("API Shell") && dashWave2.firstSessionTmux.includes("s1"), `Sessions card must keep terminal alias & tmux name visible at ${vp.width}px: ${JSON.stringify(dashWave2)}`);
 
       await agentsTab.click();
-      await page.locator("#dashboard-agents .agent-card").first().waitFor();
+      await page.locator("#dashboard-agents .agent-group__name", { hasText: "Backend" }).waitFor({ state: "visible" });
+      const childCard = page.locator("#dashboard-agents .agent-card", {
+        has: page.locator(".agent-card__code", { hasText: "ag_k7v2aaac" }),
+      });
+      const childLineageLink = childCard.locator("button.agent-card__lineage-link");
+      await childLineageLink.waitFor({ state: "visible" });
 
       const liveStats = await page.evaluate(() => {
         const wsSelect = document.querySelector("#dashboard-agents select.dashboard-workspace-filter");
@@ -1313,10 +1318,7 @@ async function runDashboardAgentsGate(browser) {
       assert.deepEqual(liveStats.groups, ["Backend", "Not in a workspace"]);
       assert.ok(liveStats.monos.includes("CC"), `expected CC monogram in Dashboard Agents at ${vp.width}px: ${JSON.stringify(liveStats.monos)}`);
       assert.ok(liveStats.handles.includes("ag_k7v2aaab"), `expected ag_ handle on card: ${JSON.stringify(liveStats.handles)}`);
-      const lineageLinkHeight = await page.evaluate(() => {
-        const btn = document.querySelector("#dashboard-agents button.agent-card__lineage-link");
-        return btn ? Math.round(btn.getBoundingClientRect().height) : 0;
-      });
+      const lineageLinkHeight = await childLineageLink.evaluate((btn) => Math.round(btn.getBoundingClientRect().height));
       assert.ok(lineageLinkHeight > 0 && lineageLinkHeight <= 28, `Inline parent link button must not inflate to 44px button chrome at ${vp.width}px (got ${lineageLinkHeight}px)`);
 
       // Switch to Past -> verify ended cards are grouped by last-seen workspace + deleted workspace cue ("was: Legacy App")!
@@ -1482,6 +1484,39 @@ async function runDashboardAgentsGate(browser) {
         assert.equal(await codexPrefixInput.getAttribute("aria-invalid"), null, "Valid fork prefix must pass validation");
       }
       await ctx.close();
+    }
+
+    // Delayed registry + delayed workspaces timing verification: waiting for
+    // the Backend workspace group and child agent's visible lineage button must
+    // survive late /api/agent-sessions and /api/workspaces responses without 0px flake.
+    {
+      const delayedCtx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, ignoreHTTPSErrors: true });
+      const delayedPage = await delayedCtx.newPage();
+      delayedPage.setDefaultTimeout(7000);
+      await delayedPage.route("**/api/agent-sessions*", async (route) => {
+        await new Promise((r) => setTimeout(r, 220));
+        await route.continue();
+      });
+      await delayedPage.route("**/api/workspaces*", async (route) => {
+        await new Promise((r) => setTimeout(r, 160));
+        await route.continue();
+      });
+      await delayedPage.goto(server.origin);
+      await delayedPage.locator("#dashboard-sessions .session-card").first().waitFor();
+      await delayedPage.locator('.dashboard-navigation button[aria-controls="dashboard-agents"]').click();
+      await delayedPage.locator("#dashboard-agents .agent-group__name", { hasText: "Backend" }).waitFor({ state: "visible" });
+      const delayedChildCard = delayedPage.locator("#dashboard-agents .agent-card", {
+        has: delayedPage.locator(".agent-card__code", { hasText: "ag_k7v2aaac" }),
+      });
+      const delayedLineageBtn = delayedChildCard.locator("button.agent-card__lineage-link");
+      await delayedLineageBtn.waitFor({ state: "visible" });
+      const delayedStats = await delayedPage.evaluate(() => ({
+        groups: Array.from(document.querySelectorAll("#dashboard-agents .agent-group__name")).map((n) => n.textContent),
+      }));
+      assert.deepEqual(delayedStats.groups, ["Backend", "Not in a workspace"]);
+      const delayedHeight = await delayedLineageBtn.evaluate((btn) => Math.round(btn.getBoundingClientRect().height));
+      assert.ok(delayedHeight > 0 && delayedHeight <= 28, `Delayed registry lineage button height out of bounds: ${delayedHeight}px`);
+      await delayedCtx.close();
     }
   } finally {
     await server.close();

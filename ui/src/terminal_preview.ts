@@ -13,7 +13,7 @@ export type SessionPreview = Readonly<{
   truncated: boolean;
 }>;
 export type SessionPreviewOutcome =
-  | Readonly<{ ok: true; preview: SessionPreview }>
+  | Readonly<{ ok: true; preview: SessionPreview; fetchedAt: number }>
   | Readonly<{ ok: false; message: string }>;
 
 // Shared freshness window for passive sleeping-pane refreshes (5 minutes).
@@ -169,8 +169,8 @@ export async function fetchSessionPreview(
     }
     const preview = parsePreview(await response.json());
     if (signal.aborted) throw new DOMException("preview aborted", "AbortError");
-    putCachedSessionPreview(session, preview);
-    return Object.freeze({ ok: true, preview });
+    const entry = putCachedSessionPreview(session, preview);
+    return Object.freeze({ ok: true, preview, fetchedAt: entry.fetchedAt });
   } catch (error) {
     if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
     return Object.freeze({ ok: false, message: "The preview could not be loaded. Use its Refresh button to retry." });

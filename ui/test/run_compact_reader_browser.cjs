@@ -1022,6 +1022,106 @@ async function run() {
       await mCtx.close();
     }
 
+    // 10. Finding #7: Scroll-only updates in Compact Reader reuse cached fold
+    //     projection and skip redundant mutable-row DOM churn, while new output
+    //     and fold toggles invalidate accurately.
+    {
+      await control({ reset: true, switchSessions: false });
+      const perfCtx = await browser.newContext({ viewport: DESKTOP, ignoreHTTPSErrors: true });
+      perfCtx.setDefaultTimeout(15_000);
+      const perfPage = await perfCtx.newPage();
+      await openTerminal(perfPage, fixture, api);
+      const filler = Array.from({ length: 45 }, (_, i) => `PERF_SCROLL_ROW_${String(i).padStart(2, "0")}`).join("\r\n");
+      const firstCall = codexCall(GREEN_HEADER, ['{"code":"perf_one_a', 'perf_one_b', 'perf_one_c"}']);
+      await control({
+        writeLive: utf8ToLatin1(`\x1b[2J\x1b[H${filler}\r\n${firstCall}\r\n\x1b[2m    \u2514 PERF_RESULT_ONE\x1b[0m\r\nPERF_LIVE_TAIL\r\n`),
+      });
+      await eventually(async () => {
+        const text = await perfPage.evaluate(() => document.querySelector(".xterm-rows")?.textContent || "");
+        assert.ok(text.includes("PERF_LIVE_TAIL"), "perf case received initial output");
+      });
+      await perfPage.locator(".persea-unified-quick-actions").click();
+      await perfPage.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+      await perfPage.locator(".persea-unified-reader").waitFor({ state: "visible" });
+      if ((await perfPage.locator(".persea-unified-reader__compact").getAttribute("aria-pressed")) !== "true") {
+        await perfPage.locator(".persea-unified-reader__compact").click();
+      }
+      await eventually(async () => {
+        await perfPage.evaluate(() => {
+          const scroller = document.querySelector(".persea-unified-reader__scroll");
+          if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        });
+        const chipCount = await perfPage.locator(".persea-unified-reader__fold-chip").count();
+        assert.equal(chipCount, 1, "expected 1 folded call chip in perf check");
+      });
+      // Perform 12 small scroll-only perturbations keeping the live rows mounted
+      // and confirm zero fold rescans and zero mutable-row re-extractions.
+      await delay(80);
+      const beforeScroll = await perfPage.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        return {
+          scans: Number(reader?.dataset.foldScans ?? -1),
+          mutableExtractions: Number(reader?.dataset.mutableExtractions ?? -1),
+        };
+      });
+      assert.ok(beforeScroll.scans >= 1, `expected initial fold scan count >= 1, got ${JSON.stringify(beforeScroll)}`);
+      await perfPage.evaluate(async () => {
+        const scroller = document.querySelector(".persea-unified-reader__scroll");
+        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        for (let i = 0; i < 12; i += 1) {
+          scroller.scrollTop = Math.max(0, maxTop - (i % 4) * 3);
+          scroller.dispatchEvent(new Event("scroll"));
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+      });
+      const afterScroll = await perfPage.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        return {
+          scans: Number(reader?.dataset.foldScans ?? -1),
+          mutableExtractions: Number(reader?.dataset.mutableExtractions ?? -1),
+        };
+      });
+      assert.equal(afterScroll.scans, beforeScroll.scans,
+        `Scroll-only Compact Reader updates rescanned folds (${beforeScroll.scans} -> ${afterScroll.scans})`);
+      assert.equal(afterScroll.mutableExtractions, beforeScroll.mutableExtractions,
+        `Scroll-only Compact Reader updates re-extracted mutable rows (${beforeScroll.mutableExtractions} -> ${afterScroll.mutableExtractions})`);
+
+      // New parsed output invalidates fold projection & mutable rows cleanly.
+      const secondCall = codexCall(GREEN_HEADER, ['{"code":"perf_two_a', 'perf_two_b"}']);
+      await control({ writeLive: utf8ToLatin1(`${secondCall}\r\n\x1b[2m    \u2514 PERF_RESULT_TWO\x1b[0m\r\n`) });
+      await eventually(async () => {
+        await perfPage.evaluate(() => {
+          const scroller = document.querySelector(".persea-unified-reader__scroll");
+          scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        });
+        const chipCount = await perfPage.locator(".persea-unified-reader__fold-chip").count();
+        assert.equal(chipCount, 2, "new output must invalidate cached fold projection and show 2nd fold chip");
+        const text = await perfPage.locator(".persea-unified-reader .persea-unified-history__rows").textContent();
+        assert.ok(text && text.includes("PERF_RESULT_TWO"), "trailing output line must finish parsing before toggle assertion");
+      });
+      const afterOutput = await perfPage.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        return {
+          scans: Number(reader?.dataset.foldScans ?? -1),
+          mutableExtractions: Number(reader?.dataset.mutableExtractions ?? -1),
+        };
+      });
+      assert.ok(afterOutput.scans > afterScroll.scans,
+        `New terminal output must invalidate fold cache and rescan (${afterScroll.scans} -> ${afterOutput.scans})`);
+      assert.ok(afterOutput.mutableExtractions > afterScroll.mutableExtractions,
+        `New terminal output must refresh mutable rows (${afterScroll.mutableExtractions} -> ${afterOutput.mutableExtractions})`);
+      // Expanding the second fold chip invalidates projection directly without
+      // rescanning buffer rows and reveals its hidden row.
+      await perfPage.locator(".persea-unified-reader__fold-chip").last().click();
+      await eventually(async () => {
+        const text = await perfPage.locator(".persea-unified-reader .persea-unified-history__rows").textContent();
+        assert.ok(text && text.includes("perf_two_b"), "fold toggle must reveal hidden continuation row");
+      });
+      const afterToggle = await perfPage.evaluate(() => Number(document.querySelector(".persea-unified-reader")?.dataset.foldScans ?? -1));
+      assert.equal(afterToggle, afterOutput.scans, `Fold toggle should reuse cached folds without rescanning (${afterOutput.scans} -> ${afterToggle})`);
+      await perfCtx.close();
+    }
+
     console.log(`COMPACT_READER_BROWSER_PASS engine=${ENGINE}`);
   } finally {
     await browser.close();

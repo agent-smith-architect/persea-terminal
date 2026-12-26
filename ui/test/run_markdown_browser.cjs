@@ -9,7 +9,7 @@
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const playwright = require("playwright");
+const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || "playwright");
 const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
 
 const UI = path.resolve(__dirname, "..");
@@ -237,7 +237,14 @@ async function main() {
         await page.locator(".persea-fb__inline-save").click();
         for (let tries = 0; tries < 50; tries++) {
           const saved = (await threads()).find((thread) => thread.comment === text);
-          if (saved) return { ...saved.anchor, span: Buffer.from(RICH).subarray(saved.source_span?.start_byte, saved.source_span?.end_byte).toString() };
+          if (saved) {
+            await page.locator(`.persea-fb__inline-marker[data-thread-id="${saved.id}"]`).waitFor({ state: "visible" });
+            return {
+              id: saved.id,
+              ...saved.anchor,
+              span: Buffer.from(RICH).subarray(saved.source_span?.start_byte, saved.source_span?.end_byte).toString(),
+            };
+          }
           await page.waitForTimeout(50);
         }
         throw new Error(`${ENGINE}: "${text}" was not saved`);
@@ -279,12 +286,14 @@ async function main() {
       const marked = () => formula.evaluate((el) => /persea-fb__note-block/.test(el.className));
       assert.equal(await marked(), true, `${ENGINE}: a comment on the hidden LaTeX marks the drawn formula`);
       const markers = page.locator(".persea-fb__inline-marker");
-      const markerGap = async () => {
-        const top = (await formula.boundingBox()).y;
-        const tops = await markers.evaluateAll((all) => all.map((el) => el.getBoundingClientRect().top));
-        return Math.min(...tops.map((y) => Math.abs(y - top)));
-      };
-      assert.ok(await markerGap() <= 24, `${ENGINE}: its marker sits at the formula`);
+      await page.locator(`.persea-fb__inline-marker[data-thread-id="${partial.id}"]`).waitFor({ state: "visible" });
+      const markerGap = await page.evaluate(({ selector, threadId }) => {
+        const formulaEl = document.querySelector(`${selector} [data-math]`);
+        const markerEl = document.querySelector(`.persea-fb__inline-marker[data-thread-id="${threadId}"]`);
+        if (!formulaEl || !markerEl) return Number.POSITIVE_INFINITY;
+        return Math.abs(markerEl.getBoundingClientRect().top - formulaEl.getBoundingClientRect().top);
+      }, { selector: reader, threadId: partial.id });
+      assert.ok(markerGap <= 24, `${ENGINE}: its marker sits at the formula (gap=${markerGap})`);
 
       const toggleView = page.locator(".persea-fb__view-toggle");
       await toggleView.click();
@@ -310,6 +319,88 @@ async function main() {
         return top >= 0 && bottom <= innerHeight;
       }, reader);
       await finish("review comments");
+    }
+
+    // 2b. Delayed initial review GET completing after a save must NOT overwrite
+    //     or wipe out the newly saved thread marker.
+    await reset();
+    {
+      const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
+      let releaseInitialGet;
+      let markInitialGetFulfilled;
+      const initialGetFulfilled = new Promise((resolve) => { markInitialGetFulfilled = resolve; });
+      const initialGetResponse = page.waitForResponse((resp) =>
+        resp.request().method() === "GET" && resp.url().includes("/api/files/reviews"),
+      );
+      let sawInitialGet = false;
+      const initialGetArrived = new Promise((resolve) => {
+        page.route("**/api/files/reviews*", async (route) => {
+          const req = route.request();
+          if (req.method() === "GET" && !sawInitialGet) {
+            sawInitialGet = true;
+            const resp = await route.fetch();
+            const body = await resp.text();
+            resolve();
+            await new Promise((done) => { releaseInitialGet = done; });
+            await route.fulfill({ response: resp, body });
+            markInitialGetFulfilled();
+            return;
+          }
+          await route.continue();
+        });
+      });
+
+      await page.goto(fixture.origin + fileURL("rich.md"));
+      await waitForFormulas(page, reader);
+      await initialGetArrived;
+
+      const formula = page.locator(`${reader} [data-math]`).first();
+      const symbols = formula.locator("math mi");
+      const centre = async (locator) => {
+        const box = await locator.boundingBox();
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      };
+      const from = await centre(symbols.nth(1));
+      const to = await centre(formula.locator("mfrac mi").first());
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(to.x, to.y, { steps: 6 });
+      await page.mouse.up();
+      await page.locator(".persea-fb__sel-pill-comment").click();
+      await page.locator(".persea-fb__inline-comment-input").fill("survives stale initial GET");
+      await page.locator(".persea-fb__inline-save").click();
+
+      let saved;
+      for (let tries = 0; tries < 50; tries++) {
+        saved = (await threads()).find((t) => t.comment === "survives stale initial GET");
+        if (saved) break;
+        await page.waitForTimeout(50);
+      }
+      assert.ok(saved, `${ENGINE}: comment was saved before delayed GET completed`);
+      const savedMarker = page.locator(`.persea-fb__inline-marker[data-thread-id="${saved.id}"]`);
+      await savedMarker.waitFor({ state: "visible" });
+
+      // Release the delayed initial empty GET (rev 0), deterministically await
+      // both route fulfillment and the browser response settling across frames,
+      // and confirm it does not clobber the newer rev 1 marker or highlight.
+      releaseInitialGet();
+      await Promise.all([initialGetFulfilled, initialGetResponse]);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const afterStaleGet = await page.evaluate(({ selector, threadId }) => {
+        const formulaEl = document.querySelector(`${selector} [data-math]`);
+        const markerEl = document.querySelector(`.persea-fb__inline-marker[data-thread-id="${threadId}"]`);
+        return {
+          hasMarker: markerEl !== null,
+          hasNoteBlock: formulaEl !== null && /persea-fb__note-block/.test(formulaEl.className),
+          markerGap: formulaEl && markerEl
+            ? Math.abs(markerEl.getBoundingClientRect().top - formulaEl.getBoundingClientRect().top)
+            : Number.POSITIVE_INFINITY,
+        };
+      }, { selector: reader, threadId: saved.id });
+      assert.equal(afterStaleGet.hasMarker, true, `${ENGINE}: stale initial GET wiped out newly saved thread marker`);
+      assert.equal(afterStaleGet.hasNoteBlock, true, `${ENGINE}: stale initial GET wiped out formula note highlight`);
+      assert.ok(afterStaleGet.markerGap <= 24, `${ENGINE}: saved marker remained aligned after stale GET (gap=${afterStaleGet.markerGap})`);
+      await finish("stale initial review GET guard");
     }
 
     // 3. Files on phones: wide content scrolls inside its own frame.

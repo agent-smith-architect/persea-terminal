@@ -1,6 +1,7 @@
 import type { IBuffer, IBufferLine, IBufferCell } from "@xterm/xterm";
 import type { FrozenTerminalSnapshot, FrozenTerminalRow } from "../src/frozen_terminal_snapshot";
 import {
+  LinkHoverCellCache,
   MAX_LINK_CHARS,
   MAX_LINK_WRAP_ROWS,
   bufferLineSource,
@@ -19,6 +20,7 @@ import {
   resolveSingleSelectedLink,
   resolveSingleSelectedUrl,
   unwrapHardWrappedLinkSelection,
+  type LinkHoverCacheKey,
   type LinkSegment,
 } from "../src/terminal_links";
 
@@ -2171,6 +2173,63 @@ async function runStatVerifierTests(): Promise<void> {
         resolveLinkAt({ rowCount: 1, cols: text.length, isWrapped: () => false, extractRow: () => row }, 0, text.length >> 1, homeAndRelOpts);
         const elapsed = performance.now() - t0;
         assertEqual(elapsed < 400, true, `${name}: 12k characters took ${elapsed.toFixed(1)}ms`);
+      }
+      // 18. LinkHoverCellCache reuses unchanged cell results (hits and misses)
+      //     and invalidates on every cell, buffer, scroll, geometry, fold, OSC,
+      //     and options change.
+      {
+        const cache = new LinkHoverCellCache<string | undefined>();
+        const baseKey: LinkHoverCacheKey = {
+          surface: "terminal",
+          row: 12,
+          col: 8,
+          bufferVersion: 4,
+          bufferType: "normal",
+          evictionOffset: 0,
+          scrollTop: 120,
+          viewportY: 10,
+          cols: 120,
+          rows: 36,
+          generation: 1,
+          selectEpoch: 0,
+          foldRevision: -1,
+          oscRangeKey: "",
+          optionsKey: "/file\0local\0/srv/proj\0/home/demo\0local",
+        };
+        assertEqual(cache.get(baseKey).hit, false, "cold hover cache must miss");
+        cache.set(baseKey, "https://example.test/hit");
+        const sameHit = cache.get({ ...baseKey });
+        assertEqual(sameHit.hit, true, "identical hover key must hit");
+        if (sameHit.hit) assertEqual(sameHit.value, "https://example.test/hit", "hover hit returns cached value");
+
+        const mutations: ReadonlyArray<readonly [string, Partial<LinkHoverCacheKey>]> = [
+          ["surface", { surface: "reader" }],
+          ["row", { row: 13 }],
+          ["col", { col: 9 }],
+          ["bufferVersion", { bufferVersion: 5 }],
+          ["bufferType", { bufferType: "alternate" }],
+          ["evictionOffset", { evictionOffset: 1 }],
+          ["scrollTop", { scrollTop: 140 }],
+          ["viewportY", { viewportY: 11 }],
+          ["cols", { cols: 100 }],
+          ["rows", { rows: 30 }],
+          ["generation", { generation: 2 }],
+          ["selectEpoch", { selectEpoch: 1 }],
+          ["foldRevision", { foldRevision: 3 }],
+          ["oscRangeKey", { oscRangeKey: "1:https://x.test:1,1-5,1" }],
+          ["optionsKey", { optionsKey: "/file\0local\0/other\0/home/demo\0local" }],
+        ];
+        for (const [field, patch] of mutations) {
+          assertEqual(cache.get({ ...baseKey, ...patch }).hit, false, `changing ${field} must invalidate hover cache`);
+        }
+
+        // Caching a negative miss (`undefined`) also prevents repeated scans on non-link cells.
+        cache.set(baseKey, undefined);
+        const missCached = cache.get({ ...baseKey });
+        assertEqual(missCached.hit, true, "cached undefined miss must hit");
+        if (missCached.hit) assertEqual(missCached.value, undefined, "cached miss preserves undefined");
+        cache.invalidate();
+        assertEqual(cache.get(baseKey).hit, false, "invalidate() must clear hover cache");
       }
     }
   }

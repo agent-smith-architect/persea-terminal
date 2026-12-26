@@ -66,6 +66,11 @@ export class ReconnectRefusal extends Error {
     this.name = "ReconnectRefusal";
   }
 }
+
+// Internal sentinel indicating the tab became hidden mid-attempt before
+// fallback minting or socket open; defer cleanly through wake machinery.
+class DeferredWhileHidden extends Error {}
+
 export type ReconnectRuntime = Readonly<{
   now(): number;
   setTimeout(callback: () => void, delayMs: number): unknown;
@@ -73,8 +78,15 @@ export type ReconnectRuntime = Readonly<{
   // Signals that connectivity or the page may be back (online, a visible
   // page, a restored page, focus). Absent means no such signals.
   subscribeWake?(callback: () => void): () => void;
+  // Signals that the page transitioned to hidden so elapsed loss time can be
+  // banked immediately before clock suspension/sleep freezes armed timers.
+  subscribeHide?(callback: () => void): () => void;
   // Absent means always visible.
   visible?(): boolean;
+  // Whether this transport owns the active/designated pane and should take
+  // immediate priority (0 ms) on visible liveness expiry instead of staggering
+  // across the wake-jitter window. Absent means true (standalone default).
+  isPriorityPane?(): boolean;
 }>;
 
 export const browserReconnectRuntime: ReconnectRuntime = Object.freeze({
@@ -94,6 +106,12 @@ export const browserReconnectRuntime: ReconnectRuntime = Object.freeze({
       globalThis.removeEventListener("pageshow", wake);
       document.removeEventListener("visibilitychange", visible);
     };
+  },
+  subscribeHide: (callback: () => void) => {
+    if (typeof document === "undefined") return () => {};
+    const hidden = () => { if (document.visibilityState === "hidden") callback(); };
+    document.addEventListener("visibilitychange", hidden);
+    return () => { document.removeEventListener("visibilitychange", hidden); };
   },
   visible: () => typeof document === "undefined" || document.visibilityState === "visible",
 });
@@ -225,11 +243,12 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private offline = false;
   private offlineSince?: number;
   private deferReconnectUntilVisible = false;
-  private livenessWakePending = false;
+  private visibilityWakePending = false;
   private openDeadline?: unknown;
   private committedAt?: number;
   private caughtUpAt?: number;
   private unsubscribeWake?: () => void;
+  private unsubscribeHide?: () => void;
   private activeAttempt?: ReconnectAttempt;
   private pendingDirectEndpoint?: (signal: AbortSignal) => AttachmentEndpoint | Promise<AttachmentEndpoint>;
   private activeLiveness?: ActiveLiveness;
@@ -360,6 +379,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.clearAdmissionDeadline();
     this.cancelRetryWork();
     this.setOffline(false);
+    this.syncHideSubscription();
     this.bankLoss();
     const socket = this.socket;
     this.cancelLiveness(socket, intent.generation);
@@ -391,6 +411,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.bankLoss();
     this.committedAt = this.retryRuntime.now();
     this.caughtUpAt = undefined;
+    this.syncHideSubscription();
     this.sink?.reconnectStatus?.(Object.freeze({ state: "CONNECTED", attempt: 0 }));
   }
 
@@ -424,7 +445,10 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.cancelRetryWork();
     this.setOffline(false);
     if (superseded && this.socket === superseded) {
+      this.clearOpenDeadline();
+      this.clearAdmissionDeadline();
       this.cancelLiveness(superseded, supersededGeneration);
+      this.attachDepthByGeneration.delete(supersededGeneration);
       this.socket = undefined;
       this.notifyClosed(supersededGeneration, "attach_again_superseded");
       closeSocket(superseded, CLOSE_ORDERLY, "attach_again_superseded");
@@ -464,6 +488,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     // before it was banked when retries stopped.
     if (reason === "takeover_requested" && this.episodeActive && this.committedAt === undefined) {
       this.lossStartedAt ??= this.retryRuntime.now();
+      this.syncHideSubscription();
     }
     if (reason === "session_switch") {
       this.committedAt = undefined;
@@ -530,6 +555,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.cancelRetryWork();
     this.setOffline(false);
     this.retireConnection();
+    this.syncHideSubscription();
     this.disconnect(reason);
     this.sink?.reconnectStatus?.(Object.freeze({ state: "DETACHED", attempt: this.retryAttempt, reason }));
   }
@@ -539,6 +565,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.clearPendingHistoryTimer();
     this.cancelRetryWork();
     this.setOffline(false);
+    this.syncHideSubscription();
     this.disconnect("destroyed");
   }
 
@@ -579,7 +606,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       attempt.socket = socket;
       attempt.generation = generation;
       // Endpoint resolution succeeded; transition from the resolve budget to
-      // the socket handshake (or admission if already open) budget.
+      // the socket handshake (or admission if already open) budget. When the
+      // socket opens, onOpen transfers deadline ownership to the admission
+      // watchdog so PREPARE/LIVE/COMMIT progress extends the sole deadline.
       this.armAttemptDeadline(attempt, socket.readyState === SOCKET_CONNECTING ? OPEN_DEADLINE_MS : ADMISSION_DEADLINE_MS);
     }
     this.sink.openTransport(generation);
@@ -601,9 +630,10 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (this.socket !== socket || generation !== this.generation || this.closedGeneration === generation) return;
     this.clearOpenDeadline();
     if (this.activeAttempt?.socket === socket) {
-      // Socket handshake succeeded; give PREPARE -> READY -> COMMIT its own
-      // bounded admission deadline.
-      this.armAttemptDeadline(this.activeAttempt, ADMISSION_DEADLINE_MS);
+      // Socket handshake succeeded; transfer deadline ownership to the
+      // admission watchdog below so PREPARE -> READY -> COMMIT -> MODE
+      // progress extends the sole active deadline without racing a second timer.
+      this.clearAttemptDeadline(this.activeAttempt);
     }
     // Supervise PREPARE -> replay -> COMMIT -> MODE for EVERY socket (initial
     // and retry alike), extending on genuine replay progress and clearing only
@@ -757,6 +787,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       // Waiting for the operator is not disconnected time: a manual claim
       // minutes later must not find the episode's budget spent.
       this.retireConnection();
+      this.syncHideSubscription();
       return;
     }
     if (UNIFIED_HANDOFF_REASONS.has(reason)) {
@@ -765,9 +796,6 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       this.startEpisode();
     } else {
       this.beginLossEpisode();
-    }
-    if (reason === "browser_liveness" && this.retryRuntime.visible?.() === false && this.retryRuntime.subscribeWake !== undefined) {
-      this.setDeferReconnectUntilVisible(true);
     }
     this.scheduleReconnect();
   }
@@ -809,22 +837,24 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       this.cancelRetryWork();
       this.setOffline(false);
       this.retireConnection();
+      this.syncHideSubscription();
     }
     closeSocket(socket, protocolFaultReasons.has(reason) ? CLOSE_CLIENT_PROTOCOL_FAULT : CLOSE_CLIENT_FAULT, reason);
     if (retryable) {
       this.beginLossEpisode();
-      const hiddenLiveness = (reason === "liveness_timeout" || reason === "browser_liveness")
-        && this.retryRuntime.visible?.() === false
-        && this.retryRuntime.subscribeWake !== undefined;
-      if (hiddenLiveness) {
+      if (this.shouldDeferWhileHidden()) {
         this.setDeferReconnectUntilVisible(true);
         this.scheduleReconnect();
-      } else {
+      } else if (reason === "liveness_timeout" && this.retryAttempt === 0 && !this.offline) {
         // Waking from sleep or a throttled tab after liveness expiry should
-        // reconnect immediately on the first retry of a fresh loss episode, while
-        // subsequent retries and OFFLINE probes keep full jittered backoff.
-        const immediateFirstRetry = reason === "liveness_timeout" && this.retryAttempt === 0 && !this.offline;
-        this.scheduleReconnect(immediateFirstRetry ? 0 : undefined);
+        // reconnect the active/designated pane immediately on the first retry
+        // of a fresh loss episode, while non-designated sibling panes stagger
+        // across the wake-jitter window to avoid simultaneous endpoint-mint
+        // bursts. Subsequent retries and OFFLINE probes keep jittered backoff.
+        const isPriority = this.retryRuntime.isPriorityPane?.() ?? true;
+        this.scheduleReconnect(isPriority ? 0 : this.wakeJitterDelay());
+      } else {
+        this.scheduleReconnect();
       }
     }
     return true;
@@ -940,6 +970,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     const stable = caughtUpAt !== undefined && this.retryRuntime.now() - caughtUpAt >= STABLE_CONNECTION_MS;
     if (this.episodeActive && !stable) {
       this.lossStartedAt ??= this.retryRuntime.now();
+      this.syncHideSubscription();
       return;
     }
     this.startEpisode();
@@ -961,18 +992,54 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private startEpisode(): void {
     this.setOffline(false);
     this.setDeferReconnectUntilVisible(false);
-    this.livenessWakePending = false;
+    this.visibilityWakePending = false;
     this.episodeActive = true;
     this.retryAttempt = 0;
     this.retrySpentMs = 0;
     this.lossStartedAt = this.retryRuntime.now();
     this.retryToken++;
+    this.syncHideSubscription();
   }
 
-  private bankLoss(): void {
+  private bankLoss(at = this.retryRuntime.now()): void {
     if (this.lossStartedAt === undefined) return;
-    this.retrySpentMs += Math.max(0, this.retryRuntime.now() - this.lossStartedAt);
+    this.retrySpentMs += Math.max(0, at - this.lossStartedAt);
     this.lossStartedAt = undefined;
+  }
+
+  private syncHideSubscription(): void {
+    const needed = this.episodeActive && !this.retryDisabled && this.committedAt === undefined;
+    if (needed && !this.unsubscribeHide) {
+      this.unsubscribeHide = this.retryRuntime.subscribeHide?.(() => this.onHide());
+    } else if (!needed && this.unsubscribeHide) {
+      const unsubscribe = this.unsubscribeHide;
+      this.unsubscribeHide = undefined;
+      unsubscribe();
+    }
+  }
+
+  private onHide(): void {
+    if (this.retryDisabled || this.retryRuntime.visible?.() !== false) return;
+    // Bank elapsed loss time immediately at the visibility->hidden transition so
+    // any subsequent OS sleep or frozen-timer clock jump while hidden never
+    // charges hidden time against the fast-retry budget.
+    this.bankLoss();
+    if (this.offline) {
+      if (this.retryTimer !== undefined) {
+        this.clearRetryTimer();
+        this.syncWakeSubscription();
+        this.sink?.reconnectStatus?.(Object.freeze({ state: "OFFLINE", attempt: this.retryAttempt }));
+      }
+      return;
+    }
+    if (this.episodeActive && this.committedAt === undefined && !this.activeAttempt && this.retryRuntime.subscribeWake !== undefined) {
+      if (this.retryTimer !== undefined || !this.deferReconnectUntilVisible) {
+        this.clearRetryTimer();
+        this.visibilityWakePending = false;
+        this.setDeferReconnectUntilVisible(true);
+        this.sink?.reconnectStatus?.(Object.freeze({ state: "WAITING", attempt: this.retryAttempt + 1 }));
+      }
+    }
   }
 
   private syncWakeSubscription(): void {
@@ -998,6 +1065,14 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.syncWakeSubscription();
   }
 
+  private shouldDeferWhileHidden(): boolean {
+    return this.retryRuntime.visible?.() === false && this.retryRuntime.subscribeWake !== undefined;
+  }
+
+  private wakeJitterDelay(): number {
+    return Math.round(Math.min(1, Math.max(0, this.random())) * OFFLINE_WAKE_JITTER_MS);
+  }
+
   // Connectivity or the page may be back: probe now instead of waiting for
   // the slow timer, spaced from the previous attempt and jittered across
   // waking panes so a multi-pane workspace does not collide on the same
@@ -1005,14 +1080,14 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   // burst collapses into one probe without shrinking its jitter.
   private onWake(): void {
     if (this.retryDisabled || this.activeAttempt) return;
+    if (this.retryRuntime.visible?.() === false) return;
     if (this.deferReconnectUntilVisible) {
-      if (this.retryRuntime.visible?.() === false) return;
       this.setDeferReconnectUntilVisible(false);
-      this.livenessWakePending = true;
+      this.visibilityWakePending = true;
       const now = this.retryRuntime.now();
       const spacing = this.lastAttemptStartedAt === undefined ? 0 : this.lastAttemptStartedAt + OFFLINE_WAKE_SPACING_MS - now;
       const baseDelay = Math.max(0, spacing);
-      const wakeJitter = Math.round(Math.min(1, Math.max(0, this.random())) * OFFLINE_WAKE_JITTER_MS);
+      const wakeJitter = this.wakeJitterDelay();
       this.clearRetryTimer();
       this.scheduleReconnect(baseDelay + wakeJitter);
       return;
@@ -1027,17 +1102,18 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     // fired because the device slept with the timer paused; waking must
     // replace it rather than wait for it.
     if (this.retryTimer !== undefined && this.retryDueAt !== undefined && now < this.retryDueAt && this.retryDueAt <= earliest + OFFLINE_WAKE_JITTER_MS) return;
-    const wakeJitter = Math.round(Math.min(1, Math.max(0, this.random())) * OFFLINE_WAKE_JITTER_MS);
+    const wakeJitter = this.wakeJitterDelay();
     this.clearRetryTimer();
     this.scheduleReconnect(baseDelay + wakeJitter);
   }
 
   private armRetry(token: number, delay: number): void {
-    this.retryDueAt = this.retryRuntime.now() + delay;
+    const dueAt = this.retryRuntime.now() + delay;
+    this.retryDueAt = dueAt;
     this.retryTimer = this.retryRuntime.setTimeout(() => {
       this.retryTimer = undefined;
       this.retryDueAt = undefined;
-      void this.attemptReconnect(token);
+      void this.attemptReconnect(token, dueAt);
     }, delay);
   }
 
@@ -1050,7 +1126,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private cancelRetryWork(): void {
     this.retryToken++;
     this.pendingDirectEndpoint = undefined;
-    this.livenessWakePending = false;
+    this.visibilityWakePending = false;
     this.setDeferReconnectUntilVisible(false);
     this.clearRetryTimer();
     if (this.activeAttempt) this.finishAttempt(this.activeAttempt, true);
@@ -1082,6 +1158,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.cancelRetryWork();
     this.setOffline(false);
     this.bankLoss();
+    this.syncHideSubscription();
     this.sink?.reconnectStatus?.(Object.freeze({ state: "EXHAUSTED", attempt, reason }));
   }
 
@@ -1111,9 +1188,11 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       if (visible) this.armRetry(token, delay);
       return;
     }
-    if (this.deferReconnectUntilVisible && this.retryRuntime.visible?.() === false) {
-      // A hidden page that lost liveness waits for visibility to return rather
-      // than cycling short-lived background connections every ~35s.
+    if (this.shouldDeferWhileHidden()) {
+      // A hidden page defers automatic transient retries until visibility
+      // returns, banking elapsed loss time so background suspension preserves
+      // the remaining fast-retry budget.
+      this.setDeferReconnectUntilVisible(true);
       this.bankLoss();
       this.syncWakeSubscription();
       this.sink?.reconnectStatus?.(Object.freeze({ state: "WAITING", attempt: this.retryAttempt + 1 }));
@@ -1164,21 +1243,50 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       // Otherwise fall through: the identity path can still recover.
     }
     if (!this.identityEndpoint) throw new ReconnectRefusal("source_binding_unavailable");
+    // Recheck visibility immediately before falling through to identity minting
+    // so a source-mint rejection that arrives after the tab hides never mints a
+    // fresh identity endpoint in the background.
+    if (this.shouldDeferWhileHidden()) throw new DeferredWhileHidden();
     const endpoint = await this.identityEndpoint(attempt.controller.signal);
     if (!endpoint || endpoint.url.length === 0 || endpoint.protocols.length === 0) throw new Error("identity endpoint unavailable");
     return Object.freeze({ endpoint, fromIdentity: true });
   }
 
-  private async attemptReconnect(token: number): Promise<void> {
+  private deferActiveAttemptWhileHidden(attempt: ReconnectAttempt): void {
+    this.finishAttempt(attempt, true);
+    if (this.retryAttempt > 0) this.retryAttempt -= 1;
+    this.visibilityWakePending = false;
+    if (this.offline) {
+      this.syncWakeSubscription();
+      this.sink?.reconnectStatus?.(Object.freeze({ state: "OFFLINE", attempt: this.retryAttempt }));
+    } else {
+      this.setDeferReconnectUntilVisible(true);
+      this.bankLoss();
+      this.sink?.reconnectStatus?.(Object.freeze({ state: "WAITING", attempt: this.retryAttempt + 1 }));
+    }
+  }
+
+  private async attemptReconnect(token: number, scheduledDueAt?: number): Promise<void> {
     if (this.retryDisabled || token !== this.retryToken || (!this.pendingDirectEndpoint && !this.freshEndpoint && !this.identityEndpoint)) return;
-    if (this.livenessWakePending) {
-      this.livenessWakePending = false;
-      if (this.retryRuntime.visible?.() === false && this.retryRuntime.subscribeWake !== undefined) {
+    // Recheck visibility immediately before minting so an already-armed retry
+    // or OFFLINE probe that fires after the tab hides does not mint endpoints
+    // or burn the fast-retry budget while suspended.
+    if (this.shouldDeferWhileHidden()) {
+      this.visibilityWakePending = false;
+      if (this.offline) {
+        this.syncWakeSubscription();
+        this.sink?.reconnectStatus?.(Object.freeze({ state: "OFFLINE", attempt: this.retryAttempt }));
+      } else {
         this.setDeferReconnectUntilVisible(true);
-        this.bankLoss();
+        this.bankLoss(scheduledDueAt !== undefined ? Math.min(this.retryRuntime.now(), scheduledDueAt) : undefined);
         this.sink?.reconnectStatus?.(Object.freeze({ state: "WAITING", attempt: this.retryAttempt + 1 }));
-        return;
       }
+      return;
+    }
+    if (this.visibilityWakePending) {
+      this.visibilityWakePending = false;
+      this.lossStartedAt ??= this.retryRuntime.now();
+    } else if (this.episodeActive && this.committedAt === undefined) {
       this.lossStartedAt ??= this.retryRuntime.now();
     }
     if (!this.offline && this.fastPhaseSpent()) {
@@ -1197,17 +1305,30 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     try {
       const resolved = await this.resolveReconnectEndpoint(attempt);
       if (!this.attemptIsCurrent(attempt)) return;
+      // Recheck visibility immediately before opening the retry WebSocket so a
+      // mint that completed after the tab hid defers cleanly until foreground.
+      if (this.shouldDeferWhileHidden()) {
+        this.deferActiveAttemptWhileHidden(attempt);
+        return;
+      }
       this.url = resolved.endpoint.url;
       const protocols = withHistoryProtocol(resolved.endpoint.protocols, this.desiredHistoryRows);
       this.protocols = [...protocols];
       this.openSocket(resolved.endpoint.url, protocols, attempt, resolved.fromIdentity);
     } catch (error) {
       if (!this.attemptIsCurrent(attempt)) return;
+      if (error instanceof DeferredWhileHidden) {
+        this.deferActiveAttemptWhileHidden(attempt);
+        return;
+      }
       const socket = attempt.socket;
       const generation = attempt.generation;
       this.finishAttempt(attempt, true);
       if (socket && this.socket === socket) {
+        this.clearOpenDeadline();
+        this.clearAdmissionDeadline();
         this.cancelLiveness(socket, generation);
+        if (generation !== undefined) this.attachDepthByGeneration.delete(generation);
         this.socket = undefined;
         if (generation !== undefined) this.notifyClosed(generation, "reconnect_attempt_failed");
         closeSocket(socket, CLOSE_CLIENT_FAULT, "reconnect_attempt_failed");
@@ -1222,8 +1343,13 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     }
   }
 
-  private armAttemptDeadline(attempt: ReconnectAttempt, timeoutMs: number): void {
+  private clearAttemptDeadline(attempt: ReconnectAttempt): void {
     if (attempt.deadlineTimer !== undefined) this.retryRuntime.clearTimeout(attempt.deadlineTimer);
+    attempt.deadlineTimer = undefined;
+  }
+
+  private armAttemptDeadline(attempt: ReconnectAttempt, timeoutMs: number): void {
+    this.clearAttemptDeadline(attempt);
     attempt.deadlineTimer = this.retryRuntime.setTimeout(() => {
       attempt.deadlineTimer = undefined;
       this.expireAttempt(attempt);
@@ -1238,9 +1364,16 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (!this.attemptIsCurrent(attempt)) return;
     const socket = attempt.socket;
     const generation = attempt.generation;
+    if (socket && generation !== undefined && this.socket === socket && generation === this.generation) {
+      this.closeCurrent(socket, generation, "reconnect_attempt_timeout", true);
+      return;
+    }
     this.finishAttempt(attempt, true);
     if (socket && this.socket === socket) {
+      this.clearOpenDeadline();
+      this.clearAdmissionDeadline();
       this.cancelLiveness(socket, generation);
+      if (generation !== undefined) this.attachDepthByGeneration.delete(generation);
       this.socket = undefined;
       if (generation !== undefined) this.notifyClosed(generation, "reconnect_attempt_timeout");
       closeSocket(socket, CLOSE_CLIENT_FAULT, "reconnect_attempt_timeout");

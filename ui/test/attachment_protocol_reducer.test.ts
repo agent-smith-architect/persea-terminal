@@ -15,7 +15,7 @@ import {
   ADMISSION_DEADLINE_MS, CLOSE_CLIENT_FAULT, CLOSE_CLIENT_PROTOCOL_FAULT, CLOSE_ORDERLY,
   HISTORY_DEPTH_PENDING_TIMEOUT_MS, MAX_RECONNECT_ATTEMPTS, MAX_RECONNECT_ATTEMPT_MS, MAX_RECONNECT_ELAPSED_MS,
   OFFLINE_EARLY_RETRY_MS, OFFLINE_EARLY_WINDOW_MS, OFFLINE_RETRY_MS, OFFLINE_WAKE_JITTER_MS, OFFLINE_WAKE_SPACING_MS, OPEN_DEADLINE_MS, STABLE_CONNECTION_MS, WebSocketAttachmentTransport,
-  type AttachmentWebSocket, type HistoryDepthOutcome, type ReconnectRuntime, type ReconnectStatus,
+  type AttachmentEndpoint, type AttachmentWebSocket, type HistoryDepthOutcome, type ReconnectRuntime, type ReconnectStatus,
 } from "../src/websocket_attachment_transport";
 import {
   LivenessWorkerTimerPool, TRANSPORT_LIVENESS_PREFIX, decodeServerLivenessFrame, encodeBrowserLivenessPing, resolveLivenessWorkerURL,
@@ -101,6 +101,7 @@ class FakeReconnectClock {
   private next = 1;
   private readonly timers = new Map<number, { due: number; callback: () => void }>();
   private readonly wakeListeners = new Set<() => void>();
+  private readonly hideListeners = new Set<() => void>();
   visibleState = true;
   readonly runtime: ReconnectRuntime = Object.freeze({
     now: () => this.clock,
@@ -114,9 +115,22 @@ class FakeReconnectClock {
       this.wakeListeners.add(callback);
       return () => { this.wakeListeners.delete(callback); };
     },
+    subscribeHide: (callback: () => void) => {
+      this.hideListeners.add(callback);
+      return () => { this.hideListeners.delete(callback); };
+    },
     visible: () => this.visibleState,
   });
   wake(): void { for (const listener of [...this.wakeListeners]) listener(); }
+  hide(): void {
+    this.visibleState = false;
+    for (const listener of [...this.hideListeners]) listener();
+  }
+  show(): void {
+    this.visibleState = true;
+    this.wake();
+  }
+  hideSubscribers(): number { return this.hideListeners.size; }
   // A device sleep: the clock jumps while pending timers pause, each keeping
   // the delay it had left.
   suspend(milliseconds: number): void {
@@ -1019,17 +1033,17 @@ test("offline_wake_probes_at_once_and_a_hidden_page_waits_for_it", async () => {
   equal(statuses.at(-1), `OFFLINE:${OFFLINE_EARLY_RETRY_MS}`, "fast phase did not settle into visible OFFLINE probing");
   clock.visibleState = false;
   await clock.advance(OFFLINE_EARLY_RETRY_MS);
-  equal(attempts, MAX_RECONNECT_ATTEMPTS + 1, "the armed probe did not run");
+  equal(attempts, MAX_RECONNECT_ATTEMPTS, "an already-armed OFFLINE probe must not mint after the page hides");
   equal(statuses.at(-1), "OFFLINE:-", "a hidden page armed a blind probe");
   equal(clock.pending(), 0, "a hidden page kept a probe timer");
   await clock.advance(OFFLINE_RETRY_MS * 4);
-  equal(attempts, MAX_RECONNECT_ATTEMPTS + 1, "a hidden page probed without a wake signal");
+  equal(attempts, MAX_RECONNECT_ATTEMPTS, "a hidden page probed without a wake signal");
   online = true;
   clock.visibleState = true;
   clock.wake();
   clock.wake();
   await clock.advance(Math.round(0.5 * OFFLINE_WAKE_JITTER_MS));
-  equal(attempts, MAX_RECONNECT_ATTEMPTS + 2, "wake signals did not collapse into exactly one jittered probe");
+  equal(attempts, MAX_RECONNECT_ATTEMPTS + 1, "wake signals did not collapse into exactly one jittered probe");
   equal(sockets.length, 1, "the wake probe did not open one socket");
   transport.connectionCommitted(1);
   equal(statuses.at(-1), "CONNECTED:-");
@@ -3002,21 +3016,67 @@ test("admission_watchdog_supervises_initial_socket_through_mode_and_extends_on_l
   equal(closedReasons[closedReasons.length - 1], "reconnect_attempt_timeout", "stalled COMMIT->MODE must time out with reconnect_attempt_timeout");
   assert(statuses.some((s) => s.state === "WAITING"), "stalled admission must schedule reconnect");
 
-  // 2. Retry opens socket 2, receives PREPARE + COMMIT + MODE (connectionCaughtUp) ->
-  //    admission watchdog clears cleanly and idle socket survives well past 10s!
+  // 2. Retry opens socket 2, receives PREPARE at 8s (extending the SOLE
+  //    admission deadline without any competing 10s attempt timer aborting it),
+  //    and completes COMMIT + MODE at 12s (after the initial 10s mark)!
   await reconnect.advance(2_000);
   await Promise.resolve();
   await Promise.resolve();
   const s2 = sockets[sockets.length - 1]!;
   s2.readyState = 1;
   s2.emit("open", {});
+  const closedBeforeRetryProgress = closedReasons.length;
+  await reconnect.advance(8_000);
+  equal(closedReasons.length, closedBeforeRetryProgress, "retry socket must stay open before 10s");
   s2.emit("message", { data: encodeServerFrame(prepare()) });
+  // Advance 4s -> 12s since open, 4s since PREPARE: must NOT abort at 10s!
+  await reconnect.advance(4_000);
+  equal(closedReasons.length, closedBeforeRetryProgress, "PREPARE progress on retry socket must extend sole admission deadline past 10s");
   transport.connectionCommitted(2);
   transport.connectionCaughtUp(2);
   const closedBeforeIdle = closedReasons.length;
   await reconnect.advance(30_000);
   equal(closedReasons.length, closedBeforeIdle, "catching up (MODE) must clear admission watchdog");
   transport.detach("destroyed");
+
+  // 3. A retry socket carrying a history depth protocol that times out during
+  //    handshake or admission cleans up attachDepthByGeneration via closeCurrent!
+  const sockets3: TransportFakeSocket[] = [];
+  const reconnect3 = new FakeReconnectClock();
+  const liveness3 = new FakeLivenessClock();
+  const closed3: string[] = [];
+  const transport3 = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => { const s = new TransportFakeSocket(0); sockets3.push(s); return s as unknown as AttachmentWebSocket; },
+    ["persea-terminal.v3", "persea-handle.initial", "persea-history.2000"],
+    async () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.retry", "persea-history.2000"] }),
+    () => 0.5,
+    reconnect3.runtime,
+    liveness3.runtime,
+  );
+  transport3.bind({ openTransport: () => {}, receiveDecoded: () => "ENQUEUED", transportClosed: (_g, r) => closed3.push(r) });
+  const gen3 = transport3.connect();
+  bindTransportSource(transport3, gen3);
+  // Drop initial socket so retry attempt 1 opens with persea-history.2000
+  sockets3[0]!.readyState = 3;
+  sockets3[0]!.emit("close", { code: 1006, reason: "" });
+  await reconnect3.advance(500);
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(sockets3.length, 2, "retry socket should have opened");
+  const depthMap3 = (transport3 as unknown as { attachDepthByGeneration: Map<number, unknown> }).attachDepthByGeneration;
+  equal(depthMap3.size, 1, "active retry socket records attach depth");
+  // Let handshake timeout (10s OPEN_DEADLINE_MS) trip expireAttempt -> closeCurrent
+  await reconnect3.advance(10_000);
+  equal(closed3.at(-1), "reconnect_attempt_timeout", "stalled retry handshake must time out");
+  equal(depthMap3.size, 0, "retry timeout must prune attachDepthByGeneration immediately without leaking");
+  // Next retry opens gen 3; gen 2 must remain absent.
+  await reconnect3.advance(1_000);
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(depthMap3.has(2), false, "timed-out generation 2 must stay pruned after subsequent retry");
+  equal(depthMap3.size, 1, "only active retry generation should be tracked in attachDepthByGeneration");
+  transport3.detach("destroyed");
 });
 
 test("attach_depth_map_prunes_retired_generations", async () => {
@@ -3217,6 +3277,457 @@ test("hidden_liveness_loss_defers_reconnect_until_visible", async () => {
     assert(statuses3.every((s) => s.state !== "OFFLINE"), `${closeMode}: 90s suspend during wake jitter must not jump to OFFLINE (${JSON.stringify(statuses3)})`);
     assert(statuses3.some((s) => s.state === "ATTEMPTING" && s.attempt === 1), `${closeMode}: expected ATTEMPTING attempt 1 after wake-jitter suspend (${JSON.stringify(statuses3)})`);
     transport3.detach("destroyed");
+  }
+});
+
+test("visible_liveness_expiry_staggers_non_designated_siblings", async () => {
+  const reconnect = new FakeReconnectClock();
+  const liveness = new FakeLivenessClock();
+  const mintTimes = new Map<string, number[]>();
+  const waitingDelays = new Map<string, number | undefined>();
+  const panes = [
+    { name: "designated", priority: true, rand: 0.9 },
+    { name: "sibling-1", priority: false, rand: 0.2 },
+    { name: "sibling-2", priority: false, rand: 0.5 },
+    { name: "sibling-3", priority: false, rand: 0.8 },
+  ];
+  const transports: WebSocketAttachmentTransport[] = [];
+  for (const pane of panes) {
+    mintTimes.set(pane.name, []);
+    const sockets: TransportFakeSocket[] = [];
+    const runtime: ReconnectRuntime = Object.freeze({
+      ...reconnect.runtime,
+      isPriorityPane: () => pane.priority,
+    });
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", `persea-handle.${pane.name}`],
+      async () => {
+        mintTimes.get(pane.name)!.push(reconnect.runtime.now());
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.${pane.name}-fresh`] };
+      },
+      () => pane.rand,
+      runtime,
+      liveness.runtime,
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => {
+        if (status.state === "WAITING") waitingDelays.set(pane.name, status.delayMs);
+      },
+    });
+    const gen = transport.connect();
+    const s = sockets[0]!;
+    s.readyState = 1;
+    s.emit("open", {});
+    s.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    transports.push(transport);
+  }
+
+  // Stabilize all 4 panes so the next liveness expiry is a fresh loss episode.
+  await reconnect.advance(20_000);
+  const expiryAt = reconnect.runtime.now();
+  // Simulate sleep while visible: all 4 panes discover expired liveness together.
+  liveness.elapseWithoutTimers(25_000);
+  liveness.wake();
+
+  equal(waitingDelays.get("designated"), 0, "designated pane must schedule immediate 0 ms reconnect");
+  equal(waitingDelays.get("sibling-1"), Math.round(0.2 * OFFLINE_WAKE_JITTER_MS), "sibling-1 must stagger across wake jitter");
+  equal(waitingDelays.get("sibling-2"), Math.round(0.5 * OFFLINE_WAKE_JITTER_MS), "sibling-2 must stagger across wake jitter");
+  equal(waitingDelays.get("sibling-3"), Math.round(0.8 * OFFLINE_WAKE_JITTER_MS), "sibling-3 must stagger across wake jitter");
+
+  // At t=0: ONLY the designated pane mints!
+  await reconnect.advance(0);
+  await Promise.resolve();
+  equal(mintTimes.get("designated")!.length, 1, "designated pane must mint immediately at t=0");
+  equal(mintTimes.get("sibling-1")!.length, 0, "sibling-1 must not mint at t=0");
+  equal(mintTimes.get("sibling-2")!.length, 0, "sibling-2 must not mint at t=0");
+  equal(mintTimes.get("sibling-3")!.length, 0, "sibling-3 must not mint at t=0");
+
+  // Advance through the 500ms jitter window and confirm staggered mint times.
+  await reconnect.advance(OFFLINE_WAKE_JITTER_MS);
+  await Promise.resolve();
+  equal(mintTimes.get("designated")![0], expiryAt, "designated minted at expiryAt + 0");
+  equal(mintTimes.get("sibling-1")![0], expiryAt + 100, "sibling-1 minted at expiryAt + 100");
+  equal(mintTimes.get("sibling-2")![0], expiryAt + 250, "sibling-2 minted at expiryAt + 250");
+  equal(mintTimes.get("sibling-3")![0], expiryAt + 400, "sibling-3 minted at expiryAt + 400");
+  for (const t of transports) t.detach("destroyed");
+});
+
+test("hidden_transient_retries_defer_and_preserve_fast_budget", async () => {
+  // 1. Both transport_error and abnormal close (1006) while hidden must perform
+  //    zero endpoint mints while suspended and retain the full fast-retry budget.
+  for (const mode of ["transport_error", "abnormal_close"] as const) {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    const statuses: ReconnectStatus[] = [];
+    let mintCalls = 0;
+    let shouldFailMint = true;
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        mintCalls += 1;
+        if (shouldFailMint) throw new Error("temporary network outage");
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.fresh-${mintCalls}`] };
+      },
+      () => 0.5,
+      reconnect.runtime,
+      liveness.runtime,
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => statuses.push(status),
+    });
+    const gen = transport.connect();
+    sockets[0]!.readyState = 1;
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    await reconnect.advance(20_000);
+
+    // Hide the tab and trigger transient socket loss.
+    reconnect.visibleState = false;
+    if (mode === "transport_error") {
+      sockets[0]!.emit("error", {});
+    } else {
+      sockets[0]!.readyState = 3;
+      sockets[0]!.emit("close", { code: 1006, reason: "" });
+    }
+
+    // Wait 10 minutes hidden + spurious wakes while hidden -> 0 mints, never OFFLINE.
+    await reconnect.advance(600_000);
+    reconnect.wake();
+    await reconnect.advance(60_000);
+    equal(mintCalls, 0, `${mode}: hidden transient loss must perform zero endpoint requests while hidden`);
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `${mode}: hidden transient deferral must not exhaust into OFFLINE`);
+
+    // Foreground the tab: all MAX_RECONNECT_ATTEMPTS fast retries remain available
+    // before settling into OFFLINE!
+    reconnect.visibleState = true;
+    reconnect.wake();
+    await reconnect.advance(12_000);
+    const offlineIdx = statuses.findIndex((s) => s.state === "OFFLINE");
+    assert(offlineIdx >= 0, `${mode}: expected OFFLINE after exhausting fast budget while visible`);
+    const fastAttemptsBeforeOffline = statuses.slice(0, offlineIdx).filter((s) => s.state === "ATTEMPTING").map((s) => s.attempt);
+    equal(fastAttemptsBeforeOffline.join(","), "1,2,3,4,5,6", `${mode}: full fast-retry budget (${MAX_RECONNECT_ATTEMPTS}) must remain after foregrounding`);
+    transport.detach("destroyed");
+  }
+
+  // 2. An already-armed fast-phase retry timer that fires AFTER the tab hides
+  //    must recheck visibility before minting and preserve remaining fast budget.
+  const sockets2: TransportFakeSocket[] = [];
+  const reconnect2 = new FakeReconnectClock();
+  const liveness2 = new FakeLivenessClock();
+  const statuses2: ReconnectStatus[] = [];
+  let mintCalls2 = 0;
+  let succeedAfter = 999;
+  const transport2 = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => { const s = new TransportFakeSocket(0); sockets2.push(s); return s as unknown as AttachmentWebSocket; },
+    ["persea-terminal.v3", "persea-handle.initial2"],
+    async () => {
+      mintCalls2 += 1;
+      if (mintCalls2 < succeedAfter) throw new Error("network down");
+      return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.ok-${mintCalls2}`] };
+    },
+    () => 0.5,
+    reconnect2.runtime,
+    liveness2.runtime,
+  );
+  transport2.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    transportClosed: () => {},
+    reconnectStatus: (status) => statuses2.push(status),
+  });
+  const gen2 = transport2.connect();
+  sockets2[0]!.readyState = 1;
+  sockets2[0]!.emit("open", {});
+  sockets2[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+  transport2.connectionCommitted(gen2);
+  transport2.connectionCaughtUp(gen2);
+  await reconnect2.advance(20_000);
+
+  // Drop while visible: attempt 1 fires at 250ms and fails, arming attempt 2 at +500ms.
+  sockets2[0]!.emit("error", {});
+  await reconnect2.advance(250);
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(mintCalls2, 1, "attempt 1 ran while visible");
+
+  // Hide the tab BEFORE attempt 2's armed timer fires!
+  reconnect2.visibleState = false;
+  await reconnect2.advance(600_000);
+  equal(mintCalls2, 1, "already-armed fast retry timer must NOT mint after tab hides");
+  assert(statuses2.every((s) => s.state !== "OFFLINE"), "hidden suspension mid-episode must preserve remaining fast budget");
+
+  // Foreground -> attempt 2 runs cleanly in fast phase and succeeds!
+  succeedAfter = 2;
+  reconnect2.visibleState = true;
+  reconnect2.wake();
+  await reconnect2.advance(5_000);
+  equal(mintCalls2, 2, "foregrounding must resume deferred attempt 2");
+  equal(sockets2.length, 2, "deferred attempt 2 must open a new socket upon foregrounding");
+  transport2.detach("destroyed");
+});
+
+test("hidden_clock_suspension_preserves_fast_budget_across_wake_orderings", async () => {
+  // Ordering A: Tab hides via visibilitychange(hidden) -> onHide banks loss
+  // and clears the armed timer -> 10-minute OS clock suspension -> visibility
+  // returns BEFORE any timer -> attempt 1 runs in fast phase (NOT OFFLINE).
+  {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    const statuses: ReconnectStatus[] = [];
+    let mintCalls = 0;
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        mintCalls += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.ok-${mintCalls}`] };
+      },
+      () => 0.5,
+      reconnect.runtime,
+      liveness.runtime,
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => statuses.push(status),
+    });
+    const gen = transport.connect();
+    sockets[0]!.readyState = 1;
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    await reconnect.advance(20_000);
+
+    // Drop while visible: arms attempt 1 timer at +250ms.
+    sockets[0]!.emit("error", {});
+    equal(reconnect.pending(), 1, "expected armed fast-phase retry timer");
+    equal(reconnect.hideSubscribers(), 1, "active loss episode must subscribe to hide signal");
+
+    // Advance 100ms, then hide the tab (banks 100ms loss and clears timer).
+    await reconnect.advance(100);
+    reconnect.hide();
+    equal(reconnect.pending(), 0, "onHide must clear armed retry timer");
+
+    // Jump clock by 10 minutes (frozen device sleep while hidden).
+    reconnect.suspend(600_000);
+    await reconnect.advance(5_000);
+    equal(mintCalls, 0, "zero mints while hidden across 10-minute clock suspension");
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `hidden suspend must not jump to OFFLINE (${JSON.stringify(statuses)})`);
+
+    // Visibility returns -> wake schedules fast-phase attempt 1!
+    reconnect.show();
+    await reconnect.advance(1_000);
+    equal(mintCalls, 1, "wake after hidden suspend must run fast-phase attempt 1");
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `wake after hidden suspend must stay in fast phase (${JSON.stringify(statuses)})`);
+    assert(statuses.some((s) => s.state === "ATTEMPTING" && s.attempt === 1), "expected ATTEMPTING attempt 1");
+    equal(sockets.length, 2, "fast-phase attempt 1 must open socket");
+    transport.detach("destroyed");
+    equal(reconnect.hideSubscribers(), 0, "detach must clean up hide subscription");
+  }
+
+  // Ordering B: Frozen armed retry timer fires BEFORE visibilitychange(visible)
+  // after a 10-minute clock suspension while hidden (even without subscribeHide
+  // firing first) -> banking caps at scheduledDueAt instead of charging 10 min,
+  // zero mints while hidden, and subsequent visibility wake stays in fast phase.
+  {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    const statuses: ReconnectStatus[] = [];
+    let mintCalls = 0;
+    const runtimeWithoutHide: ReconnectRuntime = Object.freeze({
+      now: reconnect.runtime.now,
+      setTimeout: reconnect.runtime.setTimeout,
+      clearTimeout: reconnect.runtime.clearTimeout,
+      subscribeWake: reconnect.runtime.subscribeWake,
+      visible: reconnect.runtime.visible,
+    });
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        mintCalls += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.ok-${mintCalls}`] };
+      },
+      () => 0.5,
+      runtimeWithoutHide,
+      liveness.runtime,
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => statuses.push(status),
+    });
+    const gen = transport.connect();
+    sockets[0]!.readyState = 1;
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    await reconnect.advance(20_000);
+
+    // Drop while visible -> arms timer for +250ms.
+    sockets[0]!.emit("error", {});
+    await reconnect.advance(100);
+    // Page becomes hidden, clock suspends 10 minutes with timer frozen, then
+    // frozen timer fires BEFORE visibilitychange(visible)!
+    reconnect.visibleState = false;
+    reconnect.suspend(600_000);
+    await reconnect.advance(200);
+    equal(mintCalls, 0, "frozen timer firing while hidden must perform 0 mints");
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `frozen timer after 10m hidden suspend must not exhaust into OFFLINE (${JSON.stringify(statuses)})`);
+
+    // Now visibility returns -> attempt 1 runs cleanly in fast phase!
+    reconnect.show();
+    await reconnect.advance(1_000);
+    equal(mintCalls, 1, "subsequent visibility wake must run fast-phase attempt 1");
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `subsequent wake must stay in fast phase (${JSON.stringify(statuses)})`);
+    assert(statuses.some((s) => s.state === "ATTEMPTING" && s.attempt === 1), "expected ATTEMPTING attempt 1 after frozen timer deferral");
+    transport.detach("destroyed");
+  }
+});
+
+test("hidden_identity_fallback_and_socket_open_defer_until_visible", async () => {
+  // 1. Source mint starts while visible, tab hides mid-request, source mint
+  //    rejects -> must NOT fall through to identityEndpoint while hidden, and
+  //    must defer cleanly until foregrounding without burning fast attempts.
+  {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    const statuses: ReconnectStatus[] = [];
+    let sourceCalls = 0;
+    let identityCalls = 0;
+    let rejectFirstSource!: (err: Error) => void;
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        sourceCalls += 1;
+        if (sourceCalls === 1) {
+          return await new Promise<AttachmentEndpoint>((_res, rej) => { rejectFirstSource = rej; });
+        }
+        throw new Error("source expired");
+      },
+      () => 0.5,
+      reconnect.runtime,
+      liveness.runtime,
+      undefined,
+      async () => {
+        identityCalls += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.id-${identityCalls}`] };
+      },
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => statuses.push(status),
+    });
+    const gen = transport.connect();
+    sockets[0]!.readyState = 1;
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    await reconnect.advance(20_000);
+
+    // Drop while visible: attempt 1 starts freshEndpoint (source mint).
+    sockets[0]!.emit("error", {});
+    await reconnect.advance(250);
+    equal(sourceCalls, 1, "source mint started while visible");
+    equal(identityCalls, 0, "identity fallback has not run yet");
+
+    // Tab hides while source mint is in flight, then source mint rejects!
+    reconnect.hide();
+    rejectFirstSource(new Error("source binding expired"));
+    await reconnect.flush();
+    await reconnect.advance(60_000);
+
+    equal(identityCalls, 0, "hidden source-mint failure must NOT fall through to identityEndpoint while hidden");
+    equal(sockets.length, 1, "must NOT open a retry socket while hidden");
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `hidden deferral must not exhaust into OFFLINE (${JSON.stringify(statuses)})`);
+
+    // Foregrounding resumes cleanly and completes identity fallback!
+    reconnect.show();
+    await reconnect.advance(1_000);
+    equal(identityCalls, 1, "foregrounding must run identityEndpoint fallback once");
+    equal(sockets.length, 2, "foregrounded identity fallback must open retry socket");
+    transport.detach("destroyed");
+  }
+
+  // 2. Source mint starts while visible, tab hides mid-request, source mint
+  //    resolves while hidden -> must NOT open the retry WebSocket while hidden;
+  //    defers cleanly until foregrounding!
+  {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    let sourceCalls = 0;
+    let resolveFirstSource!: (ep: AttachmentEndpoint) => void;
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        sourceCalls += 1;
+        if (sourceCalls === 1) {
+          return await new Promise<AttachmentEndpoint>((res) => { resolveFirstSource = res; });
+        }
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.fresh-${sourceCalls}`] };
+      },
+      () => 0.5,
+      reconnect.runtime,
+      liveness.runtime,
+    );
+    transport.bind({ openTransport: () => {}, receiveDecoded: () => "ENQUEUED", transportClosed: () => {} });
+    const gen = transport.connect();
+    sockets[0]!.readyState = 1;
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+    await reconnect.advance(20_000);
+
+    sockets[0]!.emit("error", {});
+    await reconnect.advance(250);
+    equal(sourceCalls, 1, "source mint started while visible");
+
+    // Hide while mint is in flight, then resolve mint while hidden.
+    reconnect.hide();
+    resolveFirstSource({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.late-hidden"] });
+    await reconnect.flush();
+    await reconnect.advance(60_000);
+    equal(sockets.length, 1, "resolved mint must NOT open a WebSocket while tab is hidden");
+
+    // Foregrounding opens the retry socket cleanly.
+    reconnect.show();
+    await reconnect.advance(1_000);
+    equal(sockets.length, 2, "foregrounding must open retry socket after hidden deferral");
+    transport.detach("destroyed");
   }
 });
 

@@ -268,6 +268,7 @@ export type WorkspaceCell = Readonly<{
   setTakeoverStatus(state: TakeoverUIState): void;
   setRetainedSurface(retained: boolean): void;
   setRetainedSleepSurface(retained: boolean): void;
+  retainedSleepFrame(): SleepSnapshotFrame | undefined;
   setSwitched(switched: boolean, viewingName?: string): void;
   setAgentBadge(badge: PaneAgentBadge | undefined): void;
   state(): PaneState;
@@ -610,6 +611,10 @@ class CellView implements WorkspaceCell {
     if (this.retainedSleepSurface === retained) return;
     this.retainedSleepSurface = retained;
     this.syncSurfaceVisibility();
+  }
+
+  retainedSleepFrame(): SleepSnapshotFrame | undefined {
+    return this.activeSleepFrame();
   }
 
   private showsLiveSurface(): boolean {

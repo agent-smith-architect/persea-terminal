@@ -2313,6 +2313,138 @@ async function hardeningRegressionsCase(browser, fixture, api, control, snapshot
       await zoomCtx.close();
     }
   }
+
+  // Finding #9: Empty highlights avoid layout geometry reads on ordinary mouse
+  // moves, and modifier-hover coalesces per rAF and reuses cached cell results
+  // across repeated moves over the same cell while invalidating on cell move,
+  // scroll, and new terminal output.
+  if (ENGINE === "chromium") {
+    await control({ reset: true, switchSessions: false });
+    const perfCtx = await browser.newContext({ viewport: { width: 1200, height: 760 }, ignoreHTTPSErrors: true });
+    try {
+      const perfPage = await perfCtx.newPage();
+      watch(perfPage, "hover-perf");
+      await openTerminal(perfPage, fixture, api);
+      const urlA = "https://example.com/cache-alpha";
+      const urlB = "https://example.com/cache-beta";
+      await control({ writeLive: `\x1b[2J\x1b[H${urlA}   ${urlB}\r\n` });
+      await perfPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("cache-beta"));
+
+      // Measure cell coordinates for urlA and urlB on row 0.
+      const pts = await perfPage.evaluate(() => {
+        const screen = document.querySelector(".xterm-screen");
+        const rect = screen.getBoundingClientRect();
+        const cols = 80;
+        const rows = 24;
+        const cellW = rect.width / cols;
+        const cellH = rect.height / rows;
+        return {
+          a: { x: rect.left + cellW * 10 + cellW * 0.3, y: rect.top + cellH * 0.5 },
+          b: { x: rect.left + cellW * 42 + cellW * 0.3, y: rect.top + cellH * 0.5 },
+        };
+      });
+
+      // 1. Plain mousemove (no modifier, empty highlights) must do 0 scrollRange geometry reads.
+      await perfPage.evaluate(() => {
+        const range = document.querySelector(".persea-unified-scroll-range");
+        const orig = range.getBoundingClientRect.bind(range);
+        window.__rangeRectReads = 0;
+        range.getBoundingClientRect = () => {
+          window.__rangeRectReads += 1;
+          return orig();
+        };
+        const liveLinks = document.querySelector(".persea-unified-live-links");
+        const origReplace = liveLinks.replaceChildren.bind(liveLinks);
+        window.__liveLinkRebuilds = 0;
+        liveLinks.replaceChildren = (...nodes) => {
+          window.__liveLinkRebuilds += 1;
+          return origReplace(...nodes);
+        };
+      });
+      for (let i = 0; i < 20; i += 1) {
+        await perfPage.mouse.move(pts.a.x + (i % 3) * 0.5, pts.a.y);
+      }
+      await perfPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const plainReads = await perfPage.evaluate(() => window.__rangeRectReads);
+      check(plainReads === 0, "plain mousemove with empty highlights must perform 0 scrollRange geometry reads", { plainReads });
+
+      // 2. Ctrl-hover over urlA: first move resolves & highlights once, then 15
+      //    sub-cell mousemoves across frames reuse the cached cell result with 0
+      //    additional live-link rebuilds or scrollRange geometry reads.
+      await perfPage.keyboard.down("Control");
+      try {
+        await perfPage.mouse.move(pts.a.x, pts.a.y);
+        await eventually(async () => {
+          const st = await perfPage.evaluate(() => ({
+            hover: document.querySelector(".persea-unified-terminal")?.dataset.linkHover ?? "",
+            target: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget ?? "",
+          }));
+          check(st.hover === "true" && st.target === urlA, "initial Ctrl-hover resolves urlA", st);
+        });
+        await perfPage.evaluate(() => {
+          window.__rangeRectReads = 0;
+          window.__liveLinkRebuilds = 0;
+        });
+        // Same cell with sub-pixel jitter across multiple frames -> cache hits every time!
+        for (let i = 0; i < 12; i += 1) {
+          await perfPage.mouse.move(pts.a.x + (i % 2) * 0.25, pts.a.y + (i % 2) * 0.25);
+          if (i % 4 === 3) {
+            await perfPage.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+          }
+        }
+        await perfPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const sameCell = await perfPage.evaluate(() => ({
+          reads: window.__rangeRectReads,
+          rebuilds: window.__liveLinkRebuilds,
+          target: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget ?? "",
+        }));
+        check(
+          sameCell.reads === 0 && sameCell.rebuilds === 0 && sameCell.target === urlA,
+          "repeated Ctrl-hover over unchanged cell must reuse cache with 0 geometry reads and 0 highlight rebuilds",
+          sameCell,
+        );
+
+        // 3. Moving to a different cell (urlB) invalidates and resolves urlB.
+        await perfPage.mouse.move(pts.b.x, pts.b.y);
+        await eventually(async () => {
+          const target = await perfPage.evaluate(() => document.querySelector(".persea-unified-link-status")?.dataset.linkTarget ?? "");
+          check(target === urlB, "moving to a different cell must invalidate hover cache and resolve urlB", { target });
+        });
+
+        // 4. Terminal output overwriting row 0 invalidates hover cache ON THE
+        //    EXACT SAME CELL (pts.b, without moving to a different cell)!
+        const urlC = "https://example.com/cache-gamma";
+        await control({ writeLive: `\x1b[H\x1b[2K${urlC}   ${urlC}` });
+        await perfPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("cache-gamma"));
+        await perfPage.mouse.move(pts.b.x + 0.25, pts.b.y);
+        await eventually(async () => {
+          const target = await perfPage.evaluate(() => document.querySelector(".persea-unified-link-status")?.dataset.linkTarget ?? "");
+          check(target === urlC, "new terminal output must invalidate hover cache on the exact same cell and resolve urlC", { target });
+        });
+
+        // 5. Scrolling history into view invalidates hover cache cleanly!
+        const fillerLines = Array.from({ length: 30 }, (_, i) => `scroll-pad-${i}`).join("\r\n");
+        const urlHist = "https://example.com/cache-scrolled";
+        await control({ writeLive: `\x1b[2J\x1b[H${urlHist}\r\n${fillerLines}\r\n` });
+        await perfPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("scroll-pad-29"));
+        await perfPage.evaluate(() => {
+          const scroller = document.querySelector(".persea-unified-scroll");
+          if (scroller) scroller.scrollTop = 0;
+        });
+        await delay(80);
+        await perfPage.mouse.move(pts.a.x, pts.a.y);
+        await eventually(async () => {
+          const target = await perfPage.evaluate(() => document.querySelector(".persea-unified-link-status")?.dataset.linkTarget ?? "");
+          check(target === urlHist, "scrolling to top must invalidate hover cache and resolve history urlHist", { target });
+        });
+      } finally {
+        await perfPage.keyboard.up("Control");
+      }
+      checkConsole("hover-perf");
+    } finally {
+      await perfCtx.close();
+    }
+  }
   console.log(`terminal links ${ENGINE}: hardening-regressions PASS`);
 }
 
