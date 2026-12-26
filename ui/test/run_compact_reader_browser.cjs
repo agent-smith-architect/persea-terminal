@@ -1096,6 +1096,8 @@ async function run() {
         });
         const chipCount = await perfPage.locator(".persea-unified-reader__fold-chip").count();
         assert.equal(chipCount, 2, "new output must invalidate cached fold projection and show 2nd fold chip");
+        const text = await perfPage.locator(".persea-unified-reader .persea-unified-history__rows").textContent();
+        assert.ok(text && text.includes("PERF_RESULT_TWO"), "trailing output line must finish parsing before toggle assertion");
       });
       const afterOutput = await perfPage.evaluate(() => {
         const reader = document.querySelector(".persea-unified-reader");
