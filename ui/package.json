@@ -119,7 +119,7 @@
   "dependencies": {
     "@xterm/xterm": "6.0.0",
     "beautiful-mermaid": "1.1.3",
-    "highlight.js": "11.12.0",
+    "highlight.js": "11.13.0",
     "parse5": "8.1.1",
     "temml": "0.14.1"
   },
