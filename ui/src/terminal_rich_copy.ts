@@ -13,6 +13,7 @@ import {
   HARD_WRAP_STRICT_JOINER_CHARS,
   HARD_WRAP_TOKEN_STOP_RE,
   MAX_HARD_WRAP_ROWS,
+  MAX_LINK_CHARS,
   parseSafeHttpUrl,
   stripLeadingOpenWrappers,
   unwrapHardWrappedLinkSelection,
@@ -733,6 +734,59 @@ function collectNormalBufferRows(terminal: Terminal, range: IBufferRange): reado
 /** The text of a cell range in `terminal.buffer.normal` as its rows show it: a wrapped link keeps its line breaks. */
 export function extractNormalBufferRangeText(terminal: Terminal, range: IBufferRange): string {
   return styledRowsPlainVisible(collectNormalBufferRows(terminal, range));
+}
+
+/** Reader's ordered selection, bounded before reading even one line during a drag. */
+export function extractNormalBufferLinkText(terminal: Terminal, { start, end }: IBufferRange): string | undefined {
+  const rowSpan = end.y - start.y;
+  const cells = rowSpan * terminal.cols + end.x - start.x;
+  if (rowSpan < 0 || cells <= 0 || cells > MAX_LINK_CHARS * 2) return undefined;
+  const buffer = terminal.buffer.normal;
+  const scratch = buffer.getNullCell();
+  const rows: StyledCopyRow[] = [];
+  let length = 0;
+  let hardBreaks = 0;
+  for (let y = start.y; y <= end.y; y++) {
+    const line = buffer.getLine(y);
+    if (!line) return undefined;
+    const isWrapped = y > start.y && line.isWrapped;
+    if (y > start.y && !isWrapped) {
+      hardBreaks += 1;
+      if (hardBreaks > 16) return undefined;
+    }
+    const segments: FrozenTerminalSegment[] = [];
+    let run: { text: string; style: FrozenTerminalCellStyle } | undefined;
+    const from = y === start.y ? Math.max(0, start.x) : 0;
+    const to = y === end.y ? Math.min(terminal.cols, end.x) : terminal.cols;
+    for (let x = from; x < to; x++) {
+      const cell = line.getCell(x, scratch);
+      if (!cell) return undefined;
+      const continuation = cell.getWidth() === 0;
+      const text = cell.getChars() || (continuation ? "" : " ");
+      length += text.length;
+      if (length > MAX_LINK_CHARS * 2) return undefined;
+      if (continuation) {
+        if (run) run.text += text;
+        continue;
+      }
+      // Only a hard wrap needs foreground/underline evidence. Keep concealed
+      // text masked even on a single row, where translateToString exposes it.
+      const invisible = cell.isInvisible() ? true : undefined;
+      const underline = rowSpan && !invisible && cell.isUnderline() ? true : undefined;
+      const fgKey = rowSpan && !invisible ? cellFgStyleKey(cell) : "";
+      if (run && run.style.invisible === invisible && run.style.underline === underline && run.style.fgKey === fgKey) {
+        run.text += text;
+      } else {
+        run = { text, style: { invisible, underline, fgKey } };
+        segments.push(run);
+      }
+    }
+    rows.push({ isWrapped, segments });
+  }
+  const raw = styledRowsPlainVisible(rows);
+  const plain = raw.includes("\n") ? unwrapRichCopyWrappedLinks(rows, raw).plain.trim() : raw.trim();
+  // Don't let the plain-text resolver retry a join rejected by styled copy.
+  return plain.includes("\n") ? undefined : plain;
 }
 
 /** Extracts both plain text and styled rich HTML from an arbitrary cell range in `terminal.buffer.normal`. */

@@ -77,6 +77,7 @@ class CDP {
     this.url = url;
     this.next = 1;
     this.pending = new Map();
+    this.messages = [];
   }
   async open() {
     this.ws = new WebSocket(this.url);
@@ -86,6 +87,9 @@ class CDP {
     });
     this.ws.addEventListener("message", (event) => {
       const message = JSON.parse(String(event.data));
+      if (message.method === "Runtime.consoleAPICalled" || message.method === "Runtime.exceptionThrown") {
+        this.messages.push(message.params);
+      }
       if (!message.id) return;
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -1437,6 +1441,124 @@ async function runRichTextCopy(cdp, report, failures) {
   report.richTextCopy = { plain: result.capturedPlain, htmlLength: result.capturedHtml.length };
 }
 
+// Run in the page so the counters cover real parser callbacks and the later
+// xterm render. Count work directly rather than timing a headless browser.
+async function checkLiveProjection() {
+  const h = window.__harness;
+  await h.bootWithGeometry(120, 80, 8);
+  const p = window.__page;
+  const reader = p.readerSplit;
+  reader.setOpen(true);
+  await h.settleAndState();
+  const failures = [];
+  const check = (ok, message) => { if (!ok) failures.push(message); };
+  const originalSync = p.syncNativeScroll;
+  const originalReader = p.syncReaderSplit;
+  const originalScan = p.lastLiveContentRow;
+  let syncs = 0, readers = 0, scans = 0;
+  p.syncNativeScroll = function (...args) { syncs++; return originalSync.apply(this, args); };
+  p.syncReaderSplit = function (...args) { readers++; return originalReader.apply(this, args); };
+  p.lastLiveContentRow = function (...args) { scans++; return originalScan.apply(this, args); };
+  try {
+    check(p.measureGrid().outerHeight <= p.viewport.clientHeight + 1, "test requires a fitting live grid");
+    for (const text of ["\rrewrite", "\r\nappend"]) {
+      syncs = readers = scans = 0;
+      await h.live(text);
+      check(syncs === 1 && readers === 1 && scans === 0,
+        JSON.stringify({ text, syncs, readers, scans }));
+    }
+    // Enter DEC 2026 outside the page's LIVE callback, so only the queued
+    // reconcile can mark the unfinished frame for projection on completion.
+    await new Promise(resolve => p.terminal.write("\x1b[?2026h", resolve));
+    syncs = 0;
+    p.scheduleReconcile();
+    await new Promise(requestAnimationFrame);
+    check(syncs === 0 && p.syncOutputScrollDeferred, "reconcile entered synchronized output");
+    await h.live("complete\x1b[?2026l");
+    check(syncs === 1 && !p.syncOutputScrollDeferred, "synchronized frame did not flush once");
+    // A display-scale (DPR) change fires onRender with no new buffer write;
+    // the render skip must NOT drop reconciliation when devicePixelRatio changed.
+    const dprDesc = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    syncs = 0;
+    try {
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: () => 1.25 });
+      p.handleTerminalRender();
+      await new Promise(requestAnimationFrame);
+      check(syncs === 1, "DPR change with no buffer write skipped reconciliation: syncs=" + syncs);
+    } finally {
+      if (dprDesc) Object.defineProperty(window, "devicePixelRatio", dprDesc);
+      else delete window.devicePixelRatio;
+      p.handleTerminalRender();
+      await new Promise(requestAnimationFrame);
+    }
+  } finally {
+    p.syncNativeScroll = originalSync;
+    p.syncReaderSplit = originalReader;
+    p.lastLiveContentRow = originalScan;
+  }
+
+  await h.live("\r\n\x1b[4mhttps://example.org/a/\x1b[0m\r\npart\r\nhttps://example.org/a/\r\npart");
+  const normal = p.terminal.buffer.normal;
+  const end = normal.baseY + normal.cursorY;
+  const select = (start, finish) => {
+    const offset = reader.lastSyncState.evictionOffset;
+    reader.selection = { anchorAbsRow: start + offset, anchorCol: 0, focusAbsRow: finish + offset, focusCol: 4 };
+    reader.syncCopyButton();
+    return reader.selectedLinkUrl;
+  };
+  const rich = reader.extractSelectionRichCopy;
+  const getLine = normal.getLine;
+  let richCalls = 0, lines = 0;
+  reader.extractSelectionRichCopy = function () { richCalls++; return rich.call(this); };
+  normal.getLine = function (row) { lines++; return getLine.call(this, row); };
+  try {
+    check(!select(0, end) && lines === 0, "oversized Reader selection read buffer lines");
+    check(!select(end - 3, end - 2), "Reader joined a link across an underline change");
+    check(select(end - 1, end) === "https://example.org/a/part", "Reader lost a continuous wrapped link");
+    check(richCalls === 0, "Reader built rich copy for button visibility");
+    reader.clearSelection();
+    await h.live("\x1b[2J\x1b[3;1H\x1b[7m \x1b[0m\x1b[6;1H");
+    lines = 0;
+    p.lastLiveContentRow(normal, false);
+    check(lines === p.terminal.rows - normal.cursorY - 1, "content scan crossed a visible cursor");
+    check(p.lastLiveContentRow(normal, true) === 2, "hidden cursor scan missed an inverse blank");
+  } finally {
+    reader.extractSelectionRichCopy = rich;
+    normal.getLine = getLine;
+  }
+  await h.setZoom(1.5);
+  reader.scroller.scrollTop = 0;
+  const el = reader.backdrop.element;
+  const rect = el.getBoundingClientRect();
+  const x = rect.left + (parseFloat(getComputedStyle(el).paddingLeft) + 6.75 * reader.lastCellWidth) * 1.5;
+  const y = rect.top + 2.25 * reader.lastCellHeight * 1.5;
+  const link = reader.linkCellAtClientPoint(x, y, 1.5);
+  const cell = reader.cellAtClientPoint(x, y, "cell");
+  const boundary = reader.cellAtClientPoint(x, y, "boundary");
+  check(link?.row === 2 && link.col === 6 && cell?.row === 2 && cell.col === 6 &&
+    boundary?.row === 2 && boundary.col === 7, JSON.stringify({ link, cell, boundary }));
+  reader.setOpen(false);
+  await h.setZoom(1);
+
+  // The flow callback and first MODE must complete without waiting for paint.
+  await h.bootStreamingBacklog(120);
+  const before = normal.baseY;
+  Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  try {
+    h.pushLiveNoSettle(40, "HIDDEN");
+    const consumed = new Promise(resolve => p.afterConsumed(p.generation, resolve));
+    h.finishBacklogMode();
+    await consumed;
+    check(normal.baseY > before && p.modeReceived, "hidden backlog or MODE stalled");
+    check(p.syncedBaseY === before && p.liveScrollFrame !== undefined, "hidden catch-up projected before paint");
+  } finally {
+    delete document.hidden;
+  }
+  await h.settleAndState();
+  check(p.syncedBaseY === normal.baseY, "deferred backlog did not catch up");
+  return failures;
+}
+
 async function main() {
   childProcess.execFileSync(path.join(UI, "node_modules/.bin/esbuild"), [
     path.join(UI, "test/unified_scroll_geometry_browser_harness.ts"),
@@ -1516,6 +1638,9 @@ async function main() {
       await delay(50);
     }
     assert(await evaluate(cdp, "Boolean(window.__harness)"), "harness never installed");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    const projectionFailures = await evaluate(cdp, "(" + checkLiveProjection + ")()");
+    assert(!projectionFailures.length, JSON.stringify(projectionFailures));
 
     for (const shape of SHAPES) {
       for (const scale of SCALES) await runTailCondition(cdp, shape, scale, report, failures);
@@ -1533,6 +1658,7 @@ async function main() {
     await runMobilePhoneChrome(cdp, report, failures);
     await runStickyScrollWhileStreaming(cdp, report, failures);
     await runRichTextCopy(cdp, report, failures);
+    assert(!cdp.messages.length, "browser console or page errors: " + JSON.stringify(cdp.messages));
   } finally {
     cdp?.close();
     chrome.kill("SIGKILL");
