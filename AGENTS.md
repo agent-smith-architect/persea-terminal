@@ -36,7 +36,7 @@ despite historical names.
 
 ```sh
 go build ./... && go vet ./... && go test ./...     # needs tmux installed
-(cd ui && npm ci && npx --no-install playwright install --with-deps chromium webkit)
+(cd ui && npm ci && npx --no-install playwright install --with-deps chromium firefox webkit)
 (cd ui && npm test && npm run test:browser)         # or npm run test:ci (adds CI reachability check)
 python3 deploy/tests/host-config-test.py
 ```

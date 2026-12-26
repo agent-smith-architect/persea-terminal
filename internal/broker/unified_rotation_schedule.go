@@ -23,31 +23,30 @@ type unifiedRotationPressure struct {
 	physical, physicalCap int64
 }
 
-func (pressure unifiedRotationPressure) high() bool {
-	return ratioAtLeast(pressure.logical, pressure.logicalCap, unifiedRotationHighNumerator, unifiedRotationHighDenominator) ||
-		ratioAtLeast(pressure.physical, pressure.physicalCap, unifiedRotationHighNumerator, unifiedRotationHighDenominator)
-}
-
-func (pressure unifiedRotationPressure) belowLow() bool {
-	return ratioBelow(pressure.logical, pressure.logicalCap, unifiedRotationLowNumerator, unifiedRotationLowDenominator) &&
-		ratioBelow(pressure.physical, pressure.physicalCap, unifiedRotationLowNumerator, unifiedRotationLowDenominator)
-}
-
-func ratioAtLeast(value, cap, numerator, denominator int64) bool {
-	return cap > 0 && value >= 0 && value*denominator >= cap*numerator
-}
-
-func ratioBelow(value, cap, numerator, denominator int64) bool {
-	return cap > 0 && value >= 0 && value*denominator < cap*numerator
+// Apply hysteresis independently. A pane reaching HIGH must not keep its
+// small successor rotating just because the realm is between LOW and HIGH.
+func rotationPressureArmed(armed bool, value, cap int64) bool {
+	if cap <= 0 || value < 0 {
+		return armed
+	}
+	if armed {
+		return value*unifiedRotationLowDenominator >= cap*unifiedRotationLowNumerator
+	}
+	return value*unifiedRotationHighDenominator >= cap*unifiedRotationHighNumerator
 }
 
 type unifiedRotationState struct {
-	key         unifiedjournal.PaneKey
-	armed       bool
-	armedAt     time.Time
-	lastSuccess time.Time
-	nextAttempt time.Time
-	backoff     time.Duration
+	key           unifiedjournal.PaneKey
+	logicalArmed  bool
+	physicalArmed bool
+	armedAt       time.Time
+	lastSuccess   time.Time
+	nextAttempt   time.Time
+	backoff       time.Duration
+}
+
+func (state *unifiedRotationState) armed() bool {
+	return state.logicalArmed || state.physicalArmed
 }
 
 // requestRotationEvaluation is the complete retention-drain responsibility:
@@ -146,7 +145,7 @@ func (effects *UnifiedDevPaneEffects) rotationEvaluationSet() []unifiedRotationC
 			delete(effects.rotationStates, session)
 			continue
 		}
-		if state.armed {
+		if state.armed() {
 			wanted[session] = key
 		}
 	}
@@ -171,22 +170,21 @@ func (effects *UnifiedDevPaneEffects) updateRotationPressure(candidate unifiedRo
 		effects.rotationStates[candidate.session] = state
 	}
 	state.key = candidate.key
-	if pressure.high() {
-		if !state.armed {
-			state.armed = true
-			state.armedAt = now
-			state.backoff = 0
-			state.nextAttempt = now
-			if cadence := state.lastSuccess.Add(unifiedRotationCadence); !state.lastSuccess.IsZero() && cadence.After(state.nextAttempt) {
-				state.nextAttempt = cadence
-			}
-		}
+	wasArmed := state.armed()
+	state.logicalArmed = rotationPressureArmed(state.logicalArmed, pressure.logical, pressure.logicalCap)
+	state.physicalArmed = rotationPressureArmed(state.physicalArmed, pressure.physical, pressure.physicalCap)
+	if wasArmed == state.armed() {
 		return
 	}
-	if state.armed && pressure.belowLow() {
-		state.armed = false
-		state.backoff = 0
+	state.backoff = 0
+	if !state.armed() {
 		state.nextAttempt = time.Time{}
+		return
+	}
+	state.armedAt = now
+	state.nextAttempt = now
+	if cadence := state.lastSuccess.Add(unifiedRotationCadence); !state.lastSuccess.IsZero() && cadence.After(state.nextAttempt) {
+		state.nextAttempt = cadence
 	}
 }
 
@@ -199,7 +197,7 @@ func (effects *UnifiedDevPaneEffects) dueRotation(now time.Time) (string, bool) 
 	}
 	var due []dueState
 	for session, state := range effects.rotationStates {
-		if !state.armed || state.nextAttempt.After(now) {
+		if !state.armed() || state.nextAttempt.After(now) {
 			continue
 		}
 		if current, ok := effects.active[session]; !ok || current != state.key {
@@ -240,7 +238,7 @@ func (effects *UnifiedDevPaneEffects) runRotationScheduler(ctx context.Context) 
 					eligibleAt = cadenceAt
 				}
 			}
-			if state.armed && state.nextAttempt.After(eligibleAt) {
+			if state.armed() && state.nextAttempt.After(eligibleAt) {
 				state.nextAttempt = eligibleAt
 			}
 		}
@@ -325,7 +323,7 @@ func (effects *UnifiedDevPaneEffects) armRotationTimer(now time.Time) {
 	defer effects.mu.Unlock()
 	var due time.Time
 	for _, state := range effects.rotationStates {
-		if !state.armed || state.nextAttempt.IsZero() || !state.nextAttempt.After(now) {
+		if !state.armed() || state.nextAttempt.IsZero() || !state.nextAttempt.After(now) {
 			continue
 		}
 		if due.IsZero() || state.nextAttempt.Before(due) {

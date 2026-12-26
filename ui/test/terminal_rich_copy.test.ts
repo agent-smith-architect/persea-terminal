@@ -252,15 +252,20 @@ assertOk(!rectBody.includes("first") && !rectBody.includes("other") && !rectBody
   assertEqual(resolvedLong, longUrl, "long soft-wrapped URL must not be dropped by physical row count");
 
   const hardLines = Array.from({ length: 19 }, (_, i) => fakeLine(`row${i}`, undefined, false));
+  let hardReads = 0;
   const hardTerm = {
     cols,
-    buffer: { normal: { getNullCell: () => undefined, getLine: (row: number) => hardLines[row] } },
+    buffer: { normal: { getNullCell: () => undefined, getLine: (row: number) => {
+      hardReads += 1;
+      return hardLines[row];
+    } } },
   } as unknown as Terminal;
   const rejectedHard = extractNormalBufferLinkText(hardTerm, {
     start: { x: 0, y: 0 },
     end: { x: 4, y: hardLines.length - 1 },
   });
   assertEqual(rejectedHard, undefined, "more than 16 hard breaks must bail out early");
+  assertEqual(hardReads, 18, "stop at the first disallowed hard break after the initial row");
 }
 
 const mismatchTerminal = {

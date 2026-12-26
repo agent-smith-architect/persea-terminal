@@ -258,7 +258,8 @@ class Socket {
     body.write(reason, 2);
     this.write(0x8, body);
     this.finish(reason);
-    setTimeout(() => { try { this.raw.destroy(); } catch { /* already gone */ } }, 50);
+    try { this.raw.end(); } catch { /* already gone */ }
+    setTimeout(() => { try { this.raw.destroy(); } catch { /* already gone */ } }, 1000).unref?.();
   }
 
   finish(reason) {

@@ -37,7 +37,6 @@ export type TerminalReaderSplitOptions = Readonly<{
   isClosed: () => boolean;
   getSyncState: () => ReaderSplitSyncState | undefined;
   getZoom: () => number;
-  syncEviction: () => void;
   onVisibilityChanged: (open: boolean, detail?: Readonly<{ ownedFocus: boolean }>) => void;
   onOrientationChanged?: () => void;
   onProjectionChanged?: () => void;
@@ -609,8 +608,8 @@ export class TerminalReaderSplit {
   }
 
   invalidate(): void {
+    // The page supplies fresh metrics and row identities on the ensuing sync.
     this.backdrop.invalidate();
-    if (this.openState) this.syncNow();
   }
 
   reset(): void {
@@ -870,7 +869,7 @@ export class TerminalReaderSplit {
   extractSelectionRichCopy(): RichCopyPayload | undefined {
     if (!this.openState || this.options.isClosed()) return undefined;
     const state = this.options.getSyncState() ?? this.lastSyncState;
-    const range = this.currentBufferRange();
+    const range = this.currentBufferRange(state);
     if (!state || !range) return undefined;
     return extractNormalBufferRangeRichCopy(state.terminal, range, this.lastEffectiveFontSize || state.fontSizePx);
   }
@@ -891,8 +890,9 @@ export class TerminalReaderSplit {
   }
 
   private previewSelection(): void {
-    const terminal = (this.options.getSyncState() ?? this.lastSyncState)?.terminal;
-    const range = this.currentBufferRange();
+    const state = this.options.getSyncState() ?? this.lastSyncState;
+    const terminal = state?.terminal;
+    const range = this.currentBufferRange(state);
     if (!this.openState || this.options.isClosed() || !terminal || !range) return;
     const text = extractNormalBufferRangeText(terminal, range);
     if (!text) return;
@@ -1368,9 +1368,8 @@ export class TerminalReaderSplit {
     return undefined;
   }
 
-  private currentBufferRange(): IBufferRange | undefined {
+  private currentBufferRange(state = this.lastSyncState): IBufferRange | undefined {
     const sel = this.selection;
-    const state = this.lastSyncState;
     if (!sel || !state) return undefined;
     const total = state.terminal.buffer.normal.length;
     const cols = state.terminal.cols;
@@ -1428,7 +1427,6 @@ export class TerminalReaderSplit {
   private handleMouseDown(event: MouseEvent): void {
     if (!this.openState || this.options.isClosed() || event.button !== 0) return;
     if (event.target instanceof Element && event.target.closest(".persea-unified-reader__fold-chip")) return;
-    this.options.syncEviction();
     const state = this.options.getSyncState();
     if (state) {
       if (state.evictionOffset !== this.lastEvictionOffset) {
@@ -1651,7 +1649,6 @@ export class TerminalReaderSplit {
   }
 
   private extendKeyboardLineSelection(direction: "up" | "down" | "page_up" | "page_down" | "home" | "end"): void {
-    this.options.syncEviction();
     const state = this.options.getSyncState() ?? this.lastSyncState;
     if (!state) return;
     this.lastSyncState = state;
@@ -1716,7 +1713,6 @@ export class TerminalReaderSplit {
       return;
     }
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && (event.key === "a" || event.key === "A")) {
-      this.options.syncEviction();
       const state = this.options.getSyncState() ?? this.lastSyncState;
       if (state && state.terminal.buffer.normal.length > 0 && state.terminal.cols > 0) {
         this.lastSyncState = state;

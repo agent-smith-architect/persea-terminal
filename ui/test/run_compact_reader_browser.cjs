@@ -79,6 +79,27 @@ async function eventually(check, timeoutMs = 8_000) {
   }
 }
 
+async function watchPage(page, label) {
+  const problems = [];
+  page.on("pageerror", error => problems.push(`pageerror: ${error}`));
+  page.on("console", message => {
+    // xterm logs this about its own redraws when the machine is busy.
+    if (!message.text().startsWith("task queue exceeded allotted deadline")) {
+      problems.push(`${message.type()}: ${message.text()}`);
+    }
+  });
+  await page.addInitScript(() => {
+    window.__csp = [];
+    document.addEventListener("securitypolicyviolation", event => {
+      window.__csp.push(`${event.violatedDirective} ${event.blockedURI || event.sample || "inline"}`);
+    });
+  });
+  return async () => {
+    const csp = await page.evaluate(() => window.__csp);
+    assert.deepEqual([...problems, ...csp], [], label + " console, pageerror, and CSP must stay clean");
+  };
+}
+
 async function openTerminal(page, fixture, api) {
   const inventory = await (await api.get("/api/inventory")).json();
   const session = inventory.realms[0].servers[0].sessions[0];
@@ -158,10 +179,6 @@ async function run() {
     const context = await browser.newContext({ viewport: DESKTOP, ignoreHTTPSErrors: true });
     context.setDefaultTimeout(15_000);
     await context.addInitScript(() => {
-      window.__csp = [];
-      document.addEventListener("securitypolicyviolation", (event) => {
-        window.__csp.push(`${event.violatedDirective} ${event.blockedURI}`);
-      });
       window.__copiedItems = [];
       class FakeClipboardItem {
         constructor(items) { this._items = items; }
@@ -187,7 +204,7 @@ async function run() {
     });
 
     const page = await context.newPage();
-    const problems = [];
+    const checkDesktop = await watchPage(page, "desktop");
     const openedFileRequests = [];
     const sampleFileBody = Array.from({ length: 60 }, (_, i) => `line_${i + 1} = ${i + 1}`).join("\n");
     await page.route("**/api/files/stat*", async (route) => {
@@ -229,15 +246,6 @@ async function run() {
         body: JSON.stringify({ syntax_language: "python" }),
       });
     });
-    page.on("pageerror", (error) => problems.push(`pageerror: ${error}`));
-    page.on("console", (message) => {
-      if (message.type() === "error" || message.type() === "warning") {
-        if (!message.text().startsWith("task queue exceeded allotted deadline")) {
-          problems.push(`${message.type()}: ${message.text()}`);
-        }
-      }
-    });
-
     await openTerminal(page, fixture, api);
 
     // Wait for auto-fit font to settle before writing transcript & opening Reader Split.
@@ -961,8 +969,7 @@ async function run() {
       snapBefore.attachments.map((a) => [a.inputs, a.resizeRequests]),
       "zero terminal inputs or RESIZE_REQUEST emitted",
     );
-    const csp = await page.evaluate(() => window.__csp);
-    assert.deepEqual([...problems, ...csp], [], "console, pageerror, and CSP must stay completely clean");
+    await checkDesktop();
 
     await context.close();
 
@@ -981,6 +988,7 @@ async function run() {
       });
       mCtx.setDefaultTimeout(15_000);
       const mPage = await mCtx.newPage();
+      const checkMobile = await watchPage(mPage, `mobile ${vp.width}x${vp.height}`);
       await openTerminal(mPage, fixture, api);
       await control({ writeLive: "\x1b[2J\x1b[HMOBILE_SELECT_WORD_ALPHA\r\nMOBILE_LINE_TWO\r\n" });
       await eventually(async () => {
@@ -1021,6 +1029,7 @@ async function run() {
       await mPage.locator(".persea-unified-reader").waitFor({ state: "hidden" });
       const mobActiveIsXterm = await mPage.evaluate(() => document.activeElement?.classList?.contains("xterm-helper-textarea") === true);
       assert.equal(mobActiveIsXterm, false, `${vp.width}px coarse Reader close must NOT pop mobile virtual keyboard by focusing xterm textarea`);
+      await checkMobile();
       await mCtx.close();
     }
 
@@ -1032,17 +1041,7 @@ async function run() {
       const perfCtx = await browser.newContext({ viewport: DESKTOP, ignoreHTTPSErrors: true });
       perfCtx.setDefaultTimeout(15_000);
       const perfPage = await perfCtx.newPage();
-      const perfProblems = [];
-      perfPage.on("console", (msg) => {
-        if (msg.type() === "error" || msg.type() === "warning") perfProblems.push(`${msg.type()}: ${msg.text()}`);
-      });
-      perfPage.on("pageerror", (err) => perfProblems.push(`pageerror: ${err.message}`));
-      await perfPage.addInitScript(() => {
-        window.__csp = [];
-        document.addEventListener("securitypolicyviolation", (event) => {
-          window.__csp.push(`${event.violatedDirective}: ${event.blockedURI || event.sample || "inline"}`);
-        });
-      });
+      const checkPerf = await watchPage(perfPage, "performance");
       await openTerminal(perfPage, fixture, api);
       const filler = Array.from({ length: 45 }, (_, i) => `PERF_SCROLL_ROW_${String(i).padStart(2, "0")}`).join("\r\n");
       const firstCall = codexCall(GREEN_HEADER, ['{"code":"perf_one_a', 'perf_one_b', 'perf_one_c"}']);
@@ -1132,8 +1131,7 @@ async function run() {
       });
       const afterToggle = await perfPage.evaluate(() => Number(document.querySelector(".persea-unified-reader")?.dataset.foldScans ?? -1));
       assert.equal(afterToggle, afterOutput.scans, `Fold toggle should reuse cached folds without rescanning (${afterOutput.scans} -> ${afterToggle})`);
-      const perfCsp = await perfPage.evaluate(() => window.__csp || []);
-      assert.deepEqual([...perfProblems, ...perfCsp], [], "perf page console, pageerror, and CSP must stay completely clean");
+      await checkPerf();
       await perfCtx.close();
     }
 
