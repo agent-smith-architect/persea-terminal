@@ -607,6 +607,24 @@ export class TerminalReaderSplit {
     this.backdrop.syncSelection(undefined);
   }
 
+  reconcileRegionScroll(shift: (first: number, last: number) => number | undefined): void {
+    const anchor = this.selection?.anchorAbsRow ?? this.selectionAnchor?.absRow;
+    if (anchor === undefined) return;
+    const focus = this.selection?.focusAbsRow ?? anchor;
+    const delta = shift(Math.min(anchor, focus), Math.max(anchor, focus));
+    if (delta === undefined) {
+      this.clearSelection();
+      this.finishDrag();
+      return;
+    }
+    if (this.selection) {
+      this.selection.anchorAbsRow += delta;
+      this.selection.focusAbsRow += delta;
+    }
+    if (this.selectionAnchor) this.selectionAnchor.absRow += delta;
+    if (this.drag) this.drag.anchorAbsRow += delta;
+  }
+
   invalidate(): void {
     // The page supplies fresh metrics and row identities on the ensuing sync.
     this.backdrop.invalidate();
@@ -631,9 +649,7 @@ export class TerminalReaderSplit {
     if (this.openState) this.syncNow();
   }
 
-  // Invoked when burst output overflows scrollback and disposes the eviction
-  // marker so exact pre-burst row identity is lost. Clears selection, drag,
-  // and cached rows so Copy can never silently retarget unrelated output.
+  // No pre-burst rows survived. Retire the drag, selection and cached rows.
   handleEvictionOverflow(): void {
     this.cancelScheduledSync();
     this.finishDrag();
@@ -824,6 +840,11 @@ export class TerminalReaderSplit {
     this.lastEffectiveFontSize = fontSizePx;
     this.lastSyncedProjection = nextProj;
 
+    // A fully trimmed range is invisible, but Shift+Arrow would otherwise
+    // extend it from the unrelated row now at the start of the buffer.
+    if (this.selection && Math.max(this.selection.anchorAbsRow, this.selection.focusAbsRow) < evictionOffset) {
+      this.clearSelection();
+    }
     const range = this.currentBufferRange();
     this.backdrop.sync({
       historyRows: totalRows,
@@ -1651,7 +1672,10 @@ export class TerminalReaderSplit {
   private extendKeyboardLineSelection(direction: "up" | "down" | "page_up" | "page_down" | "home" | "end"): void {
     const state = this.options.getSyncState() ?? this.lastSyncState;
     if (!state) return;
-    this.lastSyncState = state;
+    // Rebase the viewport and discard a fully trimmed anchor before extending
+    // it, even when the LIVE frame that would do so is still pending.
+    if (state.evictionOffset !== this.lastEvictionOffset) this.sync(state);
+    else this.lastSyncState = state;
     const total = state.terminal.buffer.normal.length;
     const cols = state.terminal.cols;
     if (total <= 0 || cols <= 0 || !(this.lastCellHeight > 0)) return;

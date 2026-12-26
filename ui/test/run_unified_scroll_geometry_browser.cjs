@@ -1710,6 +1710,262 @@ async function checkLiveProjection() {
   return failures;
 }
 
+// Suspend paint while real LIVE writes finish parsing, including buffer switches.
+async function checkScrollbackEviction() {
+  const h = window.__harness, p = window.__page, reader = p.readerSplit;
+  const failures = [];
+  const check = (ok, message) => { if (!ok) failures.push(message); };
+  const previous = { rows: p.scrollbackRows, theme: p.activeThemeID, preview: p.showFormattedPreview };
+  let preview;
+  p.showFormattedPreview = text => { preview = text.trimEnd(); };
+  const copyLive = async () => {
+    let copied;
+    const copy = p.copyToClips;
+    try {
+      p.copyToClips = async plain => { copied = plain; return { local: true }; };
+      p.copyLiveSelection(p.contextualSelectionText());
+      await Promise.resolve();
+      return copied;
+    } finally {
+      p.copyToClips = copy;
+    }
+  };
+  const verifyReader = (label, text, row) => {
+    preview = undefined;
+    reader.previewSelection();
+    const copy = reader.extractSelectionRichCopy()?.plain.trimEnd();
+    const painted = row === undefined ? undefined
+      : reader.backdrop.element.querySelector(`[data-row="${row}"]`)?.textContent.trimEnd();
+    check(copy === text && preview === text && painted === text && reader.hasSelection() === (text !== undefined),
+      label + ": " + JSON.stringify({ text, row, painted, copy, preview, selected: reader.hasSelection() }));
+  };
+  const enterAlt = "\x1b[?1049h\x1b[HALTERNATE";
+  const hiddenWrites = async (writes, beforePaint) => {
+    // Drain any scroll/selection frames queued before we suspend rAF.
+    await h.settleAndState();
+    const raf = window.requestAnimationFrame, cancel = window.cancelAnimationFrame;
+    const queued = new Map();
+    let id = 0;
+    window.requestAnimationFrame = cb => { queued.set(--id, cb); return id; };
+    window.cancelAnimationFrame = key => { if (!queued.delete(key)) cancel(key); };
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    const consumed = () => new Promise(resolve => p.afterConsumed(p.generation, resolve));
+    try {
+      for (const write of writes) {
+        if (typeof write === "number") {
+          h.pushLiveNoSettle(write, "HIDDEN");
+        } else {
+          const { source, epoch, cut } = p.prepared;
+          const data = new TextEncoder().encode(write);
+          p.receiveDecoded(p.generation, { version: 1, source, epoch, cut, type: "LIVE", data });
+        }
+        await consumed();
+        if (write !== enterAlt) check(p.liveScrollFrame !== undefined, "missing deferred LIVE projection");
+      }
+      beforePaint?.();
+    } finally {
+      delete document.hidden;
+      window.requestAnimationFrame = raf;
+      window.cancelAnimationFrame = cancel;
+      for (const cb of queued.values()) raf(cb);
+    }
+    await h.settleAndState();
+  };
+  try {
+    p.applyScrollbackRows(1000);
+    await h.boot(1023); // 1000 history rows and 24 live rows, including the tail.
+    reader.setOpen(true);
+    await h.settleAndState();
+    const normal = p.terminal.buffer.normal;
+    check(normal.baseY === 1000, "expected full history before alternate screen");
+    h.userScrollTo(p.rowZeroY + 36 * p.cellHeightPixels);
+    reader.scroller.scrollTop = 36 * reader.lastCellHeight;
+    reader.syncNow();
+    reader.selectLogicalLine(39);
+    verifyReader("before alternate", "HARNESS-ROW-0040", 39);
+    await hiddenWrites([2, enterAlt]);
+    check(p.terminal.buffer.active.type === "alternate", "failed to enter alternate screen");
+    verifyReader("alternate", "HARNESS-ROW-0040", 37);
+    p.applyTheme("rose-pine");
+    verifyReader("alternate after theme", "HARNESS-ROW-0040", 37);
+    await h.leaveAlternate();
+    await h.live("\r\nNORMAL");
+    verifyReader("normal after append", "HARNESS-ROW-0040", 36);
+    check(Math.abs(p.viewport.scrollTop - p.rowZeroY - 33 * p.cellHeightPixels) <= 1,
+      "normal viewport anchor shifted after alternate screen: " + p.viewport.scrollTop);
+    await hiddenWrites([1025, enterAlt]);
+    verifyReader("alternate after full buffer eviction");
+    await h.leaveAlternate();
+
+    for (const [counts, survives] of [
+      [[500, 500, 2], true], [[500, 500, 30], false],
+      [[1002], true], [[1030], false],
+    ]) {
+      await h.boot(23);
+      check(normal.baseY === 0, "expected no history before hidden growth");
+      reader.selectLogicalLine(3);
+      const text = "HARNESS-ROW-0004";
+      p.terminal.select(0, 3, text.length);
+      verifyReader("before hidden growth", text, 3);
+      check(p.contextualSelectionText() === text, "missing live selection before hidden growth");
+      await hiddenWrites(counts);
+      const label = "hidden growth " + counts;
+      verifyReader(label, survives ? text : undefined, survives ? 1 : undefined);
+      check(p.contextualSelectionText() === (survives ? text : ""),
+        label + " live selection: " + p.contextualSelectionText());
+      if (!survives) {
+        reader.scroller.scrollTop = 100 * reader.lastCellHeight;
+        reader.syncNow();
+        reader.scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true }));
+        check(reader.currentBufferRange()?.start.y > 0, label + " Shift+Down reused an evicted selection");
+      }
+    }
+
+    await h.boot(1023);
+    reader.selectLogicalLine(3);
+    reader.scroller.scrollTop = 100 * reader.lastCellHeight;
+    reader.syncNow();
+    await hiddenWrites([30], () => {
+      reader.scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true }));
+      const selected = reader.extractSelectionRichCopy()?.plain.trimEnd();
+      check(selected === "HARNESS-ROW-0100\nHARNESS-ROW-0101", "pre-paint Shift+Down: " + selected);
+    });
+
+    p.applyScrollbackRows(0);
+    const text = "HARNESS-ROW-0004";
+    for (const hidden of [false, true]) {
+      const write = data => hidden ? hiddenWrites([data]) : h.live(data);
+      for (const edit of ["M", "L", "J"]) {
+        await h.boot(23);
+        reader.selectLogicalLine(3);
+        p.terminal.select(0, 3, text.length);
+        await write("\x1b[20;1H\x1b[" + edit);
+        const label = "screen-only CSI " + edit + " hidden=" + hidden;
+        verifyReader(label, text, 3);
+        check(p.contextualSelectionText() === text, label + " lost live selection");
+      }
+      // Scrolling inside a lower region emits onScroll without trimming the ring.
+      await write("\x1b[19;23r\x1b[23;1H\n\x1b[r");
+      verifyReader("screen-only region hidden=" + hidden, text, 3);
+      await write("\x1b[24;1H\r\nONE\r\nTWO");
+      verifyReader("screen-only trim hidden=" + hidden, text, 1);
+      check(p.contextualSelectionText() === text, "screen-only trim lost live selection");
+      // The pinned SU patch archives two rows but emits one scroll event.
+      await write("\x1b[2S");
+      verifyReader("screen-only multi-row trim hidden=" + hidden);
+    }
+
+    await h.boot(23);
+    reader.selectLogicalLine(3);
+    p.terminal.selectLines(3, 3);
+    await hiddenWrites(["\x1b[5;10r" + "\x1b[3S".repeat(9) + "\x1b[r"]);
+    verifyReader("fixed row after multiple region scrolls", text, 3);
+    check(p.contextualSelectionText() === text, "lost fixed live row after multiple region scrolls");
+    // A range spanning the fixed header and the scrolling body is no
+    // longer contiguous. Neither selection may copy the replacement text.
+    reader.scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true }));
+    p.terminal.selectLines(3, 4);
+    await h.live("\x1b[5;10r\x1b[3S\x1b[r");
+    verifyReader("selection across region boundary");
+    check(!p.terminal.hasSelection(), "live selection survived a discontinuous scroll");
+
+    // Fixed screen rows move in absolute buffer coordinates when a partial
+    // region is archived, including when a full ring trims the same amount.
+    for (const [capacity, initial] of [[0, 23], [1000, 23], [1000, 1023]]) {
+      p.applyScrollbackRows(capacity);
+      for (const hidden of [false, true]) {
+        await h.boot(initial);
+        for (const [name, data, screenRow] of [
+          ["inner SU", "\x1b[5;10r\x1b[3S\x1b[r", 3],
+          ["top SU", "\x1b[1;10r\x1b[3S\x1b[r", 13],
+          ["top LF", "\x1b[1;10r\x1b[10;1H\n\n\n\x1b[r", 13],
+        ]) {
+          const label = name + " capacity=" + capacity + " initial=" + initial + " hidden=" + hidden;
+          const row = normal.baseY + screenRow;
+          const expected = normal.getLine(row).translateToString(true);
+          reader.scroller.scrollTop = Math.max(0, row - 2) * reader.lastCellHeight;
+          reader.syncNow();
+          reader.selectLogicalLine(row);
+          p.selectHistoryWord(row, 3);
+          check(expected.startsWith("HARNESS-ROW-") && p.contextualSelectionText() === expected, label + " setup");
+          if (hidden) {
+            await hiddenWrites([data], () => {
+              check(reader.extractSelectionRichCopy()?.plain.trimEnd() === expected && p.contextualSelectionText() === expected,
+                label + " wrong pre-paint selection");
+            });
+          } else await h.live(data);
+          verifyReader(label, expected, normal.baseY + screenRow);
+          preview = undefined;
+          p.previewContextualSelection();
+          const copied = await copyLive();
+          check(preview === expected && copied === expected, label + " live " + JSON.stringify({ expected, preview, copied }));
+        }
+      }
+    }
+
+    await h.boot(1023);
+    reader.selectLogicalLine(3);
+    p.terminal.select(0, 3, text.length);
+    await hiddenWrites([2, "\x1bcRESET\r\nNEXT\r\nMORE\r\nREPLACEMENT"]);
+    verifyReader("hard reset");
+    check(!p.terminal.hasSelection() && reader.lastSyncState.evictionOffset === 0,
+      "hard reset retained a live selection or pending trims");
+
+    for (const gesture of ["history word", "history drag", "live word"]) {
+      const live = gesture === "live word", drag = gesture === "history drag";
+      await h.boot(live ? 23 : 1023);
+      h.userScrollTo(0);
+      await h.settleAndState();
+      const target = live ? p.renderedScreen() : p.historyBackdrop.element;
+      const screen = p.renderedScreen().getBoundingClientRect();
+      const top = live ? screen.top : p.viewport.getBoundingClientRect().top + p.viewport.clientTop + p.rowZeroY;
+      const mouse = (type, col) => target.dispatchEvent(new MouseEvent(type, {
+        bubbles: true, cancelable: true, button: 0, buttons: type === "mouseup" ? 0 : 1, detail: drag ? 1 : 2,
+        clientX: screen.left + col * screen.width / p.terminal.cols, clientY: top + 3.5 * p.cellHeightPixels,
+      }));
+      const select = () => {
+        mouse("mousedown", drag ? 0.1 : 3.5);
+        if (drag) mouse("mousemove", text.length);
+        if (!live) check(p.pasteSlotButton.dataset.pasteState === "copy", gesture + " missing Copy before mouseup");
+        mouse("mouseup", drag ? text.length : 3.5);
+        check(p.contextualSelectionText() === text, gesture + " selected " + p.contextualSelectionText());
+      };
+      select();
+      const copied = await copyLive();
+      check(copied === text && !p.terminal.hasSelection(), gesture + " copy did not consume selection");
+      select();
+      check(p.pasteSlotButton.dataset.pasteState === "copy", gesture + " did not restore Copy");
+      await hiddenWrites([live ? 1030 : 30]);
+      check(!p.terminal.hasSelection() && !p.contextualSelectionText(),
+        gesture + " copied a different row after trim: " + p.contextualSelectionText());
+    }
+
+    await h.boot(1023);
+    p.searchRegex = true;
+    p.searchInput.value = "HARNESS-ROW-(0040|0641)";
+    p.openSearch();
+    const matches = () => p.searchMatches.map(match => match.firstRow).join();
+    check(matches() === "39,640", "initial matches: " + matches());
+    reader.scroller.scrollTop = 638 * reader.lastCellHeight;
+    reader.syncNow();
+    reader.selectLogicalLine(640);
+    p.applyScrollbackRows(500);
+    await h.settleAndState();
+    check(normal.baseY === 500 && matches() === "140" && p.searchActiveIndex === 0,
+      "matches after scrollback shrink: " + matches());
+    verifyReader("surviving match after scrollback shrink", "HARNESS-ROW-0641", 140);
+  } finally {
+    p.closeSearch(false);
+    p.searchRegex = false;
+    p.searchInput.value = "";
+    reader.setOpen(false);
+    p.showFormattedPreview = previous.preview;
+    p.applyTheme(previous.theme);
+    p.applyScrollbackRows(previous.rows);
+  }
+  return failures;
+}
+
 async function main() {
   childProcess.execFileSync(path.join(UI, "node_modules/.bin/esbuild"), [
     path.join(UI, "test/unified_scroll_geometry_browser_harness.ts"),
@@ -1792,6 +2048,8 @@ async function main() {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     const projectionFailures = await evaluate(cdp, "(" + checkLiveProjection + ")()");
     assert(!projectionFailures.length, JSON.stringify(projectionFailures));
+    const evictionFailures = await evaluate(cdp, "(" + checkScrollbackEviction + ")()");
+    assert(!evictionFailures.length, JSON.stringify(evictionFailures));
 
     for (const shape of SHAPES) {
       for (const scale of SCALES) await runTailCondition(cdp, shape, scale, report, failures);
