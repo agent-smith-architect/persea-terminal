@@ -1927,7 +1927,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
   min-height: 40px;
 }
 
-.persea-fb__inline-error {
+.persea-fb__inline-error,
+.persea-fb__inline-leave-prompt {
   padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--fb-warn-fg);
@@ -1938,8 +1939,23 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
   line-height: 1.35;
 }
 
-.persea-fb__inline-error[hidden] {
+.persea-fb__inline-error[hidden],
+.persea-fb__inline-leave-prompt[hidden] {
   display: none;
+}
+
+.persea-fb__inline-leave-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.persea-fb__inline-leave-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .persea-fb__btn--danger {

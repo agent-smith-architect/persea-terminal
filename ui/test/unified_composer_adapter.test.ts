@@ -1,3 +1,4 @@
+import { describeAgentRefInsertFailure, isAgentRefInsertOk } from "../src/agent_row";
 import { insertInlineComposerText, needsMultilinePasteGuard, shouldFrameBracketedPaste } from "../src/composer";
 import { DEFAULT_PREFERENCES, createPreferencesStore, type PreferencesV1 } from "../src/preferences";
 import { unifiedComposerAvailability, withCompactDensity, withStoredDensity, type UnifiedComposerGate } from "../src/unified_composer_adapter";
@@ -263,6 +264,38 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   const rMultiCRLF = insertInlineComposerText("draft\n", "a\r\nb", 0);
   assert.equal(rMultiCRLF.usedBlock, true);
   assert.equal(rMultiCRLF.next, "draft\n\na\r\nb");
+}
+
+// --- agent ref insertion outcome classification & failure messaging ---------
+{
+  assert.equal(isAgentRefInsertOk(true), true, "boolean true is ok");
+  assert.equal(isAgentRefInsertOk("staged_durable"), true, "staged_durable is ok");
+  assert.equal(isAgentRefInsertOk("staged_ephemeral"), true, "staged_ephemeral is ok");
+  assert.equal(isAgentRefInsertOk(false), false, "boolean false is not ok");
+  assert.equal(isAgentRefInsertOk("recovery_pending"), false, "recovery_pending is not ok");
+  assert.equal(isAgentRefInsertOk("too_large"), false, "too_large is not ok");
+  assert.equal(isAgentRefInsertOk("target_changed"), false, "target_changed is not ok");
+  assert.equal(isAgentRefInsertOk("unavailable"), false, "unavailable is not ok");
+  assert.equal(
+    describeAgentRefInsertFailure("recovery_pending"),
+    "Finish composer draft recovery in the terminal first",
+    "recovery_pending must not misreport Target pane changed",
+  );
+  assert.equal(
+    describeAgentRefInsertFailure("too_large"),
+    "Composer text limit reached",
+    "too_large must report Composer text limit reached",
+  );
+  assert.equal(
+    describeAgentRefInsertFailure("target_changed"),
+    "Target pane changed — insertion cancelled",
+    "target_changed keeps exact mismatch message",
+  );
+  assert.equal(
+    describeAgentRefInsertFailure("unavailable"),
+    "Target terminal is unavailable",
+    "unavailable reports unavailable terminal",
+  );
 }
 
 console.log("unified composer adapter tests PASS");

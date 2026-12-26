@@ -2,7 +2,7 @@ import "./dashboard.css";
 import "./workspace_dashboard_overlay.css";
 import { Dashboard, type DashboardHost, type DashboardInventory, type DashboardOpenTarget, type DashboardSession, type WorkspaceSwitchOutcome } from "./dashboard";
 export type { DashboardOpenTarget } from "./dashboard";
-import type { AgentInsertTarget } from "./agent_row";
+import type { AgentInsertTarget, AgentRefInsertResult } from "./agent_row";
 import type { OperatorPreferencesService } from "./operator_preferences";
 import type { EphemeralAgentLaunchOutcome, EphemeralAgentLaunchRequest } from "./quick_shell_drawer";
 import type { SnippetService } from "./snippet_client";
@@ -25,11 +25,11 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   canAddSessionPane: (session: DashboardSession) => boolean;
   onOpenWorkspace: (record: WorkspaceRecord) => Promise<WorkspaceSwitchOutcome>;
   onEditActiveWorkspace: () => void;
-  onFocusActiveSession: (session: DashboardSession) => boolean;
+  onFocusActiveSession: (session: DashboardSession, beforeFocus?: () => void) => boolean;
   onAddSessionPane: (session: DashboardSession) => boolean;
   activeRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
-  onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
+  onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => AgentRefInsertResult;
   onStageForkCommand?: (command: string, targetRealm?: string, beforeFocus?: () => void) => Promise<"staged" | "unavailable" | "failed">;
   onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => Promise<boolean>;
   onLaunchEphemeralAgent?: (req: EphemeralAgentLaunchRequest, beforeFocus?: () => void) => Promise<EphemeralAgentLaunchOutcome>;
@@ -170,8 +170,12 @@ export class WorkspaceDashboardOverlay {
           this.options.onEditActiveWorkspace();
         },
         onFocusActiveSession: (session: DashboardSession) => {
-          const ok = this.options.onFocusActiveSession(session);
-          if (ok) this.close("action", false);
+          let closed = false;
+          const ok = this.options.onFocusActiveSession(session, () => {
+            closed = true;
+            this.close("action", false);
+          });
+          if (ok && !closed) this.close("action", false);
           return ok;
         },
         onAddSessionPane: (session: DashboardSession) => {

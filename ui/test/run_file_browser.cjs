@@ -1422,6 +1422,60 @@ async function main() {
       assert.equal(await page.locator(".persea-fb__inline-orig-text").textContent(), "count = 42");
       assert.equal(await page.locator(".persea-fb__inline-suggest-input").inputValue(), "count = 42");
 
+      // Finding #3 (desktop): Escape and back-to-tree ("Files") MUST protect in-progress
+      // review comments instead of silently discarding them!
+      await page.locator(".persea-fb__inline-comment-input").fill("Keep this unsaved desktop draft");
+      await page.locator(".persea-fb__inline-comment-input").press("Escape");
+      assert.equal(await page.locator(".persea-fb__inline-dock .persea-fb__inline-card").isVisible(), true,
+        `${ENGINE}: Escape must NOT discard an unsaved desktop review comment`);
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft");
+      assert.ok((await page.locator(".persea-fb__inline-dock .persea-fb__inline-error").textContent() || "").includes("Draft kept"),
+        `${ENGINE}: Escape on dirty desktop review comment must show Draft kept alert`);
+      // Clicking back-to-tree ("Files") must pause with Keep editing / Discard instead of losing the draft!
+      await page.locator(".persea-fb__roots-btn").click();
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft",
+        `${ENGINE}: back-to-tree must preserve unsaved desktop review comment`);
+      // P2 #8: Pressing Escape from "Keep editing" must restore focus to the review editor textarea (not document.body)!
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.classList.contains("persea-fb__inline-leave-keep") === true),
+        true,
+        `${ENGINE}: leave prompt must focus Keep editing by default`,
+      );
+      await page.keyboard.press("Escape");
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "hidden" });
+      assert.equal(
+        await page.evaluate(() => {
+          const el = document.activeElement;
+          return el?.classList.contains("persea-fb__inline-suggest-input") === true
+            || el?.classList.contains("persea-fb__inline-comment-input") === true;
+        }),
+        true,
+        `${ENGINE}: Escape from Keep editing must return focus to the review editor textarea, not body`,
+      );
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft");
+
+      // P1 #3a: Re-clicking the Comment button while an unsaved draft exists MUST guard instead of replacing it!
+      await page.locator(".persea-fb__note-add-btn").click();
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft",
+        `${ENGINE}: re-clicking Comment must not silently discard unsaved review draft`);
+      await page.locator(".persea-fb__inline-leave-keep").click();
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "hidden" });
+
+      // P1 #3b: Same-file line jump (e.g. /srv/repo/src/app.ts:2) MUST also guard instead of calling resetReviewState()!
+      await page.locator(".persea-fb__edit-path-btn").click();
+      const jumpPathInput = page.locator(".persea-fb__path-input");
+      await jumpPathInput.waitFor({ state: "visible" });
+      await jumpPathInput.fill("/srv/repo/src/app.ts:2");
+      await jumpPathInput.press("Enter");
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft",
+        `${ENGINE}: same-file line jump must not silently discard unsaved review draft`);
+      await page.locator(".persea-fb__inline-leave-keep").click();
+      await page.locator(".persea-fb__inline-leave-prompt").waitFor({ state: "hidden" });
+      assert.equal(await page.locator(".persea-fb__inline-comment-input").inputValue(), "Keep this unsaved desktop draft");
+
       await page.locator(".persea-fb__inline-suggest-input").fill("count = 99");
       await page.locator(".persea-fb__inline-comment-input").fill("Bump default count");
       await page.locator(".persea-fb__inline-save").click();
@@ -1489,6 +1543,15 @@ async function main() {
       assert.equal(themeChecks.dawnOpacity, 1, `${ENGINE}: rose-pine-dawn must not hide .persea-fb`);
       assert.ok(themeChecks.dawnLeft >= -1 && themeChecks.dawnWidth > 300, `${ENGINE}: rose-pine-dawn .persea-fb must remain on-screen, got ${JSON.stringify(themeChecks)}`);
       assert.notEqual(themeChecks.dawnPointer, "none", `${ENGINE}: rose-pine-dawn .persea-fb must keep pointer events`);
+
+      // Finding #3 (desktop): explicit Discard on leave prompt navigates to file tree cleanly!
+      await page.locator(".persea-fb__inline-thread .persea-fb__thread-edit-btn").click();
+      await page.locator(".persea-fb__inline-comment-input").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__inline-comment-input").fill("Discardable draft");
+      await page.locator(".persea-fb__roots-btn").click();
+      await page.locator(".persea-fb__inline-leave-discard").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__inline-leave-discard").click();
+      await page.locator(".persea-fb__tree:not([hidden])").waitFor({ state: "visible" });
 
       assert.deepEqual(errors, [], `${ENGINE} Review v2 host inline UX errors`);
       await context.close();
@@ -1628,8 +1691,13 @@ async function main() {
       assert.ok(kbBounds.sugInput && kbBounds.sugInput.top >= 0 && kbBounds.sugInput.bottom <= 509,
         `${ENGINE}: Suggest edit textarea hidden under iPhone keyboard: ${JSON.stringify(kbBounds)}`);
 
-      // 13c2. Dirty backdrop tap protects typed draft instead of silently destroying it!
+      // 13c2. Dirty backdrop tap AND Escape protect typed mobile draft instead of silently destroying it!
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").fill("count = 77");
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").press("Escape");
+      assert.equal(await page.locator(".persea-fb__review-sheet[open]").isVisible(), true,
+        `${ENGINE}: Escape destroyed a dirty mobile review draft`);
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue(), "count = 77");
+      assert.ok((await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-error").textContent()).includes("Draft kept"));
       await page.evaluate(() => {
         const sheet = document.querySelector(".persea-fb__review-sheet[open]");
         if (!sheet) return;

@@ -893,7 +893,9 @@ async function run() {
       `Compact Reader lost upward scroll while streaming: start=${streamScrollStart} end=${streamScrollEnd}`,
     );
 
-    // (c) At 320px narrow width with text selected (Copy + Preview visible), Close (×) must stay inside viewport!
+    // (c) Finding #8 regression: at 320px narrow width, selecting text (showing Preview)
+    //     MUST keep toolbar height and reading-surface top strictly stable (0px shift!)
+    //     and keep Close (×) inside the viewport!
     await page.setViewportSize({ width: 320, height: 640 });
     await delay(80);
     await page.locator(".persea-unified-reader__live").click();
@@ -901,6 +903,10 @@ async function run() {
       const t = await page.evaluate(() => document.querySelector(".persea-unified-reader")?.textContent || "");
       assert.ok(t.includes("STREAM_TICK_7"), "stream tail visible at 320px");
     });
+    const beforeNarrowGeom = await page.evaluate(() => ({
+      barHeight: document.querySelector(".persea-unified-reader__bar")?.getBoundingClientRect().height ?? 0,
+      scrollerTop: document.querySelector(".persea-unified-reader__scroll")?.getBoundingClientRect().top ?? 0,
+    }));
     const narrowPt = await pointOnReaderRow(page, "STREAM_TICK_7", false);
     await page.mouse.click(narrowPt.x, narrowPt.y, { clickCount: 3 });
     await eventually(async () => {
@@ -908,15 +914,23 @@ async function run() {
         const closeBtn = document.querySelector(".persea-unified-reader__close");
         const copyBtn = document.querySelector(".persea-unified-reader__copy");
         const previewBtn = document.querySelector(".persea-unified-reader__preview");
+        const bar = document.querySelector(".persea-unified-reader__bar");
+        const scroller = document.querySelector(".persea-unified-reader__scroll");
         return {
           closeRect: closeBtn?.getBoundingClientRect().toJSON(),
           copyDisabled: copyBtn?.disabled,
           previewHidden: previewBtn?.hidden,
+          barHeight: bar?.getBoundingClientRect().height ?? 0,
+          scrollerTop: scroller?.getBoundingClientRect().top ?? 0,
         };
       });
       assert.equal(box.copyDisabled, false, "selection must enable Copy at 320px");
       assert.equal(box.previewHidden, false, "selection must show Preview at 320px");
       assert.ok(box.closeRect && box.closeRect.right <= 320.5 && box.closeRect.left >= 0, `Close button clipped at 320px: ${JSON.stringify(box.closeRect)}`);
+      assert.ok(Math.abs(box.barHeight - beforeNarrowGeom.barHeight) <= 0.5,
+        `320px Reader bar height shifted on selection: before=${beforeNarrowGeom.barHeight} after=${box.barHeight}`);
+      assert.ok(Math.abs(box.scrollerTop - beforeNarrowGeom.scrollerTop) <= 0.5,
+        `320px Reader reading surface shifted on selection: before=${beforeNarrowGeom.scrollerTop} after=${box.scrollerTop}`);
     });
     await page.setViewportSize({ width: 1280, height: 820 });
     await delay(80);
@@ -951,6 +965,63 @@ async function run() {
     assert.deepEqual([...problems, ...csp], [], "console, pageerror, and CSP must stay completely clean");
 
     await context.close();
+
+    // 11. Finding #8 & #7 coarse-pointer mobile verification at 320x568 and 390x844:
+    //     selecting text causes ZERO vertical shift of the Reader toolbar/reading surface,
+    //     and closing Reader on coarse pointer preserves mobile keyboard posture (does not focus xterm textarea).
+    for (const vp of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
+      await control({ reset: true, switchSessions: false });
+      const mCtx = await browser.newContext({
+        viewport: vp,
+        isMobile: true,
+        hasTouch: true,
+        ignoreHTTPSErrors: true,
+      });
+      mCtx.setDefaultTimeout(15_000);
+      const mPage = await mCtx.newPage();
+      await openTerminal(mPage, fixture, api);
+      await control({ writeLive: "\x1b[2J\x1b[HMOBILE_SELECT_WORD_ALPHA\r\nMOBILE_LINE_TWO\r\n" });
+      await eventually(async () => {
+        const t = await mPage.evaluate(() => document.querySelector(".xterm-rows")?.textContent || "");
+        assert.ok(t.includes("MOBILE_SELECT_WORD_ALPHA"), "mobile terminal received live output");
+      });
+      await mPage.locator(".persea-unified-quick-actions").click();
+      await mPage.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+      await mPage.locator(".persea-unified-reader").waitFor({ state: "visible" });
+      await mPage.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-reader__scroll");
+        if (scroller) scroller.scrollTop = 0;
+      });
+      await delay(80);
+      const beforeMob = await mPage.evaluate(() => ({
+        barHeight: document.querySelector(".persea-unified-reader__bar")?.getBoundingClientRect().height ?? 0,
+        scrollerTop: document.querySelector(".persea-unified-reader__scroll")?.getBoundingClientRect().top ?? 0,
+      }));
+      const mobPt = await pointOnReaderRow(mPage, "MOBILE_SELECT_WORD_ALPHA", false);
+      assert.ok(mobPt && mobPt.y >= beforeMob.scrollerTop, `${vp.width}px mobile reader must render MOBILE_SELECT_WORD_ALPHA inside scroller: ${JSON.stringify({ mobPt, beforeMob })}`);
+      await mPage.mouse.dblclick(mobPt.x + 8, mobPt.y);
+      await eventually(async () => {
+        const afterMob = await mPage.evaluate(() => ({
+          previewHidden: document.querySelector(".persea-unified-reader__preview")?.hidden,
+          barHeight: document.querySelector(".persea-unified-reader__bar")?.getBoundingClientRect().height ?? 0,
+          scrollerTop: document.querySelector(".persea-unified-reader__scroll")?.getBoundingClientRect().top ?? 0,
+          closeRect: document.querySelector(".persea-unified-reader__close")?.getBoundingClientRect().toJSON(),
+        }));
+        assert.equal(afterMob.previewHidden, false, `${vp.width}px mobile selection must show Preview`);
+        assert.ok(Math.abs(afterMob.barHeight - beforeMob.barHeight) <= 0.5,
+          `${vp.width}px coarse Reader bar shifted on selection: before=${beforeMob.barHeight} after=${afterMob.barHeight}`);
+        assert.ok(Math.abs(afterMob.scrollerTop - beforeMob.scrollerTop) <= 0.5,
+          `${vp.width}px coarse Reader surface shifted on selection: before=${beforeMob.scrollerTop} after=${afterMob.scrollerTop}`);
+        assert.ok(afterMob.closeRect && afterMob.closeRect.right <= vp.width + 0.5,
+          `${vp.width}px coarse Close button clipped: ${JSON.stringify(afterMob.closeRect)}`);
+      });
+      await mPage.locator(".persea-unified-reader__close").click();
+      await mPage.locator(".persea-unified-reader").waitFor({ state: "hidden" });
+      const mobActiveIsXterm = await mPage.evaluate(() => document.activeElement?.classList?.contains("xterm-helper-textarea") === true);
+      assert.equal(mobActiveIsXterm, false, `${vp.width}px coarse Reader close must NOT pop mobile virtual keyboard by focusing xterm textarea`);
+      await mCtx.close();
+    }
+
     console.log(`COMPACT_READER_BROWSER_PASS engine=${ENGINE}`);
   } finally {
     await browser.close();

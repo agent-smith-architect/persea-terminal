@@ -362,6 +362,8 @@ export class Composer {
   private mode: ComposerMode = "code";
   private size: ComposerPanelSize = "compact";
   private lastRestore = "";
+  private deliveryRecoveryPending = false;
+  private volatileMutationSeq = 0;
   private lastSentTextLength = 0;
   private lastDraftPresence: boolean | undefined;
   private storageDegraded = false;
@@ -870,6 +872,7 @@ export class Composer {
     this.setText("");
     this.textarea.style.height = "";
     this.lastRestore = "";
+    this.deliveryRecoveryPending = false;
     this.replacedDraftUndo = "";
     this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = false;
@@ -949,8 +952,9 @@ export class Composer {
     opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void; placement?: "block" | "inline" }>,
   ): ReviewComposerStageResult {
     if (this.destroyed || !text.trim()) return "unavailable";
-    // Never overwrite or hide an unresolved delivery/Restore recovery prompt.
-    if (this.pendingInsert !== undefined || this.lastRestore.length > 0) {
+    // Never overwrite or hide an unresolved delivery failure recovery prompt
+    // or an in-flight Insert. Ordinary Clear undo is non-blocking.
+    if (this.pendingInsert !== undefined || (this.deliveryRecoveryPending && this.lastRestore.length > 0)) {
       this.showWithoutFocus();
       return "recovery_pending";
     }
@@ -1194,9 +1198,30 @@ export class Composer {
     }
   }
 
+  volatileContentKind(): "none" | "attachments" | "text" | "both" {
+    if (this.destroyed) return "none";
+    if (this.draftDirty) {
+      // Settle any debounced persistence before reporting durability so a newly
+      // pasted >128 KiB draft or storage failure is detected immediately, and a
+      // draft edited back below the limit clears stale degraded state.
+      this.flushStoredDraft();
+    }
+    const hasAttachments = this.attachments.length > 0;
+    const hasNonDurableText = this.storageDegraded && this.textValue.length > 0;
+    if (hasAttachments && hasNonDurableText) return "both";
+    if (hasAttachments) return "attachments";
+    if (hasNonDurableText) return "text";
+    return "none";
+  }
+
+  volatileContentToken(): string {
+    const kind = this.volatileContentKind();
+    if (kind === "none") return "";
+    return `${kind}:${this.volatileMutationSeq}:${this.attachments.length}:${this.textValue.length}`;
+  }
+
   hasVolatileContent(): boolean {
-    if (this.destroyed) return false;
-    return this.attachments.length > 0 || (this.storageDegraded && this.textValue.length > 0);
+    return this.volatileContentKind() !== "none";
   }
 
   destroy(): void {
@@ -1332,6 +1357,7 @@ export class Composer {
   }
 
   private setText(value: string): void {
+    if (this.textValue !== value) this.volatileMutationSeq += 1;
     this.textValue = value;
     this.textarea.value = value;
   }
@@ -1478,6 +1504,7 @@ export class Composer {
       return;
     }
     this.lastRestore = "";
+    this.deliveryRecoveryPending = false;
     this.replacedDraftUndo = "";
     this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = false;
@@ -1515,6 +1542,7 @@ export class Composer {
       // Never populate Restore with the confirmed-inserted text, but DO retain
       // a previously replaced unsent draft that was never inserted.
       this.lastRestore = pending.stashedDraft;
+      this.deliveryRecoveryPending = false;
       this.replacedDraftUndo = "";
       this.lastRestoreStashedDraft = "";
       this.lastRestoreDroppedImages = false;
@@ -1550,6 +1578,7 @@ export class Composer {
     const untouched = this.contentState === "sent" && this.text().length === 0 && this.attachments.length === 0;
     if (delivery === "not_written" && untouched) {
       this.setText(pending.text);
+      this.deliveryRecoveryPending = false;
       this.replacedDraftUndo = pending.stashedDraft;
       this.lastRestoreStashedDraft = "";
       this.restoredWithoutImages = pending.images > 0;
@@ -1558,6 +1587,7 @@ export class Composer {
       this.deliveryNotice = "Not inserted \u2014 nothing reached the terminal. Your text is back.";
     } else {
       this.lastRestore = pending.text;
+      this.deliveryRecoveryPending = pending.text.length > 0;
       this.lastRestoreStashedDraft = pending.stashedDraft;
       this.lastRestoreDroppedImages = pending.images > 0;
       this.deliveryNotice = delivery === "not_written"
@@ -1860,6 +1890,7 @@ export class Composer {
       status: "uploading",
     };
     this.attachments.push(attachment);
+    this.volatileMutationSeq += 1;
     this.attachmentBytesTotal += file.size;
     this.startUpload(attachment, file);
     this.render();
@@ -1883,6 +1914,7 @@ export class Composer {
       status: "failed",
       error: PASTED_IMAGE_REFUSAL_COPY,
     });
+    this.volatileMutationSeq += 1;
     this.attachmentFailures += 1;
     this.render();
   }
@@ -2264,6 +2296,9 @@ export class Composer {
     this.noteTypographyInteraction();
     this.resetHistoryBrowse();
     this.setText(this.textarea.value);
+    if (this.textarea.value.length > 0) {
+      this.deliveryRecoveryPending = false;
+    }
     this.deliveryNotice = "";
     this.guardArmedAt = 0;
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
@@ -2325,8 +2360,10 @@ export class Composer {
     if (!event.isTrusted || this.destroyed || (this.text().length === 0 && this.attachments.length === 0) || this.pendingInsert) return;
     this.resetHistoryBrowse();
     // Preserve an earlier unsent draft that was replaced by a history load
-    // (the history prompt itself remains in History).
+    // (the history prompt itself remains in History). Ordinary Clear undo is
+    // distinct from unresolved delivery failure recovery.
     this.lastRestore = this.replacedDraftUndo.length > 0 ? this.replacedDraftUndo : this.text();
+    this.deliveryRecoveryPending = false;
     this.replacedDraftUndo = "";
     this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = this.attachments.length > 0;
@@ -2341,6 +2378,9 @@ export class Composer {
   private readonly onNewDraft: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed || this.pendingInsert) return;
     this.resetHistoryBrowse();
+    this.lastRestore = "";
+    this.deliveryRecoveryPending = false;
+    this.lastRestoreDroppedImages = false;
     this.replacedDraftUndo = "";
     this.deliveryNotice = "";
     this.restoredWithoutImages = false;
@@ -2367,11 +2407,17 @@ export class Composer {
       return;
     }
     if (this.text().length > 0 || this.lastRestore.length === 0) return;
-    this.resetHistoryBrowse();
-    this.setText(this.lastRestore);
-    this.replacedDraftUndo = this.lastRestoreStashedDraft;
+    const restored = this.lastRestore;
+    const droppedImages = this.lastRestoreDroppedImages;
+    const stashedDraft = this.lastRestoreStashedDraft;
+    this.lastRestore = "";
+    this.deliveryRecoveryPending = false;
+    this.lastRestoreDroppedImages = false;
     this.lastRestoreStashedDraft = "";
-    this.restoredWithoutImages = this.lastRestoreDroppedImages;
+    this.resetHistoryBrowse();
+    this.setText(restored);
+    this.replacedDraftUndo = stashedDraft;
+    this.restoredWithoutImages = droppedImages;
     this.deliveryNotice = "";
     this.contentState = "draft";
     this.restores += 1;

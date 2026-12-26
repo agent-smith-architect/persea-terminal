@@ -1560,6 +1560,79 @@ async function main() {
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.hidden === true);
 
+      // Finding #7 regression: closing Reader via Escape OR × when Reader owns focus
+      // MUST restore keyboard focus to its live terminal on desktop (not document.body)!
+      const focusAfterEscape = await page.evaluate(() => {
+        const active = document.activeElement;
+        const cell = active?.closest?.(".ws-cell");
+        return {
+          session: cell?.dataset?.wsSession ?? "",
+          isXtermTextarea: active?.classList?.contains("xterm-helper-textarea") === true,
+          tag: active?.tagName ?? "",
+        };
+      });
+      assert.equal(focusAfterEscape.session, "ws01", `Escape close of Reader must restore focus to ws01 terminal: ${JSON.stringify(focusAfterEscape)}`);
+      assert.equal(focusAfterEscape.isXtermTextarea, true, `Escape close of Reader must focus xterm textarea, not ${JSON.stringify(focusAfterEscape)}`);
+
+      // Reopen Reader, select text, focus Preview button (P2 #6), press Escape -> selection
+      // clears AND focus moves to Reader scroller (not body) so a second Escape closes Reader!
+      // Also test P1 #5: holding Escape (repeat keydowns before keyup) MUST NOT leak ESC bytes
+      // into the newly focused live terminal, whereas a subsequent fresh Escape DOES reach it.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-quick-actions').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-sheet__tile', { hasText: "Reader split" }).click();
+      await readerPanel.waitFor({ state: "visible" });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll').focus();
+      await page.keyboard.press("Shift+ArrowDown");
+      const previewBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__preview');
+      await previewBtn.waitFor({ state: "visible" });
+      await previewBtn.focus();
+      await page.keyboard.press("Escape");
+      assert.equal(await previewBtn.isHidden(), true, "Escape while Preview is focused must clear selection and hide Preview");
+      const focusAfterPreviewClear = await page.evaluate(() => ({
+        isReaderScroll: document.activeElement?.classList?.contains("persea-unified-reader__scroll") === true,
+        tag: document.activeElement?.tagName ?? "",
+      }));
+      assert.equal(focusAfterPreviewClear.isReaderScroll, true,
+        `clearing selection while Preview was focused must move focus to Reader scroller, not ${JSON.stringify(focusAfterPreviewClear)}`);
+
+      const snapBeforeHeldEsc = await snap();
+      const ws01InputsBeforeEsc = (snapBeforeHeldEsc.attachments || [])
+        .filter((a) => a.session === "ws01")
+        .reduce((acc, a) => acc + (Array.isArray(a.inputs) ? a.inputs.length : 0), 0);
+      // Hold Escape: initial press closes Reader + focuses xterm, followed by held repeats before keyup!
+      await page.keyboard.down("Escape");
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.hidden === true);
+      await page.keyboard.down("Escape");
+      await page.keyboard.down("Escape");
+      await page.waitForTimeout(80);
+      await page.keyboard.up("Escape");
+      await page.waitForTimeout(80);
+      const snapAfterHeldEsc = await snap();
+      const ws01InputsAfterHeldEsc = (snapAfterHeldEsc.attachments || [])
+        .filter((a) => a.session === "ws01")
+        .reduce((acc, a) => acc + (Array.isArray(a.inputs) ? a.inputs.length : 0), 0);
+      assert.equal(ws01InputsAfterHeldEsc, ws01InputsBeforeEsc,
+        `held Escape while closing Reader leaked ESC bytes into ws01 terminal! before=${ws01InputsBeforeEsc} after=${ws01InputsAfterHeldEsc}`);
+
+      // Reopen Reader, click inside Reader so it owns focus, then click × -> live terminal MUST regain focus!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-quick-actions').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-sheet__tile', { hasText: "Reader split" }).click();
+      await readerPanel.waitFor({ state: "visible" });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll').focus();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__close').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.hidden === true);
+      const focusAfterCloseBtn = await page.evaluate(() => {
+        const active = document.activeElement;
+        const cell = active?.closest?.(".ws-cell");
+        return {
+          session: cell?.dataset?.wsSession ?? "",
+          isXtermTextarea: active?.classList?.contains("xterm-helper-textarea") === true,
+          tag: active?.tagName ?? "",
+        };
+      });
+      assert.equal(focusAfterCloseBtn.session, "ws01", `× close of Reader must restore focus to ws01 terminal: ${JSON.stringify(focusAfterCloseBtn)}`);
+      assert.equal(focusAfterCloseBtn.isXtermTextarea, true, `× close of Reader must focus xterm textarea, not ${JSON.stringify(focusAfterCloseBtn)}`);
+
       const finalReaderSnap = await snap();
       assert.equal(finalReaderSnap.counters.websockets, wsBeforeReader, "Reader Split lifecycle must never open extra sockets");
       assert.ok(finalReaderSnap.attachments.every((a) => a.resizes === 0), "Reader Split lifecycle must emit zero RESIZE_REQUEST");
@@ -5907,6 +5980,43 @@ async function main() {
       }
       await ws01FocusBtn.click();
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+
+      // Finding #6 regression: Dashboard "Focus pane" MUST remove overlay inertness
+      // BEFORE focusing the live terminal so keyboard focus lands on .xterm-helper-textarea
+      // (NOT document.body) in both directions between live panes!
+      const focusWs01 = await page.evaluate(() => {
+        const active = document.activeElement;
+        const cell = active?.closest?.(".ws-cell");
+        return {
+          session: cell?.dataset?.wsSession ?? "",
+          isXtermTextarea: active?.classList?.contains("xterm-helper-textarea") === true,
+          tag: active?.tagName ?? "",
+        };
+      });
+      assert.equal(focusWs01.session, "ws01", `Dashboard Focus pane must focus ws01: ${JSON.stringify(focusWs01)}`);
+      assert.equal(focusWs01.isXtermTextarea, true, `Dashboard Focus pane must give ws01 terminal keyboard focus, not ${JSON.stringify(focusWs01)}`);
+
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      const ws02FocusBtn = page.locator('.ws-dashboard-overlay .session-card[data-in-active-workspace="true"]')
+        .filter({ has: page.locator(".session-name", { hasText: /^ws02$/ }) })
+        .locator('button[data-overlay-action="focus"]')
+        .first();
+      await ws02FocusBtn.waitFor({ state: "visible", timeout: 5000 });
+      await ws02FocusBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      const focusWs02 = await page.evaluate(() => {
+        const active = document.activeElement;
+        const cell = active?.closest?.(".ws-cell");
+        return {
+          session: cell?.dataset?.wsSession ?? "",
+          isXtermTextarea: active?.classList?.contains("xterm-helper-textarea") === true,
+          tag: active?.tagName ?? "",
+        };
+      });
+      assert.equal(focusWs02.session, "ws02", `Dashboard Focus pane must focus ws02: ${JSON.stringify(focusWs02)}`);
+      assert.equal(focusWs02.isXtermTextarea, true, `Dashboard Focus pane must give ws02 terminal keyboard focus, not ${JSON.stringify(focusWs02)}`);
 
       await dashBtn.click();
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");

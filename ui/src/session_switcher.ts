@@ -60,6 +60,7 @@ import {
   createPastAgentRow,
   renderAgentGroupHead,
   type AgentInsertTarget,
+  type AgentRefInsertResult,
   type AgentRowHandle,
   type PastAgentRowHandle,
   type PastAgentRowModel,
@@ -295,7 +296,10 @@ export type SessionSwitcherViewOptions = Readonly<{
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   // Optional reference-insertion callback (stages a formatted agent/session
   // handoff block into the current terminal's composer without sending to PTY).
-  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
+  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
+  // Optional guard/router for external page navigation (e.g. confirming
+  // volatile composer content before leaving a standalone terminal).
+  navigateExternal?: (url: string, label?: string) => void;
   // Optional destination realm used when materializing short-handle ref files.
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -428,7 +432,7 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
-  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
+  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
   onOpenAllAgents?: (query?: string) => void;
@@ -620,7 +624,7 @@ export class SessionSwitcherView {
         if (this.hostCallbacks.onOpenAllAgents) {
           this.hostCallbacks.onOpenAllAgents();
         } else {
-          window.location.assign("/#section=agents");
+          this.navigateExternal("/#section=agents", "Agents");
         }
       },
       () => undefined,
@@ -743,6 +747,7 @@ export class SessionSwitcherView {
         return true;
       }
       if (event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.repeat) {
+        if (event.target instanceof Element && event.target.closest("button") !== null) return false;
         if (!active) return false;
         event.preventDefault();
         active.handle.triggerInsertRef();
@@ -791,7 +796,7 @@ export class SessionSwitcherView {
           const active = this.renderedWorkspaceItems.find((item) => item.record.workspaceId === this.keyboardActiveWorkspaceId);
           if (active) {
             event.preventDefault();
-            window.location.assign(active.href);
+            this.navigateExternal(active.href, active.record.name);
             return;
           }
         }
@@ -799,7 +804,7 @@ export class SessionSwitcherView {
         const matches = this.workspaces.filter((record) => workspaceMatchesFilter(record, this.search.value));
         if (matches.length !== 1) return;
         event.preventDefault();
-        window.location.assign(workspaceURL(window.location.href, matches[0]!.name));
+        this.navigateExternal(workspaceURL(window.location.href, matches[0]!.name), matches[0]!.name);
         return;
       }
       if (this.viewMode === "agents") {
@@ -1135,7 +1140,7 @@ export class SessionSwitcherView {
       const item: WorkspaceItemEntry = {
         link,
         dispose: bindTapActivation(link, (event) => {
-          if (event.isTrusted) window.location.assign(href);
+          if (event.isTrusted) this.navigateExternal(href, record.name);
         }, () => undefined, () => link.isConnected, this.options.interactionGeneration),
       };
       this.workspaceItemDisposers.push(item.dispose);
@@ -1144,6 +1149,14 @@ export class SessionSwitcherView {
     }
     container.replaceChildren(...nodes);
     this.syncKeyboardActiveDom(false);
+  }
+
+  private navigateExternal(url: string, label?: string): void {
+    if (this.options.navigateExternal) {
+      this.options.navigateExternal(url, label);
+      return;
+    }
+    window.location.assign(url);
   }
 
   private activateSessionTarget(target: DashboardSession): void {
@@ -2342,7 +2355,7 @@ export class SessionSwitcherView {
           if (this.hostCallbacks.onOpenAllAgents) {
             this.hostCallbacks.onOpenAllAgents(q || undefined);
           } else {
-            window.location.assign("/#section=agents");
+            this.navigateExternal("/#section=agents", "Agents");
           }
         }, () => undefined, () => btn.isConnected, this.options.interactionGeneration));
         this.searchHistoryBtnEl = btn;

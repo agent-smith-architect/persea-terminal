@@ -35,7 +35,7 @@ export type TerminalReaderSplitOptions = Readonly<{
   isClosed: () => boolean;
   getSyncState: () => ReaderSplitSyncState | undefined;
   syncEviction: () => void;
-  onVisibilityChanged: (open: boolean) => void;
+  onVisibilityChanged: (open: boolean, detail?: Readonly<{ ownedFocus: boolean }>) => void;
   onOrientationChanged?: () => void;
   onProjectionChanged?: () => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
@@ -101,6 +101,8 @@ export class TerminalReaderSplit {
   readonly panel: HTMLElement;
   readonly divider: HTMLDivElement;
   readonly scroller: HTMLDivElement;
+  private readonly barEl: HTMLDivElement;
+  private readonly controlsEl: HTMLDivElement;
   private readonly titleEl: HTMLSpanElement;
   private readonly compactBtn: HTMLButtonElement;
   private readonly orientBtn: HTMLButtonElement;
@@ -148,6 +150,7 @@ export class TerminalReaderSplit {
   private dividerDrag?: { pointerId: number };
   private copyResetTimer?: number;
   private compactFeedbackTimer?: number;
+  private escapeGuardCleanup?: () => void;
   private lastSyncState?: ReaderSplitSyncState;
 
   constructor(private readonly options: TerminalReaderSplitOptions) {
@@ -220,8 +223,8 @@ export class TerminalReaderSplit {
     closeBtn.title = "Close reader split";
     closeBtn.setAttribute("aria-label", "Close reader split");
 
-    controls.append(openLinkBtn, previewBtn, copyBtn, compactBtn, liveBtn, orientBtn, closeBtn);
-    bar.append(title, controls);
+    controls.append(openLinkBtn, previewBtn, copyBtn, compactBtn, liveBtn, orientBtn);
+    bar.append(title, controls, closeBtn);
 
     const scroller = document.createElement("div");
     scroller.className = "persea-unified-reader__scroll";
@@ -249,6 +252,8 @@ export class TerminalReaderSplit {
 
     this.panel = panel;
     this.divider = divider;
+    this.barEl = bar;
+    this.controlsEl = controls;
     this.titleEl = title;
     this.compactBtn = compactBtn;
     this.orientBtn = orientBtn;
@@ -327,20 +332,30 @@ export class TerminalReaderSplit {
     const onMouseUp = () => this.finishDrag();
     const onWindowBlur = () => this.finishDrag();
     const onKeyDown = (event: KeyboardEvent) => this.handleScrollerKeyDown(event);
+    const onPanelKeyDown = (event: KeyboardEvent) => {
+      if (!this.openState || this.options.isClosed() || event.defaultPrevented || event.key !== "Escape") return;
+      this.handleReaderEscape(event);
+    };
 
     scroller.addEventListener("mousedown", onMouseDown);
     scroller.addEventListener("keydown", onKeyDown);
+    panel.addEventListener("keydown", onPanelKeyDown);
     window.addEventListener("mousemove", onMouseMove, true);
     window.addEventListener("mouseup", onMouseUp, true);
     window.addEventListener("blur", onWindowBlur);
     this.cleanup.push(
       () => scroller.removeEventListener("mousedown", onMouseDown),
       () => scroller.removeEventListener("keydown", onKeyDown),
+      () => panel.removeEventListener("keydown", onPanelKeyDown),
       () => window.removeEventListener("mousemove", onMouseMove, true),
       () => window.removeEventListener("mouseup", onMouseUp, true),
       () => window.removeEventListener("blur", onWindowBlur),
     );
 
+    this.cleanup.push(() => {
+      this.escapeGuardCleanup?.();
+      this.escapeGuardCleanup = undefined;
+    });
     const onDividerDown = (event: PointerEvent) => this.startDividerDrag(event);
     const onDividerMove = (event: PointerEvent) => this.moveDividerDrag(event);
     const onDividerUp = (event: PointerEvent) => this.endDividerDrag(event);
@@ -369,6 +384,7 @@ export class TerminalReaderSplit {
 
   setOpen(open: boolean): void {
     if (this.options.isClosed() || this.openState === open) return;
+    let ownedFocus = false;
     if (open) {
       // Capture the full-stage pre-split font metrics before opening the split
       // can shrink the live pane via auto-fit.
@@ -434,6 +450,9 @@ export class TerminalReaderSplit {
         this.sync(state);
       }
     } else {
+      // Capture focus ownership BEFORE hiding panel/divider drops activeElement to body.
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      ownedFocus = active instanceof Node && (this.panel.contains(active) || this.divider.contains(active));
       this.openState = false;
       this.inAltScreen = false;
       this.lastWrittenScrollTop = -1;
@@ -451,7 +470,7 @@ export class TerminalReaderSplit {
       delete this.options.stage.dataset.readerSplit;
       this.options.stage.style.removeProperty("--persea-reader-share");
     }
-    this.options.onVisibilityChanged(open);
+    this.options.onVisibilityChanged(open, open ? undefined : Object.freeze({ ownedFocus }));
   }
 
   toggle(): boolean {
@@ -1107,7 +1126,6 @@ export class TerminalReaderSplit {
 
   private syncCopyButton(): void {
     const hasSel = this.hasSelection();
-    this.copyBtn.disabled = !hasSel;
     let url = "";
     let label = "";
     let copyText = "";
@@ -1140,9 +1158,32 @@ export class TerminalReaderSplit {
     this.selectedLinkRelative = relative;
     this.selectedLinkHome = home;
     this.selectedLinkRelativeText = relativeText;
-    this.openLinkBtn.hidden = url === "";
+    const hadSelection = this.barEl.dataset.hasSelection === "true";
+    this.barEl.dataset.hasSelection = hasSel ? "true" : "false";
+    const nextOpenLinkHidden = url === "";
     // A link by itself has nothing to format, and a narrow bar has no room for both.
-    this.previewBtn.hidden = !hasSel || url !== "";
+    const nextPreviewHidden = !hasSel || url !== "";
+    // If hiding or disabling a selection-scoped control would evict active
+    // keyboard focus to document.body while Reader stays open, hand focus to
+    // the Reader scroller FIRST so a subsequent Escape still closes Reader.
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (
+      this.openState
+      && active instanceof Node
+      && (
+        (nextOpenLinkHidden && this.openLinkBtn.contains(active))
+        || (nextPreviewHidden && this.previewBtn.contains(active))
+        || (!hasSel && this.copyBtn.contains(active))
+      )
+    ) {
+      this.scroller.focus({ preventScroll: true });
+    }
+    this.copyBtn.disabled = !hasSel;
+    this.openLinkBtn.hidden = nextOpenLinkHidden;
+    this.previewBtn.hidden = nextPreviewHidden;
+    if (!hadSelection && hasSel) {
+      this.controlsEl.scrollLeft = 0;
+    }
     this.openLinkBtn.textContent = kind === "file" ? "Preview file \u2197" : "Open link \u2197";
     this.openLinkBtn.setAttribute("aria-label", kind === "file" ? "Preview selected file in new tab" : "Open selected link in new tab");
     this.openLinkBtn.title = url
@@ -1607,11 +1648,49 @@ export class TerminalReaderSplit {
       }
     }
     if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (this.hasSelection()) this.clearSelection();
-      else this.setOpen(false);
+      this.handleReaderEscape(event);
     }
+  }
+
+  // Consumes Escape repeats through keyup after closing Reader (matching
+  // formatted_preview.ts) so a held Escape never leaks ESC bytes into the
+  // newly focused live terminal and interrupts a running agent.
+  private handleReaderEscape(event: KeyboardEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (this.hasSelection()) {
+      this.clearSelection();
+      return;
+    }
+    this.armHeldEscapeGuard();
+    this.setOpen(false);
+  }
+
+  private armHeldEscapeGuard(): void {
+    this.escapeGuardCleanup?.();
+    const release = (): void => {
+      window.removeEventListener("keydown", onHeldEscape, true);
+      window.removeEventListener("keyup", onHeldEscape, true);
+      window.removeEventListener("blur", release);
+      if (this.escapeGuardCleanup === release) this.escapeGuardCleanup = undefined;
+    };
+    const onHeldEscape = (ev: KeyboardEvent): void => {
+      if (ev.key !== "Escape") return;
+      if (ev.type === "keydown" && !ev.repeat) {
+        release();
+        return;
+      }
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (ev.type === "keyup") {
+        release();
+      }
+    };
+    this.escapeGuardCleanup = release;
+    window.addEventListener("keydown", onHeldEscape, true);
+    window.addEventListener("keyup", onHeldEscape, true);
+    window.addEventListener("blur", release);
   }
 
   private startDividerDrag(event: PointerEvent): void {
@@ -1644,6 +1723,10 @@ export class TerminalReaderSplit {
 
   private handleDividerKeyDown(event: KeyboardEvent): void {
     if (!this.openState) return;
+    if (event.key === "Escape") {
+      this.handleReaderEscape(event);
+      return;
+    }
     const backward = this.orientation === "left" ? "ArrowLeft" : "ArrowUp";
     const forward = this.orientation === "left" ? "ArrowRight" : "ArrowDown";
     if (event.key !== backward && event.key !== forward) return;

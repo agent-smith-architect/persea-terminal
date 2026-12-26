@@ -425,6 +425,7 @@ async function main() {
       await scenarioPage.goto(`${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({
         handle: initialSession.handles.control, mode: "control", history: "1000", name: "alpha",
         draft_scope: fixture.draftScope, engine: "unified-dev",
+        ...(knobs.imageStaging ? { image_realm: "local" } : {}),
       })}`, { waitUntil: "load" });
       await scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"), null, { timeout: 10_000 });
       const openList = async (target = "beta") => {
@@ -796,6 +797,171 @@ async function main() {
       assert(kb.scenarioErrors.length === 0, `switcher keyboard nav errors ${JSON.stringify(kb.scenarioErrors)}`);
       phase("switcher-keyboard-nav");
       await kb.scenarioContext.close();
+    }
+
+    // Finding #9 & #1 regressions:
+    //  - Standalone Terminal Identity MUST hide the Sleep button (hidden=true AND computed display:none under data-theme).
+    //  - Switching sessions with staged Composer attachments OR a non-durable (>128 KiB) draft
+    //    MUST guard with Cancel vs explicit Discard so content is never silently lost!
+    {
+      const guard = await openScenario({ sessionBState: "open", imageStaging: true });
+      const sp = guard.scenarioPage;
+      await sp.route("**/api/session-images*", async (route) => {
+        const id = "11111111111111111111111111111111";
+        await route.fulfill({
+          status: 201,
+          headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id,
+            path: `/var/lib/persea-terminal-staging/local/img-${id}.png`,
+            media_type: "image/png",
+            bytes: 67,
+            expires_at: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+          }),
+        });
+      });
+      await guard.openList();
+
+      // Finding #9: standalone Sleep button must actually be hidden even under themed toolbar rules.
+      const sleepState = await sp.evaluate(() => {
+        const btn = document.querySelector(".persea-unified-identity__sleep-btn");
+        return btn
+          ? { hidden: btn.hidden, display: getComputedStyle(btn).display }
+          : { hidden: true, display: "none" };
+      });
+      assert(sleepState.hidden === true && sleepState.display === "none",
+        `standalone terminal Sleep button must be hidden with display:none, got ${JSON.stringify(sleepState)}`);
+
+      // Close identity popover and open Composer.
+      await sp.locator(".persea-unified-tag").click();
+      await sp.locator(".persea-unified-composer-toggle").click();
+      const composerTa = sp.locator(".attachment-page__composer-textarea");
+      await composerTa.waitFor({ state: "visible" });
+
+      // Finding #1A: staged attachment triggers confirmation; Keep draft preserves attachment, Discard switches!
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      await sp.locator('.attachment-page__composer input[type="file"]').setInputFiles({
+        name: "guard-test.png",
+        mimeType: "image/png",
+        buffer: tinyPng,
+      });
+      await sp.locator('.attachment-page__composer-chip[data-status="staged"]').waitFor({ state: "visible", timeout: 5_000 });
+      await guard.openList();
+      await sp.getByRole("link", { name: "Switch to beta" }).click();
+      const confirmDialog = sp.locator("dialog.persea-unified-confirm-dialog[open]");
+      await confirmDialog.waitFor({ state: "visible", timeout: 5_000 });
+      // P2 #7: Pressing Escape while the discard <dialog> is open cancels ONLY the
+      // dialog and MUST NOT dismiss the underlying Identity popover underneath!
+      await sp.keyboard.press("Escape");
+      await confirmDialog.waitFor({ state: "hidden" });
+      assert(await sp.evaluate(() => document.querySelector(".persea-unified-identity__details")?.hidden === false),
+        "Escape cancelling discard dialog must keep underlying Identity popover open");
+      assert(await sp.locator(".attachment-page__composer-chip").count() === 1,
+        "Escape cancelling volatile switch confirmation must preserve staged attachment");
+      assert((await sp.locator(".xterm-rows").innerText()).includes("fixture-live"),
+        "Escape cancelling volatile switch confirmation must stay on alpha");
+
+      // P1 #2: "All agents & history" standalone fallback inside Terminal Identity
+      // MUST respect the volatile composer guard when cancelling!
+      const agentsTab = sp.locator(".persea-session-switcher__mode", { hasText: "Agents" });
+      await agentsTab.click();
+      const allAgentsLink = sp.locator(".persea-session-switcher__agent-foot .persea-agents-menu__all-link");
+      await allAgentsLink.waitFor({ state: "visible", timeout: 5_000 });
+      await allAgentsLink.click();
+      await confirmDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await confirmDialog.locator(".persea-unified-confirm-dialog__btn--cancel").click();
+      await confirmDialog.waitFor({ state: "hidden" });
+      assert(sp.url().includes("/terminal"),
+        `cancelling All agents & history must stay on /terminal, got ${sp.url()}`);
+      assert(await sp.locator(".attachment-page__composer-chip").count() === 1,
+        "cancelling All agents & history must preserve staged attachment");
+      await sp.locator(".persea-session-switcher__mode", { hasText: "Sessions" }).click();
+
+      // Now explicitly discard attachment and switch to beta -> succeeds cleanly.
+      await sp.getByRole("link", { name: "Switch to beta" }).click();
+      await confirmDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await confirmDialog.locator(".persea-unified-confirm-dialog__btn--discard").click();
+      await confirmDialog.waitFor({ state: "hidden" });
+      await sp.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("beta-replay"), null, { timeout: 10_000 });
+
+      // Finding #1B: 139 KB non-durable draft (after an earlier 7-char durable save) triggers guard immediately!
+      await sp.locator(".persea-unified-composer-toggle").click();
+      await composerTa.waitFor({ state: "visible" });
+      await composerTa.fill("hello12");
+      await delay(300); // let 7-char draft save durably
+      const bigDraft = "A".repeat(139 * 1024);
+      await composerTa.fill(bigDraft);
+      await guard.openList("alpha");
+      await sp.getByRole("link", { name: "Switch to alpha" }).click();
+      await confirmDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await confirmDialog.locator(".persea-unified-confirm-dialog__btn--cancel").click();
+      await confirmDialog.waitFor({ state: "hidden" });
+      assert((await composerTa.inputValue()).length === bigDraft.length,
+        `cancelling switch must preserve full 139 KB draft instead of reverting, got len=${(await composerTa.inputValue()).length}`);
+      // Identity popover stayed open underneath -> clicking Switch to alpha directly works.
+      await sp.getByRole("link", { name: "Switch to alpha" }).click();
+      await confirmDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await confirmDialog.locator(".persea-unified-confirm-dialog__btn--discard").click();
+      await confirmDialog.waitFor({ state: "hidden" });
+      await sp.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-replay"), null, { timeout: 10_000 });
+
+      assert(guard.scenarioErrors.length === 0, `volatile-guard/sleep-hidden browser errors ${JSON.stringify(guard.scenarioErrors)}`);
+      phase("volatile-composer-guard-and-sleep-hidden");
+      await guard.scenarioContext.close();
+    }
+
+    // P1 #1 regression: attachments/drafts added WHILE session adoption is pending
+    // MUST trigger pre-commit revalidation instead of silently discarding on commit!
+    {
+      const delayed = await openScenario({ sessionBState: "adoptable", holdAdoptionMs: 700, imageStaging: true });
+      const dp = delayed.scenarioPage;
+      await dp.route("**/api/session-images*", async (route) => {
+        const id = "22222222222222222222222222222222";
+        await route.fulfill({
+          status: 201,
+          headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id,
+            path: `/var/lib/persea-terminal-staging/local/img-${id}.png`,
+            media_type: "image/png",
+            bytes: 67,
+            expires_at: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+          }),
+        });
+      });
+      await dp.locator(".persea-unified-composer-toggle").click();
+      await dp.locator(".attachment-page__composer-textarea").waitFor({ state: "visible" });
+      await delayed.openList("beta");
+      const beforeAdoptSnap = await snapshot();
+      await dp.getByRole("link", { name: "Switch to beta" }).click();
+      // Wait until adoption is in flight, then stage a brand-new PNG attachment BEFORE adoption resolves!
+      const adoptStarted = await waitSnapshot((s) => s.counters.adoptions > beforeAdoptSnap.counters.adoptions, 5_000);
+      assert(adoptStarted, "delayed adoption never started");
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      await dp.locator('.attachment-page__composer input[type="file"]').setInputFiles({
+        name: "mid-switch.png",
+        mimeType: "image/png",
+        buffer: tinyPng,
+      });
+      await dp.locator('.attachment-page__composer-chip[data-status="staged"]').waitFor({ state: "visible", timeout: 5_000 });
+      // Once delayed adoption finishes, pre-commit revalidation MUST show the discard dialog!
+      const confirmDialog = dp.locator("dialog.persea-unified-confirm-dialog[open]");
+      await confirmDialog.waitFor({ state: "visible", timeout: 8_000 });
+      await confirmDialog.locator(".persea-unified-confirm-dialog__btn--cancel").click();
+      await confirmDialog.waitFor({ state: "hidden" });
+      assert((await dp.locator(".xterm-rows").innerText()).includes("fixture-live"),
+        "cancelling mid-adoption volatile confirmation must keep session alpha live");
+      assert(await dp.locator(".attachment-page__composer-chip").count() === 1,
+        "cancelling mid-adoption volatile confirmation must preserve mid-switch attachment");
+      assert(delayed.scenarioErrors.length === 0, `delayed-adoption volatile guard errors ${JSON.stringify(delayed.scenarioErrors)}`);
+      phase("delayed-adoption-volatile-guard");
+      await delayed.scenarioContext.close();
     }
 
     if (EVIDENCE) fs.writeFileSync(path.join(EVIDENCE, `session-switch-${ENGINE}.json`), `${JSON.stringify({ ...evidence, server: leaseRace }, null, 2)}\n`);

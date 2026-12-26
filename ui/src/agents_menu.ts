@@ -41,6 +41,7 @@ import {
   renderAgentGroupHead,
   type AgentInsertTarget,
   type AgentPaneState,
+  type AgentRefInsertResult,
   type AgentRowHandle,
   type AgentRowModel,
   type PastAgentRowHandle,
@@ -89,7 +90,7 @@ export type AgentsMenuOptions = Readonly<{
   onOpenWorkspace?: (record: WorkspaceRecord, focusDraftScope: string) => void;
   onFocusCurrentPane?: (session: DashboardSession) => void;
   onSelectSession?: (session: DashboardSession) => void;
-  onInsertRef?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
+  onInsertRef?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
   canInsertRef?: () => boolean;
   insertDisabledTitle?: () => string | undefined;
   getDestinationRealm?: () => string | undefined;
@@ -1218,7 +1219,8 @@ export class AgentsMenu {
     if (inEditor) return;
 
     const isSearch = target === this.search;
-    const isButton = target instanceof HTMLButtonElement && !target.classList.contains("persea-agent-row__act");
+    const isButton = target instanceof Element && target.closest("button") !== null;
+    const isPrimaryRowLink = target instanceof HTMLAnchorElement && target.classList.contains("persea-agent-row__main");
     const isCopyShortcut = (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "c" || event.key === "C");
 
     if (event.key === "F2" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
@@ -1259,10 +1261,8 @@ export class AgentsMenu {
     }
 
     if (event.key === "Enter" && !event.shiftKey) {
-      if (isButton) return;
-      if (target instanceof HTMLAnchorElement && target.classList.contains("persea-agent-row__main")) {
-        return; // Allow native anchor activation.
-      }
+      if (isButton || isPrimaryRowLink) return;
+      if (!isSearch) return;
       const entry = this.resolveTargetNavEntry(true);
       if (!entry) return;
       event.preventDefault();

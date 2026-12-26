@@ -5253,5 +5253,233 @@ window.__runNotesRaceSuite = async () => {
     drawer.dispose();
   }, passed, failures);
 
+  // Finding #5A: Send destination resolves from the currently focused pane each time
+  // Send opens, retaining deliberate user overrides only within that Send session.
+  await runCase("v01119_send_menu_tracks_focused_pane_and_scopes_override", async () => {
+    let focusedTarget = "pane-a";
+    const inserted: Array<{ targetId: string | undefined; text: string }> = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [{ name: "a.md", path: "/notes/local/a.md", derived_title: "A", display_title: "A", size: 5, mtime_ms: Date.now() }] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("a.md", "hello", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        return jsonResp(200, makeDoc("a.md", String(init?.body ?? ""), "2".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({
+      realms: ["local"],
+      fetch: fetcher,
+      idleSaveMs: 60_000,
+      maxWaitSaveMs: 60_000,
+      composerBridge: {
+        listTargets: () => [
+          { id: "pane-a", label: "Pane A", realm: "local" },
+          { id: "pane-b", label: "Pane B", realm: "local" },
+        ],
+        getDefaultTargetId: () => focusedTarget,
+        insertIntoComposer: (text, targetId) => {
+          inserted.push({ targetId, text });
+          return "staged_durable";
+        },
+      },
+    });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+
+    const sendBtn = drawer.element.querySelector<HTMLButtonElement>(".persea-notes__send")!;
+    const pressedTarget = (): string => {
+      const btn = drawer.element.querySelector<HTMLButtonElement>('.persea-notes__send-popover button[aria-pressed="true"]');
+      return btn?.dataset.menuKey ?? "";
+    };
+
+    // Open Send while pane-a is active -> defaults to pane-a; dismiss without overriding.
+    sendBtn.click();
+    await tick(10);
+    assert(pressedTarget() === "target:pane-a", `expected initial default target:pane-a, got ${pressedTarget()}`);
+    sendBtn.click(); // dismiss
+    await tick(10);
+
+    // Focus pane-b and reopen Send -> MUST follow focused pane-b (not stale pane-a!).
+    focusedTarget = "pane-b";
+    sendBtn.click();
+    await tick(10);
+    assert(pressedTarget() === "target:pane-b", `expected reopened default target:pane-b, got ${pressedTarget()}`);
+
+    // Deliberately override to pane-a within this Send session -> Insert text lands in pane-a.
+    drawer.element.querySelector<HTMLButtonElement>('.persea-notes__send-popover button[data-menu-key="target:pane-a"]')!.click();
+    await tick(10);
+    assert(pressedTarget() === "target:pane-a", `expected deliberate override target:pane-a, got ${pressedTarget()}`);
+    const insertTextBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__send-popover button"))
+      .find((b) => b.textContent === "Insert text into Composer")!;
+    insertTextBtn.click();
+    await tick(20);
+    assert(inserted.length === 1 && inserted[0]!.targetId === "pane-a", `override insert went to wrong pane: ${JSON.stringify(inserted)}`);
+
+    // Reopen Send while pane-b is still focused -> override was scoped to prior session, so defaults back to pane-b.
+    sendBtn.click();
+    await tick(10);
+    assert(pressedTarget() === "target:pane-b", `expected fresh session default target:pane-b, got ${pressedTarget()}`);
+    drawer.dispose();
+  }, passed, failures);
+
+  // Finding #5B: Target destination ID is captured synchronously BEFORE awaiting a delayed note save.
+  await runCase("v01119_send_path_captures_target_before_delayed_save", async () => {
+    let focusedTarget = "pane-a";
+    const putGate = defer<void>();
+    const inserted: Array<{ targetId: string | undefined; text: string }> = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [{ name: "race.md", path: "/notes/local/race.md", derived_title: "Race", display_title: "Race", size: 4, mtime_ms: Date.now() }] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("race.md", "base", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        await putGate.promise;
+        return jsonResp(200, makeDoc("race.md", String(init?.body ?? ""), "2".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({
+      realms: ["local"],
+      fetch: fetcher,
+      idleSaveMs: 60_000,
+      maxWaitSaveMs: 60_000,
+      composerBridge: {
+        listTargets: () => [
+          { id: "pane-a", label: "Pane A", realm: "local" },
+          { id: "pane-b", label: "Pane B", realm: "local" },
+        ],
+        getDefaultTargetId: () => focusedTarget,
+        insertIntoComposer: (text, targetId) => {
+          inserted.push({ targetId, text });
+          return "staged_durable";
+        },
+      },
+    });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "dirty text requiring save");
+
+    const sendBtn = drawer.element.querySelector<HTMLButtonElement>(".persea-notes__send")!;
+    sendBtn.click();
+    await tick(10);
+    const insertPathBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__send-popover button"))
+      .find((b) => b.textContent === "Insert path into Composer")!;
+    insertPathBtn.click();
+    await tick(20);
+
+    // While save is still in flight, focus pane-b AND reopen Send selecting pane-b!
+    focusedTarget = "pane-b";
+    sendBtn.click();
+    await tick(10);
+    drawer.element.querySelector<HTMLButtonElement>('.persea-notes__send-popover button[data-menu-key="target:pane-b"]')!.click();
+    await tick(10);
+
+    putGate.resolve();
+    await tick(40);
+    assert(
+      inserted.length === 1 && inserted[0]!.targetId === "pane-a" && inserted[0]!.text.endsWith("/race.md"),
+      `delayed save inserted into wrong pane after selection changed: ${JSON.stringify(inserted)}`,
+    );
+    drawer.dispose();
+  }, passed, failures);
+
+  // P1 #4 (Finding #5C): If the selected destination sleeps or disappears while Send
+  // is open, Notes MUST reject with an unavailable toast instead of silently falling
+  // back to another live terminal!
+  await runCase("v01119_send_rejects_if_selected_target_sleeps_while_open", async () => {
+    let availableTargets = [
+      { id: "pane-a", label: "Pane A", realm: "local" },
+      { id: "pane-b", label: "Pane B", realm: "local" },
+    ];
+    let focusedTarget = "pane-a";
+    const inserted: Array<{ targetId: string | undefined; text: string }> = [];
+    const toasts: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [{ name: "sleep.md", path: "/notes/local/sleep.md", derived_title: "Sleep", display_title: "Sleep", size: 4, mtime_ms: Date.now() }] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("sleep.md", "note body", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        return jsonResp(200, makeDoc("sleep.md", String(init?.body ?? ""), "2".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({
+      realms: ["local"],
+      fetch: fetcher,
+      idleSaveMs: 60_000,
+      maxWaitSaveMs: 60_000,
+      onToast: (msg) => { toasts.push(msg); },
+      composerBridge: {
+        listTargets: () => availableTargets,
+        getDefaultTargetId: () => focusedTarget,
+        insertIntoComposer: (text, targetId) => {
+          inserted.push({ targetId, text });
+          return "staged_durable";
+        },
+      },
+    });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+
+    const sendBtn = drawer.element.querySelector<HTMLButtonElement>(".persea-notes__send")!;
+
+    // Case A: Insert path — pane-a is selected when Send opens, then pane-a sleeps before click.
+    sendBtn.click();
+    await tick(10);
+    availableTargets = [{ id: "pane-b", label: "Pane B", realm: "local" }];
+    focusedTarget = "pane-b";
+    const insertPathBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__send-popover button"))
+      .find((b) => b.textContent === "Insert path into Composer")!;
+    insertPathBtn.click();
+    await tick(30);
+    assert(inserted.length === 0, `must NOT fall back to pane-b when pane-a slept (path): ${JSON.stringify(inserted)}`);
+    assert(
+      toasts.some((t) => /unavailable|changed/i.test(t)),
+      `expected unavailable toast when pane-a slept (path), got ${JSON.stringify(toasts)}`,
+    );
+
+    // Case B: Insert text — restore both panes, explicitly select pane-a, then pane-a sleeps before click.
+    availableTargets = [
+      { id: "pane-a", label: "Pane A", realm: "local" },
+      { id: "pane-b", label: "Pane B", realm: "local" },
+    ];
+    focusedTarget = "pane-b";
+    toasts.length = 0;
+    sendBtn.click();
+    await tick(10);
+    drawer.element.querySelector<HTMLButtonElement>('.persea-notes__send-popover button[data-menu-key="target:pane-a"]')!.click();
+    await tick(10);
+    availableTargets = [{ id: "pane-b", label: "Pane B", realm: "local" }];
+    const insertTextBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__send-popover button"))
+      .find((b) => b.textContent === "Insert text into Composer")!;
+    insertTextBtn.click();
+    await tick(20);
+    assert(inserted.length === 0, `must NOT fall back to pane-b when pane-a slept (text): ${JSON.stringify(inserted)}`);
+    assert(
+      toasts.some((t) => /unavailable|changed/i.test(t)),
+      `expected unavailable toast when pane-a slept (text), got ${JSON.stringify(toasts)}`,
+    );
+    drawer.dispose();
+  }, passed, failures);
+
   return Object.freeze({ passed, failures });
 };

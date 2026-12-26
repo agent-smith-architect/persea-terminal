@@ -435,6 +435,12 @@ function sanitizeSuggestedSessionName(raw: string): string {
   return raw.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/-+$/, "").slice(0, 32);
 }
 
+export function stagedPastAgentToast(coarsePointer: boolean): string {
+  return coarsePointer
+    ? "Command staged. Review, tap Insert, then press Enter."
+    : "Command staged. Review, then Shift-click Insert to run, or Insert and press Enter.";
+}
+
 export function suggestSessionName(
   shell: EphemeralShellSummary | undefined,
   visibleAgent: SessionAgentOccupant | null = shell?.agent ?? null,
@@ -1762,7 +1768,7 @@ export class QuickShellDrawer {
     };
 
     if (req.mode === "based_on_past" && pastCommand) {
-      return stageFallback(pastCommand, `Staged ${cmdWord} in Composer — review and press Insert to run.`);
+      return stageFallback(pastCommand, stagedPastAgentToast(this.isCoarsePointer()));
     }
 
     if (req.mode === "based_on_live") {

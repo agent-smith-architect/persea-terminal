@@ -573,6 +573,62 @@ async function runWorkspaceAgentsGate(browser) {
       await composerTa.fill("");
     }
 
+    // 6y. Finding #4 regression: Clearing a composer draft (and restoring a cleared
+    //     draft) MUST NOT block subsequent agent reference insertions or falsely
+    //     report "Target pane changed".
+    {
+      const cell = page.locator('.ws-cell[data-ws-designated="true"]');
+      const composerTa = cell.locator(".attachment-page__composer-textarea");
+      const clearBtn = cell.locator(".attachment-page__composer-clear");
+      const restoreBtn = cell.locator(".attachment-page__composer-restore");
+      await composerTa.fill("old prompt to clear");
+      await clearBtn.waitFor({ state: "visible" });
+      await clearBtn.click();
+      await restoreBtn.waitFor({ state: "visible" });
+      await composerTa.fill("fresh prompt");
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await menu.locator(".persea-agent-row", { hasText: "API Lead" }).locator('button[data-ref-action="insert"]').click();
+      await menu.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => {
+        const val = document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "";
+        return val.startsWith("fresh prompt ") && val.includes("ag_k7v2aaab");
+      }, undefined, { timeout: 5000 });
+
+      // Explicit Restore consumes recovery state so subsequent reference insertion succeeds!
+      await clearBtn.click();
+      await restoreBtn.waitFor({ state: "visible" });
+      await restoreBtn.click();
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").startsWith("fresh prompt "));
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await menu.locator(".persea-agent-row", { hasText: "Auth Reviewer" }).locator('button[data-ref-action="insert"]').click();
+      await menu.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaac"), undefined, { timeout: 5000 });
+      await clearBtn.click();
+    }
+
+    // 6x. Finding #2 regression: ArrowDown + Tab to another agent's Edit button + Enter
+    //     MUST activate Edit (native button activation), NOT switch to that agent's terminal!
+    {
+      const designatedBefore = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession || "");
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await page.keyboard.press("ArrowDown"); // row 1 (API Lead / s1)
+      const authEditBtn = menu.locator(".persea-agent-row", { hasText: "Auth Reviewer" }).locator('button[data-ref-action="edit"]');
+      await authEditBtn.focus();
+      await page.keyboard.press("Enter");
+      const inlineFormForAuth = menu.locator("form.persea-agent-edit");
+      await inlineFormForAuth.waitFor({ state: "visible", timeout: 4000 });
+      assert.equal(await menu.isVisible(), true, "Enter on focused Edit button must keep Agents menu open and show editor");
+      const designatedAfter = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession || "");
+      assert.equal(designatedAfter, designatedBefore, "Enter on focused Edit button must NEVER switch active terminal pane");
+      await page.keyboard.press("Escape"); // close inline editor
+      await inlineFormForAuth.waitFor({ state: "hidden" });
+      await page.keyboard.press("Escape"); // close Agents menu
+      await menu.waitFor({ state: "hidden" });
+    }
+
     // 6a. Agents button visibly shows amber attention count ("1") for s3 needing attention.
     const attnBadge = await page.evaluate(() => {
       const el = document.querySelector(".ws-workspace-agents .persea-tool__count");
@@ -2270,19 +2326,38 @@ async function runEphemeralAgentLaunchGate(browser) {
           history_truncated: false,
           commands: { describe: "persea-terminal agent describe ag_chld2345 --json" },
         },
+        {
+          handle: "ag_past2345",
+          realm: "local",
+          provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+          agent_id: "11111111-2222-3333-4444-555555555503",
+          alias: "Past Builder",
+          status: "past",
+          first_seen_at: nowSec - 600,
+          last_active_at: nowSec - 40,
+          ended_at: nowSec - 30,
+          revision: "1",
+          launch_cwd: "/srv/past-repo",
+          terminals: [{ realm: "local", server: "private", name: "old-s9", visits: 1, first_seen_at: nowSec - 600, last_seen_at: nowSec - 40, alive: false }],
+          workspaces: [],
+          current_workspaces: [],
+          visit_count: 1,
+          history_truncated: false,
+          commands: { describe: "persea-terminal agent describe ag_past2345 --json" },
+        },
       ];
       if (url.searchParams.get("lineage") === "1") {
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ items: items.slice(1), standalone_count: 1, counts: { live: 3, past: 0, unknown: 0 } }),
+          body: JSON.stringify({ items: items.slice(1, 3), standalone_count: 1, counts: { live: 3, past: 1, unknown: 0 } }),
         });
         return;
       }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ items, counts: { live: 3, past: 0, unknown: 0 } }),
+        body: JSON.stringify({ items, counts: { live: 3, past: 1, unknown: 0 } }),
       });
     });
 
@@ -2466,6 +2541,74 @@ async function runEphemeralAgentLaunchGate(browser) {
     }, undefined, { timeout: 6000 });
     const tabText = await page.locator('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab-label').textContent();
     assert.equal(tabText, "Quick Claude", "Discover-only refresh must populate and preserve Quick Shell agent alias on tab");
+
+    // 6. P2 #9 (Finding #10): Launch based_on_past from Dashboard overlay -> verify ACTUALLY
+    //    RENDERED Quick Shell toast matches real Insert behavior, plain Insert delivers WITHOUT
+    //    trailing Enter (\r), and Shift-click Insert delivers WITH trailing Enter (\r)!
+    await page.locator(".persea-quick-shell__btn--minimize").click();
+    await page.waitForFunction(() => document.querySelector(".persea-quick-shell")?.dataset.open !== "true");
+    await page.locator(".ws-workspace-dashboard").click();
+    await page.locator(".ws-dashboard-overlay #dashboard-agents:not([hidden])").waitFor({ state: "visible" });
+    await page.locator('.ws-dashboard-overlay #dashboard-agents .dashboard-segmented button[data-status-mode="past"]').click();
+    const pastCard = page.locator('.ws-dashboard-overlay #dashboard-agents .agent-card[data-agent-handle="ag_past2345"]');
+    await pastCard.waitFor({ state: "visible" });
+    await pastCard.locator(".agent-card__disclosure").click();
+    const pastLaunchBtn = pastCard.locator('button[data-based-on-provider="claude"]');
+    await pastLaunchBtn.waitFor({ state: "visible" });
+    nextCreateMode = "default";
+    await pastLaunchBtn.click();
+    await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible" });
+    await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 4);
+    const activeQsPane = page.locator(".persea-quick-shell__pane:not([hidden])");
+    const toastEl = activeQsPane.locator(".persea-unified-toast");
+    await toastEl.waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(
+      (await toastEl.textContent() || "").trim(),
+      "Command staged. Review, then Shift-click Insert to run, or Insert and press Enter.",
+      "Rendered Quick Shell staged-command toast must accurately describe Shift-click Insert vs Insert + Enter",
+    );
+    const qsComposerTa = activeQsPane.locator(".attachment-page__composer-textarea");
+    const qsSendBtn = activeQsPane.locator(".attachment-page__composer-send");
+    const stagedPastCmd = (await qsComposerTa.inputValue()).trim();
+    assert.equal(stagedPastCmd, "cd -- '/srv/past-repo' && ccdsk", `unexpected staged past command: ${JSON.stringify(stagedPastCmd)}`);
+    await page.waitForFunction(() => {
+      const btn = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-send");
+      return Boolean(btn && !btn.disabled);
+    }, undefined, { timeout: 6000 });
+
+    const allInputs = (st) => (st.attachments || []).flatMap((a) => Array.isArray(a.inputs) ? a.inputs : []);
+    const inputsBeforePlain = allInputs(await snap()).length;
+    // Plain Insert (no Shift): delivers command WITHOUT trailing \r!
+    await qsSendBtn.click();
+    let plainDelivered = "";
+    const plainDeadline = Date.now() + 5000;
+    while (Date.now() < plainDeadline) {
+      const inputs = allInputs(await snap()).slice(inputsBeforePlain);
+      if (inputs.length > 0) { plainDelivered = inputs.join(""); break; }
+      await page.waitForTimeout(40);
+    }
+    assert.ok(plainDelivered.includes("cd -- '/srv/past-repo' && ccdsk"), `plain Insert must deliver staged command, got ${JSON.stringify(plainDelivered)}`);
+    assert.equal(plainDelivered.endsWith("\r"), false, `plain Insert must NOT append trailing Enter (\\r), got ${JSON.stringify(plainDelivered)}`);
+
+    // Shift-click Insert: delivers command WITH trailing \r!
+    await activeQsPane.locator(".persea-unified-composer-toggle").click();
+    await qsComposerTa.waitFor({ state: "visible" });
+    await qsComposerTa.fill("cd -- '/srv/past-repo' && ccdsk");
+    await page.waitForFunction(() => {
+      const btn = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-send");
+      return Boolean(btn && !btn.disabled);
+    }, undefined, { timeout: 5000 });
+    const inputsBeforeShift = allInputs(await snap()).length;
+    await qsSendBtn.click({ modifiers: ["Shift"] });
+    let shiftDelivered = "";
+    const shiftDeadline = Date.now() + 5000;
+    while (Date.now() < shiftDeadline) {
+      const inputs = allInputs(await snap()).slice(inputsBeforeShift);
+      if (inputs.length > 0) { shiftDelivered = inputs.join(""); break; }
+      await page.waitForTimeout(40);
+    }
+    assert.ok(shiftDelivered.includes("cd -- '/srv/past-repo' && ccdsk"), `Shift-click Insert must deliver staged command, got ${JSON.stringify(shiftDelivered)}`);
+    assert.equal(shiftDelivered.endsWith("\r"), true, `Shift-click Insert MUST append trailing Enter (\\r), got ${JSON.stringify(shiftDelivered)}`);
 
     await ctx.close();
   } finally {
