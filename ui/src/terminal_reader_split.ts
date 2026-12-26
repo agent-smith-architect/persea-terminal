@@ -3,7 +3,7 @@ import { CallFoldTracker, type CallFold, type FoldProjection } from "./terminal_
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
 import { resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
-import { extractNormalBufferRangeRichCopy, extractNormalBufferRangeText, type RichCopyPayload } from "./terminal_rich_copy";
+import { extractNormalBufferLinkText, extractNormalBufferRangeRichCopy, extractNormalBufferRangeText, type RichCopyPayload } from "./terminal_rich_copy";
 import { createXtermGridProbe } from "./terminal_typography";
 import { bindTapActivation } from "./tap_activation";
 
@@ -36,6 +36,7 @@ export type TerminalReaderSplitOptions = Readonly<{
   interactionGeneration: () => number;
   isClosed: () => boolean;
   getSyncState: () => ReaderSplitSyncState | undefined;
+  getZoom: () => number;
   syncEviction: () => void;
   onVisibilityChanged: (open: boolean, detail?: Readonly<{ ownedFocus: boolean }>) => void;
   onOrientationChanged?: () => void;
@@ -1258,39 +1259,23 @@ export class TerminalReaderSplit {
   }
 
   private syncCopyButton(): void {
-    const hasSel = this.hasSelection();
-    let url = "";
-    let label = "";
-    let copyText = "";
-    let kind: "url" | "file" = "url";
-    let file: FileLinkTarget | undefined;
-    let relative: true | undefined;
-    let home: true | undefined;
-    let relativeText: string | undefined;
-    if (hasSel) {
-      const payload = this.extractSelectionRichCopy();
-      if (payload) {
-        const resolved = resolveSingleSelectedLink(payload.plain, this.options.getLinkResolveOptions?.());
-        if (resolved) {
-          url = resolved.url;
-          label = resolved.raw;
-          copyText = resolved.copyText;
-          kind = resolved.kind;
-          file = resolved.file;
-          relative = resolved.relative;
-          home = resolved.home;
-          relativeText = resolved.relativeText;
-        }
-      }
-    }
+    const range = this.currentBufferRange();
+    const hasSel = range !== undefined;
+    const text = range && this.lastSyncState && this.openState && !this.options.isClosed()
+      ? extractNormalBufferLinkText(this.lastSyncState.terminal, range)
+      : undefined;
+    const resolved = text ? resolveSingleSelectedLink(text, this.options.getLinkResolveOptions?.()) : undefined;
+    const url = resolved?.url ?? "";
+    const label = resolved?.raw ?? "";
+    const kind = resolved?.kind ?? "url";
     this.selectedLinkUrl = url;
     this.selectedLinkRaw = label;
-    this.selectedLinkCopyText = copyText;
+    this.selectedLinkCopyText = resolved?.copyText ?? "";
     this.selectedLinkKind = kind;
-    this.selectedLinkFile = file;
-    this.selectedLinkRelative = relative;
-    this.selectedLinkHome = home;
-    this.selectedLinkRelativeText = relativeText;
+    this.selectedLinkFile = resolved?.file;
+    this.selectedLinkRelative = resolved?.relative;
+    this.selectedLinkHome = resolved?.home;
+    this.selectedLinkRelativeText = resolved?.relativeText;
     const hadSelection = this.barEl.dataset.hasSelection === "true";
     this.barEl.dataset.hasSelection = hasSel ? "true" : "false";
     const nextOpenLinkHidden = url === "";
@@ -1339,20 +1324,12 @@ export class TerminalReaderSplit {
    */
   linkCellAtClientPoint(clientX: number, clientY: number, zoom = 1): Readonly<{ row: number; col: number }> | undefined {
     if (!this.openState || this.options.isClosed()) return undefined;
-    const state = this.lastSyncState;
-    if (!state || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) return undefined;
     if (this.isCompactActive() && typeof document !== "undefined") {
       const hitEl = document.elementFromPoint(clientX, clientY);
       if (hitEl instanceof Element && hitEl.closest(".persea-unified-reader__fold-chip")) {
         return undefined;
       }
     }
-    const total = state.terminal.buffer.normal.length;
-    const cols = state.terminal.cols;
-    if (total <= 0 || cols <= 0) return undefined;
-    const proj = this.projection;
-    const visibleTotal = proj ? proj.visibleCount : total;
-    if (visibleTotal <= 0) return undefined;
     const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
     const scrollerRect = this.scroller.getBoundingClientRect();
     const visibleRight = scrollerRect.left + this.scroller.clientWidth * z;
@@ -1360,20 +1337,7 @@ export class TerminalReaderSplit {
     if (clientX < scrollerRect.left || clientX >= visibleRight || clientY < scrollerRect.top || clientY >= visibleBottom) {
       return undefined;
     }
-    const rect = this.backdrop.element.getBoundingClientRect();
-    const style = getComputedStyle(this.backdrop.element);
-    const padLeft = Number.parseFloat(style.paddingLeft);
-    const padX = Number.isFinite(padLeft) ? padLeft : READER_PAD_X_FALLBACK;
-    const leftEdge = rect.left + padX * z;
-    const relY = (clientY - rect.top) / z;
-    const relX = (clientX - leftEdge) / z;
-    if (relY < 0 || relX < 0) return undefined;
-    const visRow = Math.floor(relY / this.lastCellHeight);
-    const col = Math.floor(relX / this.lastCellWidth);
-    if (visRow < 0 || visRow >= visibleTotal || col < 0 || col >= cols) return undefined;
-    const row = proj ? proj.sourceRow(visRow) : visRow;
-    if (row < 0 || row >= total) return undefined;
-    return Object.freeze({ row, col });
+    return this.cellAtClientPoint(clientX, clientY, "link", z);
   }
 
   linkAnchorRect(segments: readonly LinkSegment[], zoom = 1): LinkAnchorRect | undefined {
@@ -1428,7 +1392,9 @@ export class TerminalReaderSplit {
     return { start: { x: startX, y: startY }, end: { x: endX, y: endY } };
   }
 
-  private cellAtClientPoint(clientX: number, clientY: number, mode: "cell" | "boundary"): Readonly<{ row: number; col: number }> | undefined {
+  private cellAtClientPoint(
+    clientX: number, clientY: number, mode: "cell" | "boundary" | "link", zoom = this.options.getZoom(),
+  ): Readonly<{ row: number; col: number }> | undefined {
     const state = this.lastSyncState;
     if (!state || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) return undefined;
     const total = state.terminal.buffer.normal.length;
@@ -1437,18 +1403,24 @@ export class TerminalReaderSplit {
     const proj = this.projection;
     const visibleTotal = proj ? proj.visibleCount : total;
     if (visibleTotal <= 0) return undefined;
+    const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
     const rect = this.backdrop.element.getBoundingClientRect();
     const style = getComputedStyle(this.backdrop.element);
     const padLeft = Number.parseFloat(style.paddingLeft);
-    const leftEdge = rect.left + (Number.isFinite(padLeft) ? padLeft : READER_PAD_X_FALLBACK);
-    const relY = clientY - rect.top;
-    const relX = clientX - leftEdge;
-    const visRow = Math.max(0, Math.min(visibleTotal - 1, Math.floor(relY / this.lastCellHeight)));
-    const row = Math.max(0, Math.min(total - 1, proj ? proj.sourceRow(visRow) : visRow));
+    const leftEdge = rect.left + (Number.isFinite(padLeft) ? padLeft : READER_PAD_X_FALLBACK) * z;
+    const relY = (clientY - rect.top) / z;
+    const relX = (clientX - leftEdge) / z;
+    const rawRow = Math.floor(relY / this.lastCellHeight);
     const rawCol = mode === "boundary"
       ? Math.round(relX / this.lastCellWidth)
       : Math.floor(relX / this.lastCellWidth);
     const maxCol = mode === "boundary" ? cols : cols - 1;
+    // Drags clamp outside the text. A link hit must actually land on a cell.
+    if (mode === "link" && (rawRow < 0 || rawRow >= visibleTotal || rawCol < 0 || rawCol > maxCol)) return undefined;
+    const visRow = Math.max(0, Math.min(visibleTotal - 1, rawRow));
+    const sourceRow = proj ? proj.sourceRow(visRow) : visRow;
+    if (mode === "link" && (sourceRow < 0 || sourceRow >= total)) return undefined;
+    const row = Math.max(0, Math.min(total - 1, sourceRow));
     const col = Math.max(0, Math.min(maxCol, rawCol));
     return { row, col };
   }

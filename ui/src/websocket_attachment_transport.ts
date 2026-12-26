@@ -840,7 +840,8 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       this.syncHideSubscription();
     }
     closeSocket(socket, protocolFaultReasons.has(reason) ? CLOSE_CLIENT_PROTOCOL_FAULT : CLOSE_CLIENT_FAULT, reason);
-    if (retryable) {
+    // The sink can synchronously detach a warm pane in notifyClosed.
+    if (retryable && !this.retryDisabled) {
       this.beginLossEpisode();
       if (this.shouldDeferWhileHidden()) {
         this.setDeferReconnectUntilVisible(true);

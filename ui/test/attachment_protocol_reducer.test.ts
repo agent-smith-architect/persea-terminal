@@ -3359,6 +3359,35 @@ test("visible_liveness_expiry_staggers_non_designated_siblings", async () => {
   for (const t of transports) t.detach("destroyed");
 });
 
+test("hidden_socket_error_does_not_resubscribe_after_sink_detaches", () => {
+  const socket = new TransportFakeSocket(0);
+  const reconnect = new FakeReconnectClock();
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => socket as unknown as AttachmentWebSocket,
+    ["persea-terminal.v3", "persea-handle.initial"],
+    async () => { throw new Error("detached pane must not reconnect"); },
+    () => 0.5,
+    reconnect.runtime,
+    new FakeLivenessClock().runtime,
+  );
+  transport.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    transportClosed: () => transport.detach(),
+  });
+  const generation = transport.connect();
+  socket.readyState = 1;
+  socket.emit("open", {});
+  transport.connectionCommitted(generation);
+  transport.connectionCaughtUp(generation);
+  reconnect.hide();
+  socket.emit("error", {});
+  equal(transport.recoveryActive(), false, "sink suspended the pane");
+  equal(reconnect.wakeSubscribers(), 0, "no wake listener after synchronous detach");
+  equal(reconnect.pending(), 0, "no pending retry");
+});
+
 test("hidden_transient_retries_defer_and_preserve_fast_budget", async () => {
   // 1. Both transport_error and abnormal close (1006) while hidden must perform
   //    zero endpoint mints while suspended and retain the full fast-retry budget.

@@ -2,6 +2,7 @@ import {
   escapeHtml,
   extractFrozenRangeRichCopy,
   extractLiveSelectionRichCopy,
+  extractNormalBufferLinkText,
   extractNormalBufferRangeRichCopy,
   extractNormalBufferRangeText,
   renderStyledRowsToHtml,
@@ -9,7 +10,8 @@ import {
   sanitizeCssColor,
   sanitizeCssFontFamily,
 } from "../src/terminal_rich_copy";
-import type { Terminal } from "@xterm/xterm";
+import type { IBufferCell, IBufferLine, Terminal } from "@xterm/xterm";
+import { extractBufferLineRuns } from "../src/terminal_history_backdrop";
 import type { FrozenTerminalSnapshot } from "../src/frozen_terminal_snapshot";
 
 function assertOk(value: unknown, message = "Expected truthy value"): asserts value {
@@ -169,6 +171,38 @@ function fakeCell(ch: string, fgRgb?: number) {
     isOverline: () => false,
   };
 }
+// A plain run can skip color resolution, but wide leads, continuation cells
+// and styled cells must retain their exact boxes, text and attributes.
+{
+  const scratch = {} as IBufferCell;
+  const cell = (text: string, width = 1) => ({
+    ...fakeCell(text), getWidth: () => width, isInverse: () => 0, isAttributeDefault: () => true,
+  });
+  const cells = [
+    { ...cell("a"), isFgRGB: () => { throw new Error("resolved a plain cell's color"); } },
+    cell(""), cell("é"), cell("e\u0301"), cell("界", 2), cell("", 0), cell("\u0301", 0),
+    { ...cell("X"), isAttributeDefault: () => false, isBold: () => 1, isFgRGB: () => true, getFgColor: () => 0xff5555 },
+    { ...cell("Y"), isAttributeDefault: () => false, isInvisible: () => 1 },
+    cell("z"),
+  ];
+  const line = {
+    getCell(col: number, target?: IBufferCell) {
+      assertEqual(target, scratch, "history extraction must reuse its scratch cell");
+      return cells[col];
+    },
+  } as unknown as IBufferLine;
+  const runs = extractBufferLineRuns(line, cells.length, {}, true, scratch);
+  const plain = { fgKey: "" };
+  assertEqual(JSON.stringify(runs), JSON.stringify([
+    { text: "a ée\u0301", style: plain },
+    { text: "界\u0301", style: plain, cellSpan: 2 },
+    { text: "X", style: { foreground: "#ff5555", fgKey: `r:${0xff5555}`, bold: true } },
+    { text: "Y", style: { fgKey: "", invisible: true } },
+    { text: "z", style: plain },
+  ]));
+  assertOk(runs.every((run) => Object.isFrozen(run) && Object.isFrozen(run.style)));
+}
+
 function fakeLine(text: string, fgRgb?: number, isWrapped = false) {
   return {
     isWrapped,
@@ -195,6 +229,39 @@ assertOk(rectRich.html.includes("font-family:Menlo, Consolas, DejaVu Sans Mono, 
 assertOk(rectRich.html.includes("#22cc66") && rectRich.html.includes("#6699ff") && rectRich.html.includes("#ff5555"));
 const rectBody = rectRich.html.replace(/^<pre[^>]*>|<\/pre>$/g, "");
 assertOk(!rectBody.includes("first") && !rectBody.includes("other") && !rectBody.includes("third") && !rectBody.includes("A") && !rectBody.includes("B") && !rectBody.includes("C"), "rectangular rich HTML disclosed unselected adjacent characters");
+
+// Long soft-wrapped URL (>16 physical rows, 0 hard breaks) must resolve in Reader
+// just like the live terminal, while >16 hard breaks still bail out early.
+{
+  const cols = 40;
+  const longUrl = `https://auth.example.com/oauth?token=${"a".repeat(960)}`;
+  const wrappedLines: Array<ReturnType<typeof fakeLine>> = [];
+  for (let off = 0; off < longUrl.length; off += cols) {
+    wrappedLines.push(fakeLine(longUrl.slice(off, off + cols), undefined, off > 0));
+  }
+  assertOk(wrappedLines.length > 17, "soft-wrapped URL fixture must exceed 17 physical rows");
+  const lastLen = longUrl.length - (wrappedLines.length - 1) * cols;
+  const softTerm = {
+    cols,
+    buffer: { normal: { getNullCell: () => undefined, getLine: (row: number) => wrappedLines[row] } },
+  } as unknown as Terminal;
+  const resolvedLong = extractNormalBufferLinkText(softTerm, {
+    start: { x: 0, y: 0 },
+    end: { x: lastLen, y: wrappedLines.length - 1 },
+  });
+  assertEqual(resolvedLong, longUrl, "long soft-wrapped URL must not be dropped by physical row count");
+
+  const hardLines = Array.from({ length: 19 }, (_, i) => fakeLine(`row${i}`, undefined, false));
+  const hardTerm = {
+    cols,
+    buffer: { normal: { getNullCell: () => undefined, getLine: (row: number) => hardLines[row] } },
+  } as unknown as Terminal;
+  const rejectedHard = extractNormalBufferLinkText(hardTerm, {
+    start: { x: 0, y: 0 },
+    end: { x: 4, y: hardLines.length - 1 },
+  });
+  assertEqual(rejectedHard, undefined, "more than 16 hard breaks must bail out early");
+}
 
 const mismatchTerminal = {
   ...rectTerminal,

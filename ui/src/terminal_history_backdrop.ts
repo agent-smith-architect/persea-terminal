@@ -1,4 +1,4 @@
-import type { IBuffer, IBufferLine, IBufferRange } from "@xterm/xterm";
+import type { IBuffer, IBufferCell, IBufferLine, IBufferRange } from "@xterm/xterm";
 import type { FoldProjection } from "./terminal_call_folds";
 import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
 import type { LinkSegment } from "./terminal_links";
@@ -17,6 +17,8 @@ const DEFAULT_FG = "#f3f4f6";
 const DEFAULT_BG = "#111318";
 const OVERSCAN_ROWS = 6;
 const MAX_POOLED_ROWS = 128;
+const PLAIN_STYLE: FrozenTerminalCellStyle = Object.freeze({ fgKey: "" });
+const EMPTY_STYLE: FrozenTerminalCellStyle = Object.freeze({});
 
 export function dimForegroundColor(foreground: string | undefined, defaultForeground: string): string {
   const base = foreground ?? (defaultForeground || DEFAULT_FG);
@@ -28,51 +30,35 @@ export function extractBufferLineRuns(
   cols: number,
   theme: Readonly<Record<string, string | undefined>>,
   drawBoldBright: boolean,
+  scratch?: IBufferCell,
 ): readonly HistoryCellRun[] {
   if (!line || cols <= 0) return [];
   const runs: HistoryCellRun[] = [];
-  let lastLeadIndex = -1;
+  // Freeze only finished runs. A zero-width continuation can still extend
+  // the current glyph, including one in a wide cell box.
+  let run: { text: string; style: FrozenTerminalCellStyle; cellSpan?: number } | undefined;
   for (let column = 0; column < cols; column += 1) {
-    const cell = line.getCell(column);
-    if (!cell) {
-      const emptyStyle: FrozenTerminalCellStyle = Object.freeze({});
-      const previous = runs.at(-1);
-      if (previous && previous.cellSpan === undefined && frozenStyleKey(previous.style) === frozenStyleKey(emptyStyle)) {
-        runs[runs.length - 1] = Object.freeze({ text: previous.text + " ", style: previous.style });
-      } else {
-        runs.push(Object.freeze({ text: " ", style: emptyStyle }));
-      }
-      lastLeadIndex = runs.length - 1;
-      continue;
-    }
-    const width = cell.getWidth();
+    const cell = line.getCell(column, scratch);
+    const width = cell?.getWidth() ?? 1;
+    const chars = cell?.getChars() ?? "";
     if (width === 0) {
-      const combining = cell.getChars();
-      if (combining && lastLeadIndex >= 0 && lastLeadIndex < runs.length) {
-        const lead = runs[lastLeadIndex]!;
-        runs[lastLeadIndex] = Object.freeze({
-          text: lead.text + combining,
-          style: lead.style,
-          ...(lead.cellSpan !== undefined ? { cellSpan: lead.cellSpan } : {}),
-        });
-      }
+      if (run && chars) run.text += chars;
       continue;
     }
-    const chars = cell.getChars() || " ";
-    const style = extractCellStyle(cell, theme, drawBoldBright);
-    if (width > 1) {
-      runs.push(Object.freeze({ text: chars, style, cellSpan: width }));
-      lastLeadIndex = runs.length - 1;
-      continue;
-    }
-    const previous = runs.at(-1);
-    if (previous && previous.cellSpan === undefined && frozenStyleKey(previous.style) === frozenStyleKey(style)) {
-      runs[runs.length - 1] = Object.freeze({ text: previous.text + chars, style });
+    const text = chars || " ";
+    const style = !cell ? EMPTY_STYLE
+      : width === 1 && text.length === 1 && cell.isAttributeDefault() ? PLAIN_STYLE
+      : extractCellStyle(cell, theme, drawBoldBright);
+    if (width === 1 && run && run.cellSpan === undefined
+      && (run.style === style || frozenStyleKey(run.style) === frozenStyleKey(style))) {
+      run.text += text;
+      if (cell) run.style = style;
     } else {
-      runs.push(Object.freeze({ text: chars, style }));
+      if (run) runs.push(Object.freeze(run));
+      run = width > 1 ? { text, style, cellSpan: width } : { text, style };
     }
-    lastLeadIndex = runs.length - 1;
   }
+  if (run) runs.push(Object.freeze(run));
   return runs;
 }
 
@@ -447,6 +433,10 @@ export class TerminalHistoryBackdrop {
 
     const typography: CellTypography = { fontFamily: params.fontFamily, fontSizePx: params.fontSizePx, cellWidthPx: cellWidth };
     const toAppend = document.createDocumentFragment();
+    let scratch: IBufferCell | undefined;
+    const extractRuns = (row: number) => extractBufferLineRuns(
+      params.buffer.getLine(row), cols, params.theme, params.drawBoldBright, scratch ??= params.buffer.getNullCell(),
+    );
 
     let visibleAbsIds: Set<number> | undefined;
     if (proj) {
@@ -498,7 +488,7 @@ export class TerminalHistoryBackdrop {
         const inLiveRegion = srcRow >= mutableFrom;
         if (!pauseMutable && !mutableContentUnchanged && (crossedIntoHistory || inLiveRegion)) {
           this.mutableRowExtractions += 1;
-          const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+          const runs = extractRuns(srcRow);
           const nextKey = runsContentKey(runs);
           if (existing.contentKey !== nextKey) {
             renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
@@ -525,7 +515,7 @@ export class TerminalHistoryBackdrop {
       element.style.transform = `translateY(${row * cellHeight}px)`;
       element.style.height = `${cellHeight}px`;
       element.style.lineHeight = `${cellHeight}px`;
-      const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+      const runs = extractRuns(srcRow);
       renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
       const contentKey = srcRow >= mutableFrom ? runsContentKey(runs) : undefined;
       this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });

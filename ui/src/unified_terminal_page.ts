@@ -551,6 +551,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   };
   private projectedRow = -1;
   private projectedBuffer: "normal" | "alternate" = "normal";
+  private projectedBufferVersion = -1;
+  private projectedDevicePixelRatio = 0;
   private applyingProjection = false;
   private presented = true;
   private presentationEpoch = 0;
@@ -2055,6 +2057,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       interactionGeneration: () => this.keyInteractionGeneration,
       isClosed: () => this.closed,
       getSyncState: () => this.readerSplitSyncState(),
+      getZoom: () => this.localZoomFactor(),
       syncEviction: () => this.syncEvictionForInteractiveRead(),
       onVisibilityChanged: (open, detail) => {
         if (!open) this.clearLinkInteractions();
@@ -3475,6 +3478,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private applyTheme(id: (typeof UNIFIED_THEME_IDS)[number]): void {
+    this.projectedBufferVersion = -1;
     const theme = unifiedTheme(id);
     this.activeThemeID = id;
     this.shell.dataset.theme = id;
@@ -3499,6 +3503,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private applyTerminalFont(choice: TerminalFontChoice): void {
     if (choice === this.activeTerminalFont) return;
+    this.projectedBufferVersion = -1;
     this.activeTerminalFont = choice;
     this.shell.dataset.terminalFont = choice;
     this.terminal.options.fontFamily = terminalFontStack(choice);
@@ -3514,6 +3519,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private handleLateTerminalFontLoad(): void {
     if (this.closed) return;
+    this.projectedBufferVersion = -1;
     // Toggle fontFamily through a distinct stack before restoring the active
     // stack so xterm.js clears its internal WidthCache and remeasures loaded
     // primary ("Persea Mono") and lazy fallback ("Persea Mono Math") glyphs
@@ -4722,11 +4728,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return { local: copied, store: "pending" };
   }
 
-  private renderedLetterSpacing(): string {
+  private renderedLetterSpacing(cellWidth = this.cellWidthPixels): string {
     const rowsEl = this.terminal.element?.querySelector<HTMLElement>(".xterm-rows");
     if (!rowsEl) return "normal";
     let spacing = getComputedStyle(rowsEl).letterSpacing || "normal";
-    const cellWidth = this.cellWidthPixels;
     const configured = this.terminal.options.letterSpacing ?? 0;
     if (cellWidth > 0 && hasPoisonedDomLetterSpacing(spacing, cellWidth, configured)) {
       this.needsRendererRefresh = true;
@@ -5774,6 +5779,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resolveWriteDrainWaiters();
     this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
+    this.projectedBufferVersion = -1;
+    this.projectedDevicePixelRatio = 0;
     this.backlogScrollSyncDeferred = false;
     this.syncOutputScrollDeferred = false;
     this.cancelLiveScrollSync();
@@ -5941,6 +5948,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
               return;
             }
             if (bufferTypeAtMode === this.terminal.buffer.active.type) {
+              if (this.deferHiddenLiveScroll(generation)) return;
               const decision = this.liveScrollDecision();
               this.syncNativeScroll(decision.followTail, decision.anchor);
             } else {
@@ -5991,16 +5999,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const flushingSyncFrame = this.syncOutputScrollDeferred;
         this.syncOutputScrollDeferred = false;
         if (bufferTypeAtEnqueue === this.terminal.buffer.active.type) {
-          if (typeof document !== "undefined" && document.hidden) {
-            // Preserve byte parsing and flow ACKs in background tabs while
-            // deferring layout and history-backdrop work to a single rAF that
-            // settles before the first paint when the tab becomes visible.
-            if (this.liveScrollFrame === undefined) {
-              const decision = this.liveScrollDecision();
-              this.scheduleLiveScrollSync(generation, decision.anchor);
-            }
-            return;
-          }
+          if (this.deferHiddenLiveScroll(generation)) return;
           const decision = this.liveScrollDecision();
           const now = typeof performance !== "undefined" ? performance.now() : 0;
           if (this.writesInFlight === 0 && (flushingSyncFrame || now - this.lastLiveSyncAt >= 16)) {
@@ -6239,6 +6238,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const flushingSyncFrame = this.syncOutputScrollDeferred;
       this.syncOutputScrollDeferred = false;
       if (anchor.bufferType === this.terminal.buffer.active.type) {
+        if (this.deferHiddenLiveScroll(generation)) {
+          this.backlogScrollSyncDeferred = false;
+          return;
+        }
         const decision = this.liveScrollDecision();
         const now = typeof performance !== "undefined" ? performance.now() : 0;
         const syncInterval = this.modeReceived ? 16 : 32;
@@ -7393,6 +7396,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private applyTerminalGeometry(columns: number, rows: number): void {
+    this.projectedBufferVersion = -1;
     this.committedColumns = columns;
     this.committedRows = rows;
     if (this.terminal.cols !== columns || this.terminal.rows !== rows) {
@@ -8044,6 +8048,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.refreshAvailability();
     this.renderSheetState();
     this.renderSessionTag();
+    this.updateFitWidthChip();
     // The one-time hint: judged at the first moment after an admission that
     // an explicit Fit is available, and only until it has been shown once.
     if (this.fitHintPending && fitRowsAvailability.enabled) {
@@ -8286,12 +8291,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return Math.max(0, pad);
   }
 
-  private viewportInnerWidth(): number {
+  private viewportInnerWidth(zoom = this.localZoomFactor()): number {
     const clientW = this.viewport.clientWidth;
     if (!(clientW > 0)) return 0;
     const rect = this.viewport.getBoundingClientRect();
     if (!(rect.width > 0)) return clientW;
-    const zoom = this.localZoomFactor();
     const chromeW = Math.max(0, this.viewport.offsetWidth - clientW);
     const exactInner = (rect.width / zoom) - chromeW;
     if (!Number.isFinite(exactInner) || exactInner <= 0) return clientW;
@@ -8466,7 +8470,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const zoom = this.localZoomFactor();
     const cellWidth = (bounds.width / zoom) / this.terminal.cols;
     const horizontalPadding = this.baseHorizontalPadding() * 2;
-    const available = this.viewportInnerWidth() - horizontalPadding;
+    const available = this.viewportInnerWidth(zoom) - horizontalPadding;
     if (!Number.isFinite(available) || available <= 0 || !Number.isFinite(cellWidth) || cellWidth <= 0) return undefined;
     let columns = Math.floor(available / cellWidth);
     while (columns > 1 && Math.ceil(columns * cellWidth) > available) {
@@ -8712,7 +8716,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const basePad = this.baseHorizontalPadding();
     const horizontal = computeHorizontalGridLayout({
       contentWidth: localWidth,
-      viewportInnerWidth: this.viewportInnerWidth(),
+      viewportInnerWidth: this.viewportInnerWidth(zoom),
       basePadX: basePad,
     });
     const padY = basePad > 0 ? basePad : 8;
@@ -8830,11 +8834,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
   }
 
-  private lastLiveContentRow(buffer: IBuffer): number {
+  private lastLiveContentRow(buffer: IBuffer, cursorHidden: boolean): number {
     const baseRow = buffer.type === "normal" ? buffer.baseY : 0;
+    // Both callers already include the visible cursor in the content bottom.
+    const firstRow = cursorHidden ? 0 : buffer.cursorY + 1;
+    if (firstRow >= this.terminal.rows) return 0;
     const cols = this.terminal.cols;
     const scratchCell = buffer.getNullCell();
-    for (let row = this.terminal.rows - 1; row >= 0; row -= 1) {
+    for (let row = this.terminal.rows - 1; row >= firstRow; row -= 1) {
       const line = buffer.getLine(baseRow + row);
       if (!line) continue;
       if (line.translateToString(true).trim().length > 0) return row;
@@ -8853,19 +8860,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private updateScrollBottomButton(): void {
     const btn = this.scrollBottomButton;
     if (!btn) return;
-    const buffer = this.terminal.buffer.active;
+    if (this.closed || !this.presented || !this.committed || this.replaying || this.selectMode
+      || this.followingTail || this.terminal.buffer.active.type !== "normal") {
+      if (!btn.hidden) btn.hidden = true;
+      return;
+    }
     const cellHeight = this.cellHeightPixels || 16;
     const maximum = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
     const tailTop = this.lastLiveTailTop !== undefined ? Math.min(maximum, this.lastLiveTailTop) : maximum;
     const threshold = Math.max(120, cellHeight * 6);
-    const show = !this.closed
-      && this.presented
-      && this.committed
-      && !this.replaying
-      && !this.selectMode
-      && buffer.type === "normal"
-      && !this.followingTail
-      && tailTop - this.viewport.scrollTop >= threshold;
+    const show = tailTop - this.viewport.scrollTop >= threshold;
     if (btn.hidden !== !show) btn.hidden = !show;
   }
 
@@ -8963,6 +8967,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingLiveScroll = undefined;
   }
 
+  // Keep parsing and flow ACKs running in background tabs. Only the first
+  // deferred write needs to capture an anchor for the next paint.
+  private deferHiddenLiveScroll(generation: number): boolean {
+    if (typeof document === "undefined" || !document.hidden) return false;
+    if (this.presented && this.liveScrollFrame === undefined) {
+      this.scheduleLiveScrollSync(generation, this.liveScrollDecision().anchor);
+    }
+    return true;
+  }
+
   private scheduleLiveScrollSync(generation: number, anchor: ScrollAnchor): void {
     if (this.closed || !this.presented || generation !== this.generation) return;
     // Always keep the latest captured anchor so a newer scrolled-up position
@@ -9004,6 +9018,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncNativeScroll(followTail: boolean, requestedAnchor?: ScrollAnchor): boolean {
+    this.projectedBufferVersion = -1;
     this.cancelLiveScrollSync();
     if (this.closed || !this.presented) return false;
     this.refreshPresentedRendererIfNeeded();
@@ -9017,17 +9032,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return false;
     }
     const rowsEl = this.terminal.element?.querySelector<HTMLElement>(".xterm-rows");
-    if (
-      rowsEl
-      && hasPoisonedDomLetterSpacing(
-        getComputedStyle(rowsEl).letterSpacing || "normal",
-        grid.cellWidth,
-        this.terminal.options.letterSpacing ?? 0,
-      )
-    ) {
+    let letterSpacing = rowsEl ? getComputedStyle(rowsEl).letterSpacing || "normal" : "normal";
+    if (hasPoisonedDomLetterSpacing(letterSpacing, grid.cellWidth, this.terminal.options.letterSpacing ?? 0)) {
       this.needsRendererRefresh = true;
       this.refreshPresentedRendererIfNeeded();
       grid = this.measureGrid() ?? grid;
+      letterSpacing = this.renderedLetterSpacing(grid.cellWidth);
     }
     this.pinXtermToLiveTail();
     const anchor = requestedAnchor ?? this.captureAnchor();
@@ -9084,6 +9094,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.lastRangeHeight !== rangeHeightPx) {
       this.scrollRange.style.height = rangeHeightPx;
       this.lastRangeHeight = rangeHeightPx;
+    }
+    // Move the live grid with the range before measuring scrollbar changes.
+    const hostTop = `${rowZeroY + historyHeight}px`;
+    if (this.lastHostTop !== hostTop) {
+      this.host.style.top = hostTop;
+      this.lastHostTop = hostTop;
     }
     let effectivePadX = grid.padX;
     let effectiveHostWidth = hostWidth;
@@ -9148,13 +9164,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.viewport.scrollLeft = 0;
     }
     this.lastSyncedScrollLeft = this.viewport.scrollLeft;
-    // Live xterm stays pinned at baseY; scrolling up reveals history rows in
-    // the virtualized backdrop directly above host without calling scrollToLine.
-    const hostTop = `${rowZeroY + historyHeight}px`;
-    if (this.lastHostTop !== hostTop) {
-      this.host.style.top = hostTop;
-      this.lastHostTop = hostTop;
-    }
 
     // Read the range back from layout rather than trusting the height just
     // written. clientHeight is reported as a whole number, so under page zoom
@@ -9164,6 +9173,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     let targetTop = 0;
     if (buffer.type === "normal") {
+      const cursorHidden = this.isTerminalCursorHidden();
       const liveTailTop = computeNormalLiveTailTop({
         gridOuterHeight: grid.outerHeight,
         viewportHeight,
@@ -9173,8 +9183,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         terminalRows: this.terminal.rows,
         cursorY: buffer.cursorY,
         maximumTop,
-        lastContentRow: this.lastLiveContentRow(buffer),
-        cursorHidden: this.isTerminalCursorHidden(),
+        lastContentRow: grid.outerHeight > viewportHeight + 1 ? this.lastLiveContentRow(buffer, cursorHidden) : undefined,
+        cursorHidden,
       });
       this.lastLiveTailTop = liveTailTop;
       this.followingTail = followTail;
@@ -9210,11 +9220,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.revealCursorHorizontally(false);
     }
     this.parkedAnchor = undefined;
-    this.renderHistoryBackdrop();
+    this.renderHistoryBackdrop(false, letterSpacing);
     if (this.searchOpen) this.syncLiveSearchHighlight(this.searchSegments);
     this.updateFitWidthChip();
     this.updateScrollBottomButton();
     if (metricsChanged) this.refreshGeometryAffordances();
+    this.projectedBufferVersion = this.terminalBufferVersion;
+    this.projectedDevicePixelRatio = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
     return true;
   }
 
@@ -9365,6 +9377,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     this.needsRendererRefresh = false;
+    this.projectedBufferVersion = -1;
     const currentWeight = this.terminal.options.fontWeight ?? "normal";
     this.terminal.options.fontWeight = currentWeight === "normal" ? "400" : "normal";
     this.terminal.options.fontWeight = currentWeight;
@@ -9399,6 +9412,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   setPresented(presented: boolean): void {
     if (this.closed || this.presented === presented) return;
     this.presentationEpoch += 1;
+    this.projectedBufferVersion = -1;
+    this.projectedDevicePixelRatio = 0;
     if (!presented) {
       this.formattedPreview?.close();
       this.saveScrollAnchor();
@@ -9682,7 +9697,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identitySessionSwitcher?.setHostCallbacks(this.buildSwitcherHostCallbacks());
   }
 
-  private readerSplitSyncState(): ReaderSplitSyncState | undefined {
+  private readerSplitSyncState(letterSpacing?: string): ReaderSplitSyncState | undefined {
     if (this.closed) return undefined;
     const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
     const cellWidth = this.cellWidthPixels;
@@ -9698,7 +9713,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
       explicitFontSize: this.resolvedFont().kind === "px",
-      letterSpacing: this.renderedLetterSpacing(),
+      letterSpacing: letterSpacing ?? this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,
       foreground: xtermTheme.foreground ?? theme.foreground,
       selectionBackground: xtermTheme.selectionBackground ?? theme.selectionBackground,
@@ -9710,9 +9725,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  private syncReaderSplit(): void {
+  private syncReaderSplit(letterSpacing?: string): void {
     if (!this.readerSplit.open || this.closed) return;
-    const state = this.readerSplitSyncState();
+    const state = this.readerSplitSyncState(letterSpacing);
     if (state) this.readerSplit.sync(state);
   }
 
@@ -9740,18 +9755,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.fitWidthChip.hidden = true;
       return;
     }
-    this.fitWidthChipAction.textContent = `tmux \u2192 ${measuredCols} cols`;
-    this.fitWidthChipAction.title = `Resize tmux window to ${measuredCols} columns (affects all clients)`;
-    this.fitWidthChipAction.setAttribute("aria-label", `Resize tmux window to ${measuredCols} columns`);
+    const action = this.fitWidthChipAction;
+    const text = `tmux \u2192 ${measuredCols} cols`;
+    const label = `Resize tmux window to ${measuredCols} columns`;
+    const title = `${label} (affects all clients)`;
+    if (action.textContent !== text) action.textContent = text;
+    if (action.title !== title) action.title = title;
+    if (action.getAttribute("aria-label") !== label) action.setAttribute("aria-label", label);
     this.fitWidthChip.hidden = false;
   }
 
-  private renderHistoryBackdrop(fromViewportScroll = false): void {
+  private renderHistoryBackdrop(fromViewportScroll = false, letterSpacing?: string): void {
     this.cancelHistoryScrollFrame();
     if (this.closed || !this.presented) return;
     const evicted = this.syncEvictionForInteractiveRead();
     if (!fromViewportScroll || evicted > 0) {
-      this.syncReaderSplit();
+      this.syncReaderSplit(letterSpacing);
     }
     const buffer = this.terminal.buffer.active;
     this.syncLiveSearchHighlight(this.searchSegments);
@@ -9773,7 +9792,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       gridWidthPx: this.lastHostWidth || this.host.style.width,
       fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
-      letterSpacing: this.renderedLetterSpacing(),
+      letterSpacing: letterSpacing ?? this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,
       foreground: xtermTheme.foreground ?? theme.foreground,
       selectionBackground: xtermTheme.selectionBackground ?? theme.selectionBackground,
@@ -9826,13 +9845,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.syncOutputScrollDeferred) {
       this.syncOutputScrollDeferred = false;
       if (this.backlogCoalesce === undefined && buffer.type === "normal") {
-        if (typeof document !== "undefined" && document.hidden) {
-          if (this.liveScrollFrame === undefined) {
-            const decision = this.liveScrollDecision();
-            this.scheduleLiveScrollSync(this.generation, decision.anchor);
-          }
-          return;
-        }
+        if (this.deferHiddenLiveScroll(this.generation)) return;
         const decision = this.liveScrollDecision();
         this.syncNativeScroll(decision.followTail, decision.anchor);
         return;
@@ -9841,24 +9854,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.scheduleReconcile();
       return;
     }
-    if (this.backlogCoalesce === undefined && buffer.type === "normal") {
-      const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
-      if (buffer.baseY !== this.syncedBaseY || evicted) {
-        if (typeof document !== "undefined" && document.hidden) {
-          if (this.liveScrollFrame === undefined) {
-            const decision = this.liveScrollDecision();
-            this.scheduleLiveScrollSync(this.generation, decision.anchor);
-          }
-          return;
-        }
-        const decision = this.liveScrollDecision();
-        this.syncNativeScroll(decision.followTail, decision.anchor);
-        return;
-      }
+    const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
+    const rowsChanged = buffer.baseY !== this.syncedBaseY || evicted;
+    if (this.backlogCoalesce === undefined && buffer.type === "normal" && rowsChanged) {
+      if (this.deferHiddenLiveScroll(this.generation)) return;
+      const decision = this.liveScrollDecision();
+      this.syncNativeScroll(decision.followTail, decision.anchor);
+      return;
     }
     if (this.followingTail && this.autoHorizFollow) {
       this.revealCursorHorizontally(false);
     }
+    // The write callback can already have projected the frame xterm just
+    // painted. Resize and presentation work schedule their own reconciliation,
+    // while a display-scale (DPR) change triggers onRender with no buffer write.
+    const currentDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
+    if (!rowsChanged && this.backlogCoalesce === undefined && this.liveScrollFrame === undefined
+      && this.projectedBuffer === buffer.type && this.projectedBufferVersion === this.terminalBufferVersion
+      && this.projectedDevicePixelRatio === currentDpr
+      && !this.needsRendererRefresh && this.cellHeightPixels > 0 && this.cellWidthPixels > 0) return;
     if (!(typeof document !== "undefined" && document.hidden)) this.syncReaderSplit();
     this.scheduleReconcile();
   }
@@ -10008,6 +10022,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.reconcileFrame = requestAnimationFrame(() => {
       this.reconcileFrame = undefined;
       if (this.closed || !this.presented || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
+      if (this.terminal.modes.synchronizedOutputMode) {
+        this.syncOutputScrollDeferred = true;
+        return;
+      }
       const anchor = this.captureResizeAnchor();
       this.syncNativeScroll(anchor.following, anchor);
     });
@@ -12004,7 +12022,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const rowHeight = screenRect.height / this.terminal.rows;
       const cursorHidden = this.isTerminalCursorHidden();
       const cursorRow = Math.max(0, Math.min(this.terminal.rows - 1, buffer.cursorY));
-      const contentBottomRow = Math.max(cursorHidden ? 0 : cursorRow, this.lastLiveContentRow(buffer));
+      const contentBottomRow = Math.max(cursorHidden ? 0 : cursorRow, this.lastLiveContentRow(buffer, cursorHidden));
       liveBottom = Math.min(screenRect.bottom, screenRect.top + (contentBottomRow + 1) * rowHeight);
       if (!cursorHidden) {
         cursorClientY = screenRect.top + (cursorRow + 0.5) * rowHeight;
