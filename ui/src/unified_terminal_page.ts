@@ -401,6 +401,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private lastAppliedHoverHit?: unknown;
   private lastAppliedHoverSurface?: "terminal" | "reader" | "select";
   private terminalBufferVersion = 0;
+  private writeParsedCoalesced = false;
   private selectionEpoch = 0;
   private beginFileActivationCb?: UnifiedTerminalPageOptions["beginFileActivation"];
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
@@ -3123,7 +3124,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.installLinkInteractions();
 
     this.terminalDisposables.push(
-      this.terminal.onWriteParsed(() => { this.terminalBufferVersion += 1; }),
+      this.terminal.onWriteParsed(() => {
+        if (this.writeParsedCoalesced) {
+          this.writeParsedCoalesced = false;
+        } else {
+          this.terminalBufferVersion += 1;
+        }
+      }),
       this.terminal.onResize(() => { this.terminalBufferVersion += 1; }),
       this.terminal.onRender(() => this.handleTerminalRender()),
       this.terminal.buffer.onBufferChange((buffer) => {
@@ -6260,6 +6267,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.terminal.write(data, this.guardedWriteCallback(generation, cause, () => {
       if (this.lastQueuedWrite === slot) this.lastQueuedWrite = undefined;
       this.writesInFlight--;
+      // Bump buffer version before applied() so Reader/hover caches populated
+      // inside the write callback record the new version; xterm fires
+      // onWriteParsed immediately after the callback loop, so coalesce that
+      // trailing notification to avoid a spurious cache invalidation.
+      this.terminalBufferVersion += 1;
+      this.writeParsedCoalesced = true;
       applied();
       const nextBP = this.terminal.modes.bracketedPasteMode;
       if (nextBP !== this.lastBracketedPasteMode) {
@@ -7228,7 +7241,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.historyBackdrop.hide();
       this.readerSplit.reset();
       this.terminalBufferVersion += 1;
-    this.terminal.reset();
+      this.terminal.reset();
       this.terminalCursorHidden = false;
       this.applyTerminalGeometry(frame.columns, frame.rows);
     });
