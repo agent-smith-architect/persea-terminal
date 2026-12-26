@@ -15,7 +15,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const https = require("node:https");
 const path = require("node:path");
-const playwright = require("playwright");
+const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || "playwright");
 const chromiumPath = require("./browser_path.cjs");
 const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
 
@@ -6596,6 +6596,374 @@ async function main() {
 
       assert.deepEqual(errors, [], `v0.1.88 sleeping panes UX errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
+
+      // 31b. Sleeping-pane suspension/resume resilience (Finding #3) &
+      //      staggered single-render stale refresh vs immediate manual refresh (Finding #8).
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04"],
+        workspace: {
+          name: "SleepResilienceWS",
+          tree: {
+            kind: "split",
+            direction: "row",
+            weights: [50, 50],
+            children: [
+              { kind: "split", direction: "column", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+              { kind: "split", direction: "column", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+            ],
+          },
+        },
+      });
+      for (const name of ["ws02", "ws03", "ws04"]) {
+        await control({
+          session: name,
+          previewRows: [`${name}-initial-snap`],
+          previewAnsiRows: [`\x1b[1;32m${name}-initial-snap\x1b[0m`],
+        });
+      }
+
+      const resCtx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      await resCtx.addInitScript(() => {
+        const RealDate = window.Date;
+        window.__perseaDateOffsetMs = 0;
+        const origNow = RealDate.now.bind(RealDate);
+        RealDate.now = () => origNow() + (window.__perseaDateOffsetMs || 0);
+      });
+      const resPage = await resCtx.newPage();
+      const resErrors = [];
+      let allowRes503 = false;
+      resPage.on("pageerror", (e) => resErrors.push(`pageerror: ${e.message}`));
+      resPage.on("console", (m) => {
+        if (m.type() !== "error") return;
+        const text = m.text();
+        if (allowRes503 && /503|Service Unavailable/i.test(text)) return;
+        resErrors.push(`console: ${text}`);
+      });
+
+      await resPage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=SleepResilienceWS`, { waitUntil: "load" });
+      await resPage.locator(".ws-landing__open").click();
+      await resPage.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4, undefined, { timeout: 10000 });
+
+      // Put ws02, ws03, ws04 to sleep so ws01 remains live and 3 panes are sleeping.
+      for (const name of ["ws02", "ws03", "ws04"]) {
+        await resPage.locator(`.ws-cell[data-ws-session="${name}"] .persea-unified-tag`).click();
+        const sleepItem = resPage.locator(`.ws-cell[data-ws-session="${name}"] .persea-unified-identity__sleep-btn`);
+        await sleepItem.waitFor({ state: "visible", timeout: 5000 });
+        await sleepItem.click();
+        await resPage.waitForFunction((n) => document.querySelector(`.ws-cell[data-ws-session="${n}"]`)?.dataset.wsState === "sleeping", name, { timeout: 8000 });
+      }
+
+      // Refresh ws02 once so it has a known Path B preview snapshot before testing suspension.
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await resPage.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws02-initial-snap"), undefined, { timeout: 5000 });
+
+      // (a) Finding #3: Persisted pagehide/pageshow during an in-flight sleeping-pane Refresh.
+      let releaseBlockedPreview;
+      const blockedPreviewHit = new Promise((resolve) => {
+        resPage.route("**/api/session-previews*", async (route) => {
+          if (route.request().url().includes("session_id=") && !releaseBlockedPreview) {
+            resolve();
+            await new Promise((done) => { releaseBlockedPreview = done; });
+            await route.abort("aborted").catch(() => {});
+            return;
+          }
+          await route.continue();
+        });
+      });
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await blockedPreviewHit;
+      await resPage.waitForFunction(() => {
+        const btn = document.querySelector('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]');
+        return Boolean(btn && btn.disabled && btn.getAttribute("aria-busy") === "true");
+      }, undefined, { timeout: 5000 });
+
+      await resPage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await resPage.unroute("**/api/session-previews*");
+      if (releaseBlockedPreview) releaseBlockedPreview();
+      await resPage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+
+      const afterRefreshSuspend = await resPage.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const refreshBtn = cell?.querySelector('[data-ws-affordance="refresh_preview"]');
+        const wakeBtn = cell?.querySelector('[data-ws-affordance="wake"]');
+        return {
+          state: cell?.dataset.wsState ?? "",
+          text: cell?.querySelector(".ws-cell__sleep-screen")?.textContent ?? "",
+          refreshDisabled: Boolean(refreshBtn?.disabled),
+          refreshBusy: refreshBtn?.getAttribute("aria-busy") ?? "",
+          wakeDisabled: Boolean(wakeBtn?.disabled),
+          wakeText: wakeBtn?.textContent ?? "",
+        };
+      });
+      assert.equal(afterRefreshSuspend.state, "sleeping", `Interrupted Refresh must stay sleeping: ${JSON.stringify(afterRefreshSuspend)}`);
+      assert.ok(afterRefreshSuspend.text.includes("ws02-initial-snap"), `Interrupted Refresh must preserve frozen frame: ${JSON.stringify(afterRefreshSuspend)}`);
+      assert.equal(afterRefreshSuspend.refreshDisabled, false, `Refresh button must be re-enabled after pageshow: ${JSON.stringify(afterRefreshSuspend)}`);
+      assert.equal(afterRefreshSuspend.refreshBusy, "false", `Refresh aria-busy must clear after pageshow: ${JSON.stringify(afterRefreshSuspend)}`);
+      assert.equal(afterRefreshSuspend.wakeDisabled, false, `Wake button must stay enabled after pageshow: ${JSON.stringify(afterRefreshSuspend)}`);
+
+      // Confirm manual Refresh actually works after restore.
+      await control({ session: "ws02", previewRows: ["ws02-after-refresh-restore"], previewAnsiRows: ["ws02-after-refresh-restore"] });
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await resPage.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws02-after-refresh-restore"), undefined, { timeout: 5000 });
+
+      // (b) Finding #3 (P1): Persisted pagehide/pageshow during an in-flight
+      //     sleeping-pane Wake whose pre-suspend /api/inventory request later
+      //     rejects with HTTP 503 AFTER pageshow must NOT strand the cell on
+      //     Failed/Retry; the pane must remain cleanly sleeping & wakeable!
+      let releaseBlockedInv;
+      let markBlockedInvDone;
+      const blockedInvDone = new Promise((resolve) => { markBlockedInvDone = resolve; });
+      const blockedInvHit = new Promise((resolve) => {
+        resPage.route("**/api/inventory", async (route) => {
+          if (!releaseBlockedInv) {
+            resolve();
+            await new Promise((done) => { releaseBlockedInv = done; });
+            await route.fulfill({ status: 503, contentType: "text/plain", body: "inventory temporarily unavailable" });
+            markBlockedInvDone();
+            return;
+          }
+          await route.continue();
+        });
+      });
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="wake"]').click();
+      await blockedInvHit;
+      await resPage.waitForFunction(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const wakeBtn = cell?.querySelector('[data-ws-affordance="wake"]');
+        const refreshBtn = cell?.querySelector('[data-ws-affordance="refresh_preview"]');
+        return Boolean(wakeBtn?.disabled && refreshBtn?.disabled && (wakeBtn?.textContent ?? "").includes("Waking"));
+      }, undefined, { timeout: 5000 });
+
+      await resPage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await resPage.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+
+      // Now reject the stale pre-suspend /api/inventory with HTTP 503 AFTER restore!
+      allowRes503 = true;
+      const rejectedInvResp = resPage.waitForResponse((resp) => resp.url().includes("/api/inventory") && resp.status() === 503);
+      releaseBlockedInv();
+      await Promise.all([blockedInvDone, rejectedInvResp]);
+      await resPage.unroute("**/api/inventory");
+      await resPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      allowRes503 = false;
+
+      const afterWakeSuspend = await resPage.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const refreshBtn = cell?.querySelector('[data-ws-affordance="refresh_preview"]');
+        const wakeBtn = cell?.querySelector('[data-ws-affordance="wake"]');
+        return {
+          state: cell?.dataset.wsState ?? "",
+          text: cell?.querySelector(".ws-cell__sleep-screen")?.textContent ?? "",
+          refreshDisabled: Boolean(refreshBtn?.disabled),
+          wakeDisabled: Boolean(wakeBtn?.disabled),
+          wakeText: wakeBtn?.textContent ?? "",
+        };
+      });
+      assert.equal(afterWakeSuspend.state, "sleeping", `Interrupted Wake with late 503 must stay sleeping, not Failed: ${JSON.stringify(afterWakeSuspend)}`);
+      assert.ok(afterWakeSuspend.text.includes("ws02-after-refresh-restore"), `Interrupted Wake must preserve frozen frame: ${JSON.stringify(afterWakeSuspend)}`);
+      assert.equal(afterWakeSuspend.refreshDisabled, false, `Refresh button must be usable after interrupted Wake restore: ${JSON.stringify(afterWakeSuspend)}`);
+      assert.equal(afterWakeSuspend.wakeDisabled, false, `Wake button must be usable after interrupted Wake restore: ${JSON.stringify(afterWakeSuspend)}`);
+      assert.equal(afterWakeSuspend.wakeText, "Wake", `Wake label must reset from Waking… after restore: ${JSON.stringify(afterWakeSuspend)}`);
+
+      // (c) Finding #3: Shared preview-cache subscription is reinstalled after pageshow restore!
+      await control({ session: "ws02", previewRows: ["ws02-cache-update-after-restore"], previewAnsiRows: ["ws02-cache-update-after-restore"] });
+      await resPage.locator(".ws-workspace-dashboard").click();
+      await resPage.locator(".ws-dashboard-overlay[data-open='true'] .session-card").first().waitFor({ state: "visible", timeout: 8000 });
+      const ws02RestoreCard = resPage.locator(".ws-dashboard-overlay .session-card").filter({ has: resPage.locator(".session-name", { hasText: "ws02" }) }).first();
+      await ws02RestoreCard.locator(".session-preview-row-button").click();
+      const restorePreviewDialog = resPage.locator("dialog.session-preview-dialog[open]");
+      await restorePreviewDialog.waitFor({ state: "visible", timeout: 5000 });
+      await restorePreviewDialog.locator("button.session-preview-refresh").click();
+      await resPage.waitForFunction(() => (document.querySelector("dialog.session-preview-dialog[open] .session-preview-screen")?.textContent ?? "").includes("ws02-cache-update-after-restore"), undefined, { timeout: 5000 });
+      await resPage.keyboard.press("Escape");
+      await resPage.waitForFunction(() => !document.querySelector("dialog.session-preview-dialog[open]"), undefined, { timeout: 5000 });
+      await resPage.keyboard.press("Escape");
+      await resPage.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      const cachedAfterRestoreText = await resPage.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
+      assert.ok(cachedAfterRestoreText && cachedAfterRestoreText.includes("ws02-cache-update-after-restore"),
+        `Preview-cache subscription must keep delivering updates after pageshow restore (got ${JSON.stringify(cachedAfterRestoreText)})`);
+
+      // (c2) Finding #8: Concurrent Dashboard shared-cache preview update while
+      //      ws02's own Refresh is in flight (and later fails with HTTP 503) must
+      //      NOT be discarded or overwritten by the failed pane fetch!
+      let releasePendingPanePreview;
+      let markPendingPanePreviewDone;
+      const pendingPanePreviewDone = new Promise((resolve) => { markPendingPanePreviewDone = resolve; });
+      let heldFirstWs02Preview = false;
+      const pendingPanePreviewHit = new Promise((resolve) => {
+        resPage.route("**/api/session-previews*", async (route) => {
+          if (!heldFirstWs02Preview) {
+            heldFirstWs02Preview = true;
+            resolve();
+            await new Promise((done) => { releasePendingPanePreview = done; });
+            await route.fulfill({ status: 503, contentType: "text/plain", body: "server_unavailable" });
+            markPendingPanePreviewDone();
+            return;
+          }
+          await route.continue();
+        });
+      });
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await pendingPanePreviewHit;
+
+      // While ws02's own Refresh is still pending, refresh ws02 from Dashboard overlay!
+      await control({ session: "ws02", previewRows: ["ws02-concurrent-dashboard-fresh"], previewAnsiRows: ["ws02-concurrent-dashboard-fresh"] });
+      await resPage.locator(".ws-workspace-dashboard").click();
+      await resPage.locator(".ws-dashboard-overlay[data-open='true'] .session-card").first().waitFor({ state: "visible", timeout: 8000 });
+      const ws02ConcurrentCard = resPage.locator(".ws-dashboard-overlay .session-card").filter({ has: resPage.locator(".session-name", { hasText: "ws02" }) }).first();
+      await ws02ConcurrentCard.locator(".session-preview-row-button").click();
+      const concurrentDialog = resPage.locator("dialog.session-preview-dialog[open]");
+      await concurrentDialog.waitFor({ state: "visible", timeout: 5000 });
+      await concurrentDialog.locator("button.session-preview-refresh").click();
+      await resPage.waitForFunction(() => (document.querySelector("dialog.session-preview-dialog[open] .session-preview-screen")?.textContent ?? "").includes("ws02-concurrent-dashboard-fresh"), undefined, { timeout: 5000 });
+      await resPage.keyboard.press("Escape");
+      await resPage.waitForFunction(() => !document.querySelector("dialog.session-preview-dialog[open]"), undefined, { timeout: 5000 });
+      await resPage.keyboard.press("Escape");
+      await resPage.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+
+      // ws02 must ALREADY show the concurrent Dashboard preview while its own fetch is pending.
+      const beforeFailText = await resPage.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
+      assert.ok(beforeFailText && beforeFailText.includes("ws02-concurrent-dashboard-fresh"),
+        `Concurrent Dashboard refresh must update sleeping pane even while its own fetch is pending (got ${JSON.stringify(beforeFailText)})`);
+
+      // Now fail ws02's own held fetch with HTTP 503 and verify the newer
+      // Dashboard frame is preserved cleanly with no stale error badge!
+      allowRes503 = true;
+      const failedPreviewResp = resPage.waitForResponse((resp) => resp.url().includes("/api/session-previews") && resp.status() === 503);
+      releasePendingPanePreview();
+      await Promise.all([pendingPanePreviewDone, failedPreviewResp]);
+      await resPage.unroute("**/api/session-previews*");
+      await resPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      allowRes503 = false;
+
+      const afterConcurrentFail = await resPage.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const refreshBtn = cell?.querySelector('[data-ws-affordance="refresh_preview"]');
+        return {
+          text: cell?.querySelector(".ws-cell__sleep-screen")?.textContent ?? "",
+          refreshDisabled: Boolean(refreshBtn?.disabled),
+          sleepError: cell?.querySelector(".ws-cell__sleep-meta")?.dataset.wsSleepError ?? "",
+        };
+      });
+      assert.ok(afterConcurrentFail.text.includes("ws02-concurrent-dashboard-fresh"),
+        `Failed pane fetch must preserve concurrent Dashboard preview (got ${JSON.stringify(afterConcurrentFail)})`);
+      assert.equal(afterConcurrentFail.refreshDisabled, false, `Refresh button must clear loading after failed fetch: ${JSON.stringify(afterConcurrentFail)}`);
+      assert.equal(afterConcurrentFail.sleepError, "false", `Failed older fetch must not slap error badge over newer concurrent Dashboard preview: ${JSON.stringify(afterConcurrentFail)}`);
+
+      // (d) Finding #8: Automatic stale sleeping-pane refresh staggers on the 550ms queue
+      //     and performs strictly 1 frame render per pane (not 2); manual Refresh jumps
+      //     ahead of an actively occupied stale-refresh queue and executes immediately!
+      for (const name of ["ws02", "ws03", "ws04"]) {
+        await control({
+          session: name,
+          previewRows: [`${name}-stale-refreshed`],
+          previewAnsiRows: [`${name}-stale-refreshed`],
+        });
+      }
+      const sessionIdByName = Object.fromEntries((await snap()).sessions.map((s) => [s.name, s.sessionId]));
+      const nameBySessionId = Object.fromEntries(Object.entries(sessionIdByName).map(([n, id]) => [id, n]));
+      const staleReqTimes = [];
+      await resPage.route("**/api/session-previews*", async (route) => {
+        const url = new URL(route.request().url());
+        const sid = url.searchParams.get("session_id") || "";
+        staleReqTimes.push({ name: nameBySessionId[sid] || sid, url: route.request().url(), at: Date.now() });
+        await route.continue();
+      });
+      await resPage.evaluate(() => {
+        window.__sleepGridRenders = { ws02: 0, ws03: 0, ws04: 0 };
+        window.__sleepObservers = [];
+        for (const name of ["ws02", "ws03", "ws04"]) {
+          const screen = document.querySelector(`.ws-cell[data-ws-session="${name}"] .ws-cell__sleep-screen`);
+          const obs = new MutationObserver((records) => {
+            for (const rec of records) {
+              for (const node of rec.addedNodes) {
+                if (node instanceof Element && node.classList.contains("ws-sleep-grid")) {
+                  window.__sleepGridRenders[name] += 1;
+                }
+              }
+            }
+          });
+          obs.observe(screen, { childList: true });
+          window.__sleepObservers.push(obs);
+        }
+        // Advance clock past SLEEP_PREVIEW_STALE_MS (5m) and trigger visibility presentation refresh.
+        window.__perseaDateOffsetMs = 6 * 60 * 1000;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      await resPage.waitForFunction(() => ["ws02", "ws03", "ws04"].every((name) =>
+        (document.querySelector(`.ws-cell[data-ws-session="${name}"] .ws-cell__sleep-screen`)?.textContent ?? "").includes(`${name}-stale-refreshed`),
+      ), undefined, { timeout: 10000 });
+      const staleRenders = await resPage.evaluate(() => ({ ...window.__sleepGridRenders }));
+      assert.equal(staleReqTimes.length, 3, `Expected 3 stale preview requests, got ${staleReqTimes.length}`);
+      const gap1 = staleReqTimes[1].at - staleReqTimes[0].at;
+      const gap2 = staleReqTimes[2].at - staleReqTimes[1].at;
+      assert.ok(gap1 >= 400 && gap2 >= 400,
+        `Automatic stale sleeping-pane refreshes must stagger (~550ms queue), got gaps ${gap1}ms, ${gap2}ms`);
+      assert.deepEqual(staleRenders, { ws02: 1, ws03: 1, ws04: 1 },
+        `Each successful sleeping-pane preview fetch must render strictly once (got ${JSON.stringify(staleRenders)})`);
+
+      // Now test manual Refresh WHILE the stale-refresh queue is actively occupied:
+      // refresh ws04 at +9m so at +12m ws02 & ws03 are stale (entering the 550ms
+      // queue) while ws04 is fresh (Refresh enabled). Click ws04's Refresh right
+      // after ws02 starts so ws04 must jump AHEAD of queued ws03!
+      await control({ session: "ws04", previewRows: ["ws04-mid-fresh"], previewAnsiRows: ["ws04-mid-fresh"] });
+      await resPage.evaluate(() => { window.__perseaDateOffsetMs = 9 * 60 * 1000; });
+      await resPage.locator('.ws-cell[data-ws-session="ws04"] [data-ws-affordance="refresh_preview"]').click();
+      await resPage.waitForFunction(() =>
+        (document.querySelector('.ws-cell[data-ws-session="ws04"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws04-mid-fresh"),
+      undefined, { timeout: 5000 });
+
+      for (const name of ["ws02", "ws03", "ws04"]) {
+        await control({ session: name, previewRows: [`${name}-wave2-done`], previewAnsiRows: [`${name}-wave2-done`] });
+      }
+      staleReqTimes.length = 0;
+      await resPage.evaluate(() => {
+        window.__sleepGridRenders = { ws02: 0, ws03: 0, ws04: 0 };
+        window.__perseaDateOffsetMs = 12 * 60 * 1000;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      // Wait for ws02 (1st queued stale pane) to fire while ws03 is still waiting 550ms.
+      const waitWave2FirstDeadline = Date.now() + 5000;
+      while (staleReqTimes.length < 1 && Date.now() < waitWave2FirstDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(staleReqTimes.length, 1, `Expected 1st queued stale pane to start (got ${JSON.stringify(staleReqTimes)})`);
+      const manualClickAt = Date.now();
+      await resPage.locator('.ws-cell[data-ws-session="ws04"] [data-ws-affordance="refresh_preview"]').click();
+      await resPage.waitForFunction(() => ["ws02", "ws03", "ws04"].every((name) =>
+        (document.querySelector(`.ws-cell[data-ws-session="${name}"] .ws-cell__sleep-screen`)?.textContent ?? "").includes(`${name}-wave2-done`),
+      ), undefined, { timeout: 10000 });
+      const wave2Names = staleReqTimes.map((r) => r.name);
+      assert.deepEqual(wave2Names, ["ws02", "ws04", "ws03"],
+        `Manual Refresh on ws04 must jump ahead of queued stale ws03 (got order ${JSON.stringify(wave2Names)})`);
+      const manualLatency = staleReqTimes[1].at - manualClickAt;
+      const queuedGapAfterManual = staleReqTimes[2].at - staleReqTimes[1].at;
+      assert.ok(manualLatency < 400, `Manual Refresh must execute immediately while queue is occupied (latency=${manualLatency}ms)`);
+      assert.ok(queuedGapAfterManual >= 400, `Queued stale ws03 must remain staggered after manual ws04 (gap=${queuedGapAfterManual}ms)`);
+      const wave2Renders = await resPage.evaluate(() => {
+        for (const obs of window.__sleepObservers || []) obs.disconnect();
+        return { ...window.__sleepGridRenders };
+      });
+      assert.deepEqual(wave2Renders, { ws02: 1, ws03: 1, ws04: 1 },
+        `Wave 2 occupied-queue refreshes must each render strictly once (got ${JSON.stringify(wave2Renders)})`);
+      await resPage.unroute("**/api/session-previews*");
+
+      // Final Finding #3 check: confirm ws02 (whose pre-suspend Wake hit late 503)
+      // still wakes cleanly to live when clicked now!
+      await resPage.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="wake"]').click();
+      await resPage.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+
+      assert.deepEqual(resErrors, [], `Sleeping-pane resilience/stagger errors (${ENGINE}): ${JSON.stringify(resErrors)}`);
+      await resCtx.close();
     }
 
     // =========================================================================

@@ -96,11 +96,15 @@ function rowHasVisibleContent(row: readonly SleepRun[]): boolean {
   return false;
 }
 
+const previewFrameCache = new WeakMap<SessionPreview, SleepSnapshotFrame>();
+
 /**
  * Converts a broker SessionPreview into a theme-independent SleepSnapshotFrame,
  * preserving full 16/256/24-bit ANSI colors, emphasis, and painted empty rows.
  */
 export function sleepFrameFromPreview(preview: SessionPreview): SleepSnapshotFrame {
+  const cached = previewFrameCache.get(preview);
+  if (cached) return cached;
   let lines: SleepRun[][] = [[]];
   try {
     const runs = previewRuns(preview.ansiRows);
@@ -142,7 +146,7 @@ export function sleepFrameFromPreview(preview: SessionPreview): SleepSnapshotFra
   }
   const trimmed = lines.slice(0, end).map((row) => Object.freeze(row));
 
-  return Object.freeze({
+  const frame: SleepSnapshotFrame = Object.freeze({
     source: "preview",
     cols: Math.max(1, preview.width),
     rows: Math.max(1, preview.height),
@@ -150,6 +154,8 @@ export function sleepFrameFromPreview(preview: SessionPreview): SleepSnapshotFra
     capturedAt: preview.capturedAt,
     truncated: preview.truncated,
   });
+  previewFrameCache.set(preview, frame);
+  return frame;
 }
 
 function byteHex(n: number): string {

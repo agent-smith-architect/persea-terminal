@@ -36,7 +36,7 @@ import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { nextInventoryReadOrder } from "./inventory_read_order";
-import { ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectStatus } from "./websocket_attachment_transport";
+import { browserReconnectRuntime, ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectRuntime, type ReconnectStatus } from "./websocket_attachment_transport";
 
 export type UnifiedEngine = "unified-dev";
 
@@ -244,6 +244,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   onIdentityReplaced?(identity: ResolvedPaneIdentity, session: DashboardSession): void;
   onSessionCommitted?(session: DashboardSession): void;
   claimFocusOnCommit?: CommitFocusPolicy;
+  isDesignatedPane?: () => boolean;
   watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
   siblingLiveScopes?: () => ReadonlySet<string>;
   focusSibling?: (session: DashboardSession) => void;
@@ -330,6 +331,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   onIdentityReplaced?(identity: ResolvedPaneIdentity, session: DashboardSession): void;
   onSessionCommitted?(session: DashboardSession): void;
   claimFocusOnCommit?: CommitFocusPolicy;
+  isDesignatedPane?: () => boolean;
   // The ONE document-global snippets/clips service (clipboard). The controller
   // owns the pane, so it is the only thing that hands the service to a page:
   // a snippet action taken in this pane's sheet reaches THIS pane's terminal
@@ -461,6 +463,7 @@ export class UnifiedPaneController {
       ...(options.onIdentityReplaced ? { onIdentityReplaced: options.onIdentityReplaced } : {}),
       ...(options.onSessionCommitted ? { onSessionCommitted: options.onSessionCommitted } : {}),
       ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
+      ...(options.isDesignatedPane ? { isDesignatedPane: options.isDesignatedPane } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
       ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
       ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
@@ -482,9 +485,13 @@ export class UnifiedPaneController {
       ...(options.aliasLabel ? { aliasLabel: options.aliasLabel } : {}),
       ...(options.imageRealm ? { imageRealm: options.imageRealm } : {}),
     });
+    const reconnectRuntime: ReconnectRuntime = Object.freeze({
+      ...browserReconnectRuntime,
+      isPriorityPane: () => this.host.isDesignatedPane?.() ?? true,
+    });
     this.transport = new WebSocketAttachmentTransport(
       attachmentURL(options.initialHandle, mode), undefined, attachmentProtocols(options.initialHandle, mode, historyRows, engine, undefined, options.initialCSRF),
-      (signal, source) => this.mintFromSource(signal, source), undefined, undefined, undefined, undefined, (signal) => this.identityEndpoint(signal),
+      (signal, source) => this.mintFromSource(signal, source), undefined, reconnectRuntime, undefined, undefined, (signal) => this.identityEndpoint(signal),
     );
     this.page = new UnifiedTerminalPage({
       root, port: this.transport, capabilityMode: mode, styleNonce, historyRows,

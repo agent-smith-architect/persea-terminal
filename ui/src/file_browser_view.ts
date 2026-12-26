@@ -700,6 +700,7 @@ export class FileBrowserView {
   private hostReviewEnabled = false;
   private hostReviewUnavailable = false;
   private hostReviewDoc?: HostReviewDocument;
+  private hostReviewReadToken = 0;
   private hostReviewMdPath?: string;
   private hostReviewMd?: string;
   private reviewFilter: "open" | "resolved" | "all" = "open";
@@ -4107,6 +4108,7 @@ export class FileBrowserView {
     this.hostReviewEnabled = false;
     this.hostReviewUnavailable = false;
     this.hostReviewDoc = undefined;
+    this.hostReviewReadToken += 1;
     this.hostReviewMdPath = undefined;
     this.hostReviewMd = undefined;
     this.reviewFilter = "open";
@@ -4184,16 +4186,31 @@ export class FileBrowserView {
   private async refreshHostReviews(notifyOnSuccess: boolean, seq?: number, signal?: AbortSignal): Promise<void> {
     if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
     const activeSeq = seq ?? this.requestSeq;
+    const readToken = ++this.hostReviewReadToken;
     const targetRealm = this.activeRealm;
     const targetPath = this.activePath;
     const res = await this.hostReviewClient.getDoc(targetRealm, targetPath, { signal });
-    if (this.disposed || this.isStale(activeSeq) || this.activeRealm !== targetRealm || this.activePath !== targetPath) return;
+    if (
+      this.disposed
+      || this.isStale(activeSeq)
+      || readToken !== this.hostReviewReadToken
+      || this.activeRealm !== targetRealm
+      || this.activePath !== targetPath
+    ) return;
     if (!res.ok) {
       // Distinguish transient unavailability from explicit `enabled: false`:
       // keep hostReviewEnabled=true (preserving drafts & last known doc) and surface status!
       this.hostReviewUnavailable = true;
       this.renderReviewTray();
       if (notifyOnSuccess) this.notify(`Reviews unavailable (${res.error}) \u2014 click Refresh to retry.`);
+      return;
+    }
+    if (
+      res.data.enabled
+      && res.data.document !== undefined
+      && this.hostReviewDoc !== undefined
+      && res.data.document.revision < this.hostReviewDoc.revision
+    ) {
       return;
     }
     this.hostReviewUnavailable = false;
@@ -5276,6 +5293,7 @@ export class FileBrowserView {
     if (!res.ok) {
       if (res.status === 412 && res.data?.document) {
         // Refresh background hostDoc & markers while PRESERVING any typed draft/reply text!
+        this.hostReviewReadToken += 1;
         this.hostReviewDoc = res.data.document;
         this.syncActiveReviewNotesFromHost();
         this.refreshReviewSurfaceAndHighlights();
@@ -5297,6 +5315,7 @@ export class FileBrowserView {
       return Object.freeze({ ok: false, status: res.status, ...(res.data ? { data: res.data } : {}) });
     }
     if (res.data?.document) {
+      this.hostReviewReadToken += 1;
       this.hostReviewDoc = res.data.document;
       if (res.data.review_md_path) this.hostReviewMdPath = res.data.review_md_path;
       if (res.data.review_md !== undefined) this.hostReviewMd = res.data.review_md;

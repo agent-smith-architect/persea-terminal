@@ -24,6 +24,8 @@ export type ReaderSplitSyncState = Readonly<{
   foreground: string;
   selectionBackground: string;
   evictionOffset: number;
+  /** Optional monotonic buffer content version incremented on parsed output/resize/reset. */
+  bufferVersion?: number;
   theme: Readonly<Record<string, string | undefined>>;
   themeKey: string;
   drawBoldBright: boolean;
@@ -152,6 +154,11 @@ export class TerminalReaderSplit {
   private compactFeedbackTimer?: number;
   private escapeGuardCleanup?: () => void;
   private lastSyncState?: ReaderSplitSyncState;
+  private observedTerminal?: Terminal;
+  private observedTerminalDisposables: Array<{ dispose(): void }> = [];
+  private observedBufferVersion = 0;
+  private lastReportedFoldScans = -1;
+  private lastReportedMutableExtractions = -1;
 
   constructor(private readonly options: TerminalReaderSplitOptions) {
     const panel = document.createElement("section");
@@ -378,6 +385,8 @@ export class TerminalReaderSplit {
 
   get compact(): boolean { return this.compactState; }
 
+  get foldRevision(): number { return this.projection ? this.projection.revision : -1; }
+
   hasSelection(): boolean {
     return this.currentBufferRange() !== undefined;
   }
@@ -418,11 +427,13 @@ export class TerminalReaderSplit {
         this.panel.dataset.compact = "true";
         this.compactBtn.setAttribute("aria-pressed", "true");
         if (state && this.orientation === "left") {
+          const contentVersion = this.resolveContentVersion(state);
           const initialProj = this.foldTracker.sync(
             state.terminal.buffer.normal,
             state.terminal.cols,
             state.evictionOffset,
             state.terminal.buffer.normal.baseY,
+            contentVersion,
           );
           if (initialProj.folds.length > 0) {
             this.preCompactOrientation = "left";
@@ -490,11 +501,13 @@ export class TerminalReaderSplit {
       this.compactBtn.setAttribute("aria-pressed", "true");
       let foldCount = 0;
       if (state) {
+        const contentVersion = this.resolveContentVersion(state);
         const probeProj = this.foldTracker.sync(
           state.terminal.buffer.normal,
           state.terminal.cols,
           state.evictionOffset,
           state.terminal.buffer.normal.baseY,
+          contentVersion,
         );
         foldCount = probeProj.folds.length;
       }
@@ -587,6 +600,7 @@ export class TerminalReaderSplit {
   reset(): void {
     this.finishDrag();
     this.clearSelection();
+    this.observedBufferVersion += 1;
     this.lastWrittenScrollTop = -1;
     this.lastEvictionOffset = 0;
     this.lastBufferLength = 0;
@@ -604,6 +618,7 @@ export class TerminalReaderSplit {
   handleEvictionOverflow(): void {
     this.finishDrag();
     this.clearSelection();
+    this.observedBufferVersion += 1;
     this.foldTracker?.handleEvictionOverflow();
     this.projection = undefined;
     this.lastSyncedProjection = undefined;
@@ -695,6 +710,7 @@ export class TerminalReaderSplit {
     const typo = this.resolveEffectiveTypography(state, padX);
     const { cellHeight, cellWidth, fontSizePx, letterSpacing, gridWidthPx } = typo;
 
+    const contentVersion = this.resolveContentVersion(state);
     const evictedDelta = evictionOffset - this.lastEvictionOffset;
     let nextProj: FoldProjection | undefined;
     if (compactActive) {
@@ -708,10 +724,10 @@ export class TerminalReaderSplit {
           // ranges never drift onto real output or expose call arguments mid-drag.
           nextProj = this.foldTracker.rebaseFrozen(this.projection, evictedDelta, totalRows);
         } else {
-          nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY);
+          nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY, contentVersion);
         }
       } else {
-        nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY);
+        nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY, contentVersion);
       }
     }
     this.projection = nextProj;
@@ -780,8 +796,19 @@ export class TerminalReaderSplit {
       mutableFrom: normal.baseY,
       pauseMutableRefresh: this.drag?.active === true,
       ...(nextProj ? { foldProjection: nextProj } : {}),
+      ...(contentVersion !== undefined ? { contentVersion } : {}),
     });
     this.syncFoldChips(nextProj, visibleRows, terminal.cols, cellHeight, cellWidth, fontSizePx, padX, gridWidthPx);
+    const foldScans = this.foldTracker ? this.foldTracker.scans : 0;
+    if (foldScans !== this.lastReportedFoldScans) {
+      this.lastReportedFoldScans = foldScans;
+      this.panel.dataset.foldScans = String(foldScans);
+    }
+    const mutableExtractions = this.backdrop.mutableExtractions;
+    if (mutableExtractions !== this.lastReportedMutableExtractions) {
+      this.lastReportedMutableExtractions = mutableExtractions;
+      this.panel.dataset.mutableExtractions = String(mutableExtractions);
+    }
     this.syncLiveButton();
     this.syncCopyButton();
   }
@@ -829,11 +856,39 @@ export class TerminalReaderSplit {
     if (this.copyResetTimer !== undefined) clearTimeout(this.copyResetTimer);
     this.copyResetTimer = undefined;
     for (const fn of this.cleanup.splice(0)) fn();
+    this.detachObservedTerminal();
     this.backdrop.dispose();
     this.panel.remove();
     this.divider.remove();
     delete this.options.stage.dataset.readerSplit;
     this.options.stage.style.removeProperty("--persea-reader-share");
+  }
+
+  private detachObservedTerminal(): void {
+    for (const sub of this.observedTerminalDisposables.splice(0)) {
+      try { sub.dispose(); } catch { /* ignore */ }
+    }
+    this.observedTerminal = undefined;
+  }
+
+  private resolveContentVersion(state: ReaderSplitSyncState): number | undefined {
+    if (state.bufferVersion !== undefined) return state.bufferVersion;
+    const terminal = state.terminal;
+    if (typeof terminal.onWriteParsed !== "function") return undefined;
+    if (this.observedTerminal !== terminal) {
+      this.detachObservedTerminal();
+      this.observedTerminal = terminal;
+      this.observedBufferVersion += 1;
+      this.observedTerminalDisposables.push(
+        terminal.onWriteParsed(() => { this.observedBufferVersion += 1; }),
+      );
+      if (typeof terminal.onResize === "function") {
+        this.observedTerminalDisposables.push(
+          terminal.onResize(() => { this.observedBufferVersion += 1; }),
+        );
+      }
+    }
+    return this.observedBufferVersion;
   }
 
   private isCompactActive(): boolean {

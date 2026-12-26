@@ -900,6 +900,72 @@ async function testNestedJsonAndDimWhitespace(): Promise<void> {
   term.dispose();
 }
 
+async function testContentVersionCacheReuseAndInvalidation(): Promise<void> {
+  const term = makeTerm(100, 12, 600);
+  const call1 = codexHardWrappedCall({ argChunks: ['{"code":"cached_a', 'cached_b', 'cached_c"}'] });
+  const filler = Array.from({ length: 40 }, (_, i) => `scroll-line-${i}`).join("\r\n");
+  await writeTerm(term, `${filler}\r\n${call1}\r\n\x1b[2m    \u2514 done\x1b[0m\r\n`);
+
+  let getLineCalls = 0;
+  const rawBuffer = term.buffer.normal;
+  const countingBuffer = new Proxy(rawBuffer, {
+    get(target, prop, receiver) {
+      if (prop === "getLine") {
+        return (y: number) => {
+          getLineCalls += 1;
+          return target.getLine(y);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const tracker = new CallFoldTracker();
+  let version = 1;
+  const p0 = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+  assertEqual(p0.folds.length, 1, "initial sync detects 1 fold");
+  assert(getLineCalls > 0, "initial sync must scan buffer lines");
+
+  // 20 scroll-only updates with unchanged contentVersion must reuse the cached
+  // projection with ZERO buffer line reads.
+  getLineCalls = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const pScroll = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+    assertEqual(pScroll, p0, `scroll-only sync #${i + 1} must reuse cached projection`);
+  }
+  assertEqual(getLineCalls, 0, `scroll-only updates must scan 0 rows (scanned ${getLineCalls})`);
+
+  // Fold toggle updates projection directly without rescanning buffer lines.
+  const foldId = p0.folds[0]!.id;
+  tracker.toggleExpanded(foldId);
+  const pExpanded = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+  assertEqual(pExpanded.folds[0]!.expanded, true, "fold toggle expands fold");
+  assert(pExpanded.revision > p0.revision, "fold toggle bumps revision");
+  assertEqual(getLineCalls, 0, "fold toggle sync with unchanged contentVersion must not rescan buffer");
+
+  // New parsed terminal output bumps contentVersion -> invalidates cache and detects new fold.
+  const call2 = codexHardWrappedCall({ argChunks: ['{"code":"second_a', 'second_b"}'] });
+  await writeTerm(term, `${call2}\r\n`);
+  version += 1;
+  const pAfterOutput = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+  assertEqual(pAfterOutput.folds.length, 2, "bumped contentVersion detects newly arrived fold");
+  assert(getLineCalls > 0, "new output must trigger rescan");
+
+  // Subsequent scroll-only sync after output reuses the new cached projection.
+  getLineCalls = 0;
+  const pScrollAfterOutput = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+  assertEqual(pScrollAfterOutput, pAfterOutput, "scroll after output reuses updated projection");
+  assertEqual(getLineCalls, 0, "scroll after output must scan 0 rows");
+
+  // Resize (cols change) invalidates cache even before contentVersion increments.
+  term.resize(80, 12);
+  const pResized = tracker.sync(countingBuffer, term.cols, 0, rawBuffer.baseY, version);
+  assert(getLineCalls > 0, "column resize must invalidate fold cache");
+  assert(pResized.revision > pAfterOutput.revision, "column resize bumps revision");
+  term.dispose();
+}
+
 async function main(): Promise<void> {
   await testMultiLineAndResultPreservation();
   await testSoftWrapsAndMixedContinuations();
@@ -913,6 +979,7 @@ async function main(): Promise<void> {
   await testEvictionOffsetStabilityAndHeaderEviction();
   await testIncrementalInPlaceRedrawAndBaseYStraddle();
   await testFrozenRebaseAndEvictionCacheInvalidation();
+  await testContentVersionCacheReuseAndInvalidation();
   console.log("TERMINAL_CALL_FOLDS_UNIT_PASS");
 }
 

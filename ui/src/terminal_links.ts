@@ -2352,3 +2352,72 @@ export function resolveSingleSelectedLink(
     ...(home ? { relative: true as const, home: true as const } : {}),
   });
 }
+
+export type LinkHoverCacheKey = Readonly<{
+  surface: "terminal" | "reader" | "select";
+  row: number;
+  col: number;
+  bufferVersion: number;
+  bufferType: "normal" | "alternate" | "frozen";
+  evictionOffset: number;
+  scrollTop: number;
+  viewportY: number;
+  cols: number;
+  rows: number;
+  generation: number;
+  selectEpoch: number;
+  foldRevision: number;
+  oscRangeKey: string;
+  optionsKey: string;
+}>;
+
+export function linkHoverCacheKeyEqual(a: LinkHoverCacheKey, b: LinkHoverCacheKey): boolean {
+  return a.surface === b.surface
+    && a.row === b.row
+    && a.col === b.col
+    && a.bufferVersion === b.bufferVersion
+    && a.bufferType === b.bufferType
+    && a.evictionOffset === b.evictionOffset
+    && a.scrollTop === b.scrollTop
+    && a.viewportY === b.viewportY
+    && a.cols === b.cols
+    && a.rows === b.rows
+    && a.generation === b.generation
+    && a.selectEpoch === b.selectEpoch
+    && a.foldRevision === b.foldRevision
+    && a.oscRangeKey === b.oscRangeKey
+    && a.optionsKey === b.optionsKey;
+}
+
+/**
+ * Single-entry cache for modifier-hover link resolution. Reuses the last
+ * resolved cell result (hit or miss) across repeated mousemoves over the same
+ * unchanged cell, and invalidates whenever cell coordinates, terminal buffer
+ * version, scroll position, geometry, fold projection, OSC range, or link
+ * resolution context changes.
+ */
+export class LinkHoverCellCache<T> {
+  private lastKey?: LinkHoverCacheKey;
+  private lastValue?: T;
+  private hasEntry = false;
+
+  get(key: LinkHoverCacheKey): Readonly<{ hit: true; value: T }> | Readonly<{ hit: false }> {
+    if (this.hasEntry && this.lastKey && linkHoverCacheKeyEqual(this.lastKey, key)) {
+      return Object.freeze({ hit: true as const, value: this.lastValue as T });
+    }
+    return Object.freeze({ hit: false as const });
+  }
+
+  set(key: LinkHoverCacheKey, value: T): T {
+    this.lastKey = key;
+    this.lastValue = value;
+    this.hasEntry = true;
+    return value;
+  }
+
+  invalidate(): void {
+    this.lastKey = undefined;
+    this.lastValue = undefined;
+    this.hasEntry = false;
+  }
+}

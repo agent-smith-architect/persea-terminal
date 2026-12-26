@@ -76,7 +76,7 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle, setCellText, type CellTypography } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { LinkHoverCellCache, MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkHoverCacheKey, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
 import { ensureRealmHomeDirLoaded, getRealmHomeDir } from "./realm_home_dirs";
@@ -390,6 +390,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private relativeHoverKey = "";
   private relativeActionToken = 0;
   private linkModifierHeld = false;
+  private readonly hoverLinkCache = new LinkHoverCellCache<Readonly<{
+    link: ResolvedTerminalLink;
+    anchor?: LinkAnchorRect;
+    isLiveCell?: boolean;
+    oscSnapshotText?: string;
+  }> | undefined>();
+  private linkHoverFrame?: number;
+  private pendingLinkHover?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
+  private lastAppliedHoverHit?: unknown;
+  private lastAppliedHoverSurface?: "terminal" | "reader" | "select";
+  private terminalBufferVersion = 0;
   private selectionEpoch = 0;
   private beginFileActivationCb?: UnifiedTerminalPageOptions["beginFileActivation"];
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
@@ -3112,8 +3123,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.installLinkInteractions();
 
     this.terminalDisposables.push(
+      this.terminal.onWriteParsed(() => { this.terminalBufferVersion += 1; }),
+      this.terminal.onResize(() => { this.terminalBufferVersion += 1; }),
       this.terminal.onRender(() => this.handleTerminalRender()),
-      this.terminal.buffer.onBufferChange((buffer) => this.bufferChanged(buffer.type)),
+      this.terminal.buffer.onBufferChange((buffer) => {
+        this.terminalBufferVersion += 1;
+        this.bufferChanged(buffer.type);
+      }),
       this.terminal.onScroll((line) => this.handleXtermScroll(line)),
     );
     // Only a real container resize re-fits. A scrollbar appearing or vanishing
@@ -6842,6 +6858,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
     this.discardBacklogCoalesce();
+    this.terminalBufferVersion += 1;
     this.terminal.reset();
     this.terminalCursorHidden = false;
     this.staleFocusAfterKeyboardClose = false;
@@ -7210,7 +7227,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.resetEvictionTracking();
       this.historyBackdrop.hide();
       this.readerSplit.reset();
-      this.terminal.reset();
+      this.terminalBufferVersion += 1;
+    this.terminal.reset();
       this.terminalCursorHidden = false;
       this.applyTerminalGeometry(frame.columns, frame.rows);
     });
@@ -9627,6 +9645,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       foreground: xtermTheme.foreground ?? theme.foreground,
       selectionBackground: xtermTheme.selectionBackground ?? theme.selectionBackground,
       evictionOffset: this.evictionOffset,
+      bufferVersion: this.terminalBufferVersion,
       theme: xtermTheme,
       themeKey: theme.id,
       drawBoldBright: this.terminal.options.drawBoldTextInBrightColors !== false,
@@ -11075,6 +11094,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncLiveLinkHighlight(segments: readonly LinkSegment[] | undefined): void {
+    if (!segments || segments.length === 0) {
+      if (this.lastLiveLinkKey !== "") {
+        this.liveLinkLayer.replaceChildren();
+        this.lastLiveLinkKey = "";
+      }
+      return;
+    }
     const buffer = this.terminal.buffer.active;
     const screenBounds = this.renderedScreen()?.getBoundingClientRect();
     const rangeBounds = this.scrollRange.getBoundingClientRect();
@@ -11083,7 +11109,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const cellWidth = screenBounds && this.terminal.cols > 0
       ? (screenBounds.width / zoom) / this.terminal.cols
       : this.cellWidthPixels;
-    if (!segments || segments.length === 0 || !screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
+    if (!screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
       if (this.lastLiveLinkKey !== "") {
         this.liveLinkLayer.replaceChildren();
         this.lastLiveLinkKey = "";
@@ -11269,6 +11295,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncLiveSearchHighlight(segments: readonly SearchHighlightSegment[] | undefined): void {
+    if (!segments || segments.length === 0) {
+      if (this.lastLiveSearchKey !== "") {
+        this.liveSearchLayer.replaceChildren();
+        this.lastLiveSearchKey = "";
+      }
+      return;
+    }
     const buffer = this.terminal.buffer.active;
     const screenBounds = this.renderedScreen()?.getBoundingClientRect();
     const rangeBounds = this.scrollRange.getBoundingClientRect();
@@ -11277,7 +11310,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const cellWidth = screenBounds && this.terminal.cols > 0
       ? (screenBounds.width / zoom) / this.terminal.cols
       : this.cellWidthPixels;
-    if (!segments || segments.length === 0 || !screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
+    if (!screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
       if (this.lastLiveSearchKey !== "") {
         this.liveSearchLayer.replaceChildren();
         this.lastLiveSearchKey = "";
@@ -11366,20 +11399,35 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.relativeStatVerifier.cancelQueuedHovers();
   }
 
+  private cancelPendingLinkHoverFrame(): void {
+    if (this.linkHoverFrame !== undefined) {
+      cancelAnimationFrame(this.linkHoverFrame);
+      this.linkHoverFrame = undefined;
+    }
+    this.pendingLinkHover = undefined;
+  }
+
   private clearLinkHoverVisuals(forceHighlights = false): void {
+    this.lastAppliedHoverHit = undefined;
+    this.lastAppliedHoverSurface = undefined;
     this.cancelRelativeHover();
     if (forceHighlights || !this.linkUI.pillVisible) {
       this.clearLiteralLinkHighlights();
     }
     this.linkUI.hideStatus();
-    delete this.shell.dataset.linkHover;
+    if (this.shell.dataset.linkHover !== undefined) {
+      delete this.shell.dataset.linkHover;
+    }
   }
 
   private clearActiveOscLink(): void {
     if (!this.activeOscLink) return;
     this.activeOscLink = undefined;
+    this.hoverLinkCache.invalidate();
     this.linkUI.hideStatus();
-    delete this.shell.dataset.linkHover;
+    if (this.shell.dataset.linkHover !== undefined) {
+      delete this.shell.dataset.linkHover;
+    }
   }
 
   private clearLinkHoverState(): void {
@@ -11389,6 +11437,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private clearHoverAndPending(): void {
     this.linkModifierHeld = false;
+    this.cancelPendingLinkHoverFrame();
+    this.hoverLinkCache.invalidate();
     this.lastLinkPointer = undefined;
     this.pendingDesktopLink = undefined;
     this.pendingTouchLink = undefined;
@@ -11405,6 +11455,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.linkUI.hidePill();
     this.clearHoverAndPending();
     this.clearLiteralLinkHighlights();
+  }
+
+  private linkResolveOptionsKey(options: LinkResolveOptions | undefined): string {
+    if (!options) return "";
+    return `${options.filePreviewUrl ?? ""}\0${options.realm ?? ""}\0${options.panePath ?? ""}\0${options.homeDir ?? ""}\0${options.fileBrowserRealms?.join(",") ?? ""}`;
+  }
+
+  private activeOscHoverKey(): string {
+    const osc = this.activeOscLink;
+    if (!osc || osc.generation !== this.generation) return "";
+    const r = osc.range;
+    return `${osc.generation}:${osc.url}:${r.start.x},${r.start.y}-${r.end.x},${r.end.y}`;
   }
 
   private osc8UriForCell(cell: unknown): string | undefined {
@@ -11461,7 +11523,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  private resolveTerminalLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+  private resolveTerminalLinkAtClientPoint(clientX: number, clientY: number, useHoverCache = false): Readonly<{
     link: ResolvedTerminalLink;
     anchor?: LinkAnchorRect;
     isLiveCell: boolean;
@@ -11478,6 +11540,42 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ? buffer.viewportY + (cell.row - historyRows)
       : cell.row;
 
+    const options = this.linkResolveOptions();
+    let cacheKey: LinkHoverCacheKey | undefined;
+    if (useHoverCache) {
+      cacheKey = {
+        surface: "terminal",
+        row: bufferRow,
+        col: cell.column,
+        bufferVersion: this.terminalBufferVersion,
+        bufferType: buffer.type,
+        evictionOffset: this.evictionOffset,
+        scrollTop: this.viewport.scrollTop,
+        viewportY: buffer.viewportY,
+        cols: this.terminal.cols,
+        rows: this.terminal.rows,
+        generation: this.generation,
+        selectEpoch: this.selectEpoch,
+        foldRevision: -1,
+        oscRangeKey: isLiveCell ? this.activeOscHoverKey() : "",
+        optionsKey: this.linkResolveOptionsKey(options),
+      };
+      const cached = this.hoverLinkCache.get(cacheKey);
+      if (cached.hit) return cached.value as Readonly<{
+        link: ResolvedTerminalLink;
+        anchor?: LinkAnchorRect;
+        isLiveCell: boolean;
+        oscSnapshotText?: string;
+      }> | undefined;
+    }
+
+    const store = <T extends Readonly<{
+      link: ResolvedTerminalLink;
+      anchor?: LinkAnchorRect;
+      isLiveCell: boolean;
+      oscSnapshotText?: string;
+    }> | undefined>(value: T): T => (cacheKey ? this.hoverLinkCache.set(cacheKey, value) as T : value);
+
     if (isLiveCell && this.activeOscLink && this.activeOscLink.generation === this.generation
       && this.pointInOscRange(bufferRow, cell.column, this.activeOscLink.range)) {
       const currentText = this.readBufferRangeText(this.activeOscLink.range);
@@ -11485,7 +11583,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.clearActiveOscLink();
         return undefined;
       }
-      return Object.freeze({
+      return store(Object.freeze({
         link: Object.freeze({
           url: this.activeOscLink.url,
           raw: this.activeOscLink.raw,
@@ -11498,7 +11596,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         anchor: this.oscLinkAnchorRect(this.activeOscLink.range),
         isLiveCell: true,
         oscSnapshotText: currentText,
-      });
+      }));
     }
 
     // Check explicit OSC 8 cell metadata directly so first touch taps and
@@ -11506,24 +11604,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // and never fall back to relative-path guesses on an explicit OSC 8 cell.
     const cellOsc = this.resolveOsc8AtBufferCell(buffer, bufferRow, cell.column);
     if (cellOsc) {
-      if (!cellOsc.link) return undefined;
-      return Object.freeze({
+      if (!cellOsc.link) return store(undefined);
+      return store(Object.freeze({
         link: cellOsc.link,
         anchor: this.terminalLinkAnchorRect(cellOsc.link.segments, bufferRow),
         isLiveCell,
-      });
+      }));
     }
 
-    const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column, this.linkResolveOptions());
-    if (!link) return undefined;
-    return Object.freeze({
+    const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column, options);
+    if (!link) return store(undefined);
+    return store(Object.freeze({
       link,
       anchor: this.terminalLinkAnchorRect(link.segments, bufferRow),
       isLiveCell,
-    });
+    }));
   }
 
-  private resolveReaderLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+  private resolveReaderLinkAtClientPoint(clientX: number, clientY: number, useHoverCache = false): Readonly<{
     link: ResolvedTerminalLink;
     anchor?: LinkAnchorRect;
   }> | undefined {
@@ -11532,23 +11630,49 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const zoom = this.localZoomFactor();
     const cell = this.readerSplit.linkCellAtClientPoint(clientX, clientY, zoom);
     if (!cell) return undefined;
+    const options = this.linkResolveOptions();
+    let cacheKey: LinkHoverCacheKey | undefined;
+    if (useHoverCache) {
+      cacheKey = {
+        surface: "reader",
+        row: cell.row,
+        col: cell.col,
+        bufferVersion: this.terminalBufferVersion,
+        bufferType: "normal",
+        evictionOffset: this.evictionOffset,
+        scrollTop: this.readerSplit.scroller.scrollTop,
+        viewportY: 0,
+        cols: this.terminal.cols,
+        rows: this.terminal.rows,
+        generation: this.generation,
+        selectEpoch: this.selectEpoch,
+        foldRevision: this.readerSplit.foldRevision,
+        oscRangeKey: "",
+        optionsKey: this.linkResolveOptionsKey(options),
+      };
+      const cached = this.hoverLinkCache.get(cacheKey);
+      if (cached.hit) return cached.value;
+    }
+    const store = <T extends Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect }> | undefined>(value: T): T =>
+      (cacheKey ? this.hoverLinkCache.set(cacheKey, value) as T : value);
+
     const cellOsc = this.resolveOsc8AtBufferCell(this.terminal.buffer.normal, cell.row, cell.col);
     if (cellOsc) {
-      if (!cellOsc.link) return undefined;
-      return Object.freeze({
+      if (!cellOsc.link) return store(undefined);
+      return store(Object.freeze({
         link: cellOsc.link,
         anchor: this.readerSplit.linkAnchorRect(cellOsc.link.segments, zoom),
-      });
+      }));
     }
-    const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col, this.linkResolveOptions());
-    if (!link) return undefined;
-    return Object.freeze({
+    const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col, options);
+    if (!link) return store(undefined);
+    return store(Object.freeze({
       link,
       anchor: this.readerSplit.linkAnchorRect(link.segments, zoom),
-    });
+    }));
   }
 
-  private resolveFrozenLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+  private resolveFrozenLinkAtClientPoint(clientX: number, clientY: number, useHoverCache = false): Readonly<{
     link: ResolvedTerminalLink;
     anchor?: LinkAnchorRect;
   }> | undefined {
@@ -11573,12 +11697,39 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (relX < 0) return undefined;
     const col = Math.floor(relX / cellWidth);
     if (col < 0 || col >= snapshot.columns) return undefined;
+
+    const options = this.linkResolveOptions();
+    let cacheKey: LinkHoverCacheKey | undefined;
+    if (useHoverCache) {
+      cacheKey = {
+        surface: "select",
+        row: rowIndex,
+        col,
+        bufferVersion: this.terminalBufferVersion,
+        bufferType: "frozen",
+        evictionOffset: 0,
+        scrollTop: this.selectBody.scrollTop,
+        viewportY: 0,
+        cols: snapshot.columns,
+        rows: snapshot.lines.length,
+        generation: this.generation,
+        selectEpoch: this.selectEpoch,
+        foldRevision: -1,
+        oscRangeKey: "",
+        optionsKey: this.linkResolveOptionsKey(options),
+      };
+      const cached = this.hoverLinkCache.get(cacheKey);
+      if (cached.hit) return cached.value;
+    }
+    const store = <T extends Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect }> | undefined>(value: T): T =>
+      (cacheKey ? this.hoverLinkCache.set(cacheKey, value) as T : value);
+
     const frozenRow = snapshot.lines[rowIndex];
     const frozenOscUri = frozenRow?.oscLinks?.[col];
     if (frozenOscUri !== undefined) {
-      if (!frozenOscUri) return undefined;
-      const resolved = resolveOscLinkUri(frozenOscUri, this.linkResolveOptions());
-      if (!resolved) return undefined;
+      if (!frozenOscUri) return store(undefined);
+      const resolved = resolveOscLinkUri(frozenOscUri, options);
+      if (!resolved) return store(undefined);
       let startCol = col;
       while (startCol > 0 && frozenRow?.oscLinks?.[startCol - 1] === frozenOscUri) startCol -= 1;
       let endCol = col + 1;
@@ -11599,10 +11750,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         right: Math.min(visibleRight, rowRect.left + endCol * cellWidth * zoom),
         bottom: Math.min(visibleBottom, rowRect.bottom),
       });
-      return Object.freeze({ link, anchor });
+      return store(Object.freeze({ link, anchor }));
     }
-    const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col, this.linkResolveOptions());
-    if (!link) return undefined;
+    const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col, options);
+    if (!link) return store(undefined);
     const seg = link.segments.find((s) => s.row === rowIndex) ?? link.segments[0];
     const anchor: LinkAnchorRect | undefined = seg
       ? Object.freeze({
@@ -11612,18 +11763,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         bottom: Math.min(visibleBottom, rowRect.bottom),
       })
       : undefined;
-    return Object.freeze({ link, anchor });
+    return store(Object.freeze({ link, anchor }));
   }
 
-  private resolveLinkOnSurface(surface: "terminal" | "reader" | "select", clientX: number, clientY: number): Readonly<{
+  private resolveLinkOnSurface(
+    surface: "terminal" | "reader" | "select",
+    clientX: number,
+    clientY: number,
+    useHoverCache = false,
+  ): Readonly<{
     link: ResolvedTerminalLink;
     anchor?: LinkAnchorRect;
     isLiveCell?: boolean;
     oscSnapshotText?: string;
   }> | undefined {
-    if (surface === "terminal") return this.resolveTerminalLinkAtClientPoint(clientX, clientY);
-    if (surface === "reader") return this.resolveReaderLinkAtClientPoint(clientX, clientY);
-    return this.resolveFrozenLinkAtClientPoint(clientX, clientY);
+    if (surface === "terminal") return this.resolveTerminalLinkAtClientPoint(clientX, clientY, useHoverCache);
+    if (surface === "reader") return this.resolveReaderLinkAtClientPoint(clientX, clientY, useHoverCache);
+    return this.resolveFrozenLinkAtClientPoint(clientX, clientY, useHoverCache);
   }
 
   private isFreshRelativeMiss(link: ResolvedTerminalLink): boolean {
@@ -11814,8 +11970,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       surface: "terminal" | "reader" | "select",
       hit: Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect; isLiveCell?: boolean; oscSnapshotText?: string }>,
     ): void => {
+      if (
+        this.lastAppliedHoverHit === hit
+        && this.lastAppliedHoverSurface === surface
+        && this.shell.dataset.linkHover === "true"
+      ) {
+        return;
+      }
       paintSurfaceLinkHighlight(surface, hit.link);
       this.shell.dataset.linkHover = "true";
+      this.lastAppliedHoverHit = hit;
+      this.lastAppliedHoverSurface = surface;
       this.linkUI.showStatus({
         url: hit.link.url,
         label: hit.link.raw,
@@ -11826,7 +11991,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     const evaluateHoverAt = (surface: "terminal" | "reader" | "select", clientX: number, clientY: number): void => {
       if (this.closed || !this.presented || this.historyDrag?.active || this.readerSplit.isDraggingSelection()) return;
-      const hit = this.resolveLinkOnSurface(surface, clientX, clientY);
+      const hit = this.resolveLinkOnSurface(surface, clientX, clientY, true);
       if (!hit) {
         this.clearLinkHoverState();
         return;
@@ -11875,6 +12040,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       applyHoverVisuals(surface, hit);
     };
 
+    const scheduleHoverEvaluation = (surface: "terminal" | "reader" | "select", clientX: number, clientY: number): void => {
+      this.pendingLinkHover = Object.freeze({ surface, clientX, clientY });
+      if (this.linkHoverFrame !== undefined) return;
+      this.linkHoverFrame = requestAnimationFrame(() => {
+        this.linkHoverFrame = undefined;
+        const pending = this.pendingLinkHover;
+        this.pendingLinkHover = undefined;
+        if (!pending || !this.linkModifierHeld) return;
+        evaluateHoverAt(pending.surface, pending.clientX, pending.clientY);
+      });
+    };
+
     const updateHover = (surface: "terminal" | "reader" | "select", event: MouseEvent): void => {
       if (
         this.closed
@@ -11886,11 +12063,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.lastLinkPointer = Object.freeze({ surface, clientX: event.clientX, clientY: event.clientY });
       if (!isLinkActivationModifier(event)) {
         this.linkModifierHeld = false;
+        this.cancelPendingLinkHoverFrame();
+        this.hoverLinkCache.invalidate();
         this.clearLinkHoverVisuals();
         return;
       }
       this.linkModifierHeld = true;
-      evaluateHoverAt(surface, event.clientX, event.clientY);
+      scheduleHoverEvaluation(surface, event.clientX, event.clientY);
     };
 
     const onModifierKeyDown = (event: KeyboardEvent): void => {
@@ -11899,12 +12078,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.linkModifierHeld = true;
       const pointer = this.lastLinkPointer;
       if (!pointer) return;
-      evaluateHoverAt(pointer.surface, pointer.clientX, pointer.clientY);
+      scheduleHoverEvaluation(pointer.surface, pointer.clientX, pointer.clientY);
     };
 
     const onModifierKeyUp = (event: KeyboardEvent): void => {
       if (!isLinkActivationModifierKey(event.key)) return;
       this.linkModifierHeld = false;
+      this.cancelPendingLinkHoverFrame();
+      this.hoverLinkCache.invalidate();
       this.clearLinkHoverVisuals();
     };
 
@@ -12414,6 +12595,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onSelectHover = (event: MouseEvent) => updateHover("select", event);
     const onSurfaceLeave = () => {
       this.lastLinkPointer = undefined;
+      this.cancelPendingLinkHoverFrame();
+      this.hoverLinkCache.invalidate();
       this.clearLinkHoverState();
     };
     const onTerminalMouseDown = onMouseDownCapture("terminal");
@@ -12514,6 +12697,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => window.removeEventListener("pointercancel", onTouchCancel, true),
       () => window.removeEventListener("blur", onWindowBlur),
       () => document.removeEventListener("visibilitychange", onVisibility),
+      () => { this.cancelPendingLinkHoverFrame(); this.hoverLinkCache.invalidate(); },
     );
   }
 }

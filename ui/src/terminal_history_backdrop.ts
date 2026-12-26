@@ -216,6 +216,13 @@ export type HistoryBackdropSyncParams = Readonly<{
    * scanning, projection, or layout overhead.
    */
   foldProjection?: FoldProjection;
+  /**
+   * Optional monotonic terminal buffer content version (incremented on parsed
+   * output, geometry resize, buffer change, or reset). When unchanged across
+   * scroll-only syncs, already-rendered mutable rows skip redundant cell
+   * extraction while newly scrolled-in rows still render on demand.
+   */
+  contentVersion?: number;
 }>;
 
 type RenderedRow = {
@@ -271,6 +278,8 @@ export class TerminalHistoryBackdrop {
   private activeFoldProjection?: FoldProjection;
   private lastFoldRevision = -1;
   private lastMutableFromAbs = Number.POSITIVE_INFINITY;
+  private lastContentVersion?: number;
+  private mutableRowExtractions = 0;
 
   constructor(options?: Readonly<{ accessible?: boolean }>) {
     const root = document.createElement("div");
@@ -300,6 +309,10 @@ export class TerminalHistoryBackdrop {
     return Object.freeze({ first: this.visibleFirst, end: this.visibleEnd });
   }
 
+  get mutableExtractions(): number {
+    return this.mutableRowExtractions;
+  }
+
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
@@ -307,6 +320,7 @@ export class TerminalHistoryBackdrop {
     this.lastLinkKey = "";
     this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
+    this.lastContentVersion = undefined;
     for (const entry of this.rendered.values()) {
       entry.element.remove();
       entry.element.replaceChildren();
@@ -334,6 +348,7 @@ export class TerminalHistoryBackdrop {
     this.activeFoldProjection = undefined;
     this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
+    this.lastContentVersion = undefined;
   }
 
   sync(params: HistoryBackdropSyncParams): void {
@@ -418,6 +433,10 @@ export class TerminalHistoryBackdrop {
       : sourceTotal;
     const nextMutableFromAbs = params.evictionOffset + mutableFrom;
     const pauseMutable = params.pauseMutableRefresh === true;
+    const mutableContentUnchanged = params.contentVersion !== undefined
+      && this.lastContentVersion !== undefined
+      && params.contentVersion === this.lastContentVersion
+      && nextMutableFromAbs === this.lastMutableFromAbs;
 
     const typography: CellTypography = { fontFamily: params.fontFamily, fontSizePx: params.fontSizePx, cellWidthPx: cellWidth };
     const toAppend = document.createDocumentFragment();
@@ -470,7 +489,8 @@ export class TerminalHistoryBackdrop {
         }
         const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
         const inLiveRegion = srcRow >= mutableFrom;
-        if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
+        if (!pauseMutable && !mutableContentUnchanged && (crossedIntoHistory || inLiveRegion)) {
+          this.mutableRowExtractions += 1;
           const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
           const nextKey = runsContentKey(runs);
           if (existing.contentKey !== nextKey) {
@@ -507,6 +527,7 @@ export class TerminalHistoryBackdrop {
     if (toAppend.childNodes.length > 0) this.rowsLayer.append(toAppend);
     if (!pauseMutable) {
       this.lastMutableFromAbs = nextMutableFromAbs;
+      this.lastContentVersion = params.contentVersion;
     }
 
     this.syncSelection(params.selection);
