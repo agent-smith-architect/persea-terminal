@@ -1005,6 +1005,8 @@ function startFixture(ui, options = {}) {
       resizes: attachment.resizes || 0,
 	  resizeRequests: (attachment.resizeRequests || []).map((request) => ({ ...request })),
       refusals: attachment.refusals || 0,
+      flowSent: attachment.flowSent || 0,
+      flowAcked: attachment.flowAcked || 0,
     })),
   });
 

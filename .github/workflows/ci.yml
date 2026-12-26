@@ -114,6 +114,10 @@ jobs:
             command: npm run test:browser:terminal:core:b
             browsers: chromium webkit
             needs_go: "false"
+          - name: Firefox Desktop
+            command: npm run test:browser:terminal:firefox
+            browsers: firefox
+            needs_go: "false"
           - name: Slow Link Chromium
             command: npm run test:slow-link-private-stack:chromium
             browsers: chromium

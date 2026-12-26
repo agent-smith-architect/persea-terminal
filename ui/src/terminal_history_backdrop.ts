@@ -279,6 +279,7 @@ export class TerminalHistoryBackdrop {
   private lastFoldRevision = -1;
   private lastMutableFromAbs = Number.POSITIVE_INFINITY;
   private lastContentVersion?: number;
+  private lastSyncedScrollTop = Number.NaN;
   private mutableRowExtractions = 0;
 
   constructor(options?: Readonly<{ accessible?: boolean }>) {
@@ -313,6 +314,10 @@ export class TerminalHistoryBackdrop {
     return this.mutableRowExtractions;
   }
 
+  get syncedScrollTop(): number {
+    return this.lastSyncedScrollTop;
+  }
+
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
@@ -321,6 +326,7 @@ export class TerminalHistoryBackdrop {
     this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     this.lastContentVersion = undefined;
+    this.lastSyncedScrollTop = Number.NaN;
     for (const entry of this.rendered.values()) {
       entry.element.remove();
       entry.element.replaceChildren();
@@ -349,6 +355,7 @@ export class TerminalHistoryBackdrop {
     this.lastFoldRevision = -1;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     this.lastContentVersion = undefined;
+    this.lastSyncedScrollTop = Number.NaN;
   }
 
   sync(params: HistoryBackdropSyncParams): void {
@@ -533,6 +540,7 @@ export class TerminalHistoryBackdrop {
     this.syncSelection(params.selection);
     this.syncSearchHighlights(this.activeSearchSegments);
     this.syncLinkHighlight(this.activeLinkSegments);
+    this.lastSyncedScrollTop = params.scrollTop;
   }
 
   syncSearchHighlights(segments: readonly SearchHighlightSegment[] | undefined): void {

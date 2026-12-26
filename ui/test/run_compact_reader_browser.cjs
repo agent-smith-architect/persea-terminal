@@ -969,7 +969,9 @@ async function run() {
     // 11. Finding #8 & #7 coarse-pointer mobile verification at 320x568 and 390x844:
     //     selecting text causes ZERO vertical shift of the Reader toolbar/reading surface,
     //     and closing Reader on coarse pointer preserves mobile keyboard posture (does not focus xterm textarea).
-    for (const vp of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
+    //     Playwright Firefox does not support mobile touch context emulation (`isMobile: true`),
+    //     so run the mobile loop on Chromium and WebKit while keeping all desktop checks on Firefox.
+    if (ENGINE !== "firefox") for (const vp of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
       await control({ reset: true, switchSessions: false });
       const mCtx = await browser.newContext({
         viewport: vp,
@@ -1030,6 +1032,17 @@ async function run() {
       const perfCtx = await browser.newContext({ viewport: DESKTOP, ignoreHTTPSErrors: true });
       perfCtx.setDefaultTimeout(15_000);
       const perfPage = await perfCtx.newPage();
+      const perfProblems = [];
+      perfPage.on("console", (msg) => {
+        if (msg.type() === "error" || msg.type() === "warning") perfProblems.push(`${msg.type()}: ${msg.text()}`);
+      });
+      perfPage.on("pageerror", (err) => perfProblems.push(`pageerror: ${err.message}`));
+      await perfPage.addInitScript(() => {
+        window.__csp = [];
+        document.addEventListener("securitypolicyviolation", (event) => {
+          window.__csp.push(`${event.violatedDirective}: ${event.blockedURI || event.sample || "inline"}`);
+        });
+      });
       await openTerminal(perfPage, fixture, api);
       const filler = Array.from({ length: 45 }, (_, i) => `PERF_SCROLL_ROW_${String(i).padStart(2, "0")}`).join("\r\n");
       const firstCall = codexCall(GREEN_HEADER, ['{"code":"perf_one_a', 'perf_one_b', 'perf_one_c"}']);
@@ -1119,6 +1132,8 @@ async function run() {
       });
       const afterToggle = await perfPage.evaluate(() => Number(document.querySelector(".persea-unified-reader")?.dataset.foldScans ?? -1));
       assert.equal(afterToggle, afterOutput.scans, `Fold toggle should reuse cached folds without rescanning (${afterOutput.scans} -> ${afterToggle})`);
+      const perfCsp = await perfPage.evaluate(() => window.__csp || []);
+      assert.deepEqual([...perfProblems, ...perfCsp], [], "perf page console, pageerror, and CSP must stay completely clean");
       await perfCtx.close();
     }
 

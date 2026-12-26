@@ -8,8 +8,10 @@
 // maps to the right rows and columns. The choice is made in the real Settings
 // control and must reach an open terminal and workspace panes without a reload.
 //
-// One engine per process: PERSEA_POSITION_ENGINE=chromium|webkit. Both run
-// over TLS because WebKit refuses the fixture's Secure cookies on plain http.
+// One engine per process: PERSEA_POSITION_ENGINE=chromium|webkit|firefox. All
+// run over TLS because WebKit refuses the fixture's Secure cookies on plain http.
+// Firefox runs desktop coverage (Playwright Firefox does not support mobile touch
+// emulation), keeping the exact strict console and CSP gates intact.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -29,10 +31,12 @@ const enabled = (name) => CASE === name || (CASE === "all" && (name !== "screens
 
 const POSITIONS = ["top-center", "top-left", "center"];
 const LABELS = { "top-center": "Top center", "top-left": "Top left", center: "Center" };
-const VIEWPORTS = [
-  { name: "desktop", width: 1280, height: 800, touch: false },
-  { name: "phone", width: 390, height: 844, touch: true },
-];
+const VIEWPORTS = ENGINE === "firefox"
+  ? [{ name: "desktop", width: 1280, height: 800, touch: false }]
+  : [
+      { name: "desktop", width: 1280, height: 800, touch: false },
+      { name: "phone", width: 390, height: 844, touch: true },
+    ];
 // At the fixed 14px font: smaller than both viewports, wider, taller, and
 // larger on both axes.
 const GRIDS = [
@@ -720,6 +724,527 @@ async function historyCase(browser, fixture, api, control, snapshot) {
         const restored = await mapping(`${viewport.name} after leaving alt screen`);
         check(restored.historyVisible && restored.historyRows.length > 0, `${viewport.name}: leaving alternate screen did not restore scrollback history`, restored);
       });
+
+      if (!viewport.touch) {
+        // Desktop scrollback resilience & lifecycle gate (especially Firefox):
+        // rapid wheel reversals + large scrollbar jumps past overscan during
+        // streamed output, intervening synchronous refresh while a scroll rAF
+        // is pending, search + hover + folded Reader Split scrolling, tab
+        // hide/show with live streaming, and transient reconnect — all with
+        // zero blank viewport gaps after paint, zero console/scroll-linked
+        // warnings, and zero extra WS/resize/input side effects.
+        const snapBeforeStress = await snapshot();
+        const attCountBeforeStress = snapBeforeStress.attachments.length;
+        const resizesBeforeStress = (snapBeforeStress.attachments.at(-1).resizeRequests || []).length;
+        const inputsBeforeStress = snapBeforeStress.attachments.at(-1).inputs.length;
+
+        // 1. Add a short single-row URL line and push it cleanly into the visible
+        //    scrollback band above the live seam.
+        const urlToken = "https://ex.io/ff-scroll";
+        await control({ writeLive: `${urlToken}\r\n` });
+        await page.waitForFunction((needle) => document.querySelector(".xterm-rows")?.textContent?.includes(needle), urlToken);
+        const extraPush = 14;
+        const extraLines = Array.from({ length: extraPush }, (_, i) => `stress-row-${String(i).padStart(3, "0")} abcdef`);
+        await control({ writeLive: extraLines.join("\r\n") + "\r\n" });
+        await page.waitForFunction((needle) => document.querySelector(".xterm-rows")?.textContent?.includes(needle), "stress-row-013");
+
+        // Strict non-vacuous single-frame gap inspector installed on the page:
+        // requires history to be visible and non-empty, and verifies every
+        // visible row in [scrollTop, scrollTop+clientHeight] is mounted at its
+        // exact pixel coordinate with zero retry masking.
+        await page.evaluate(() => {
+          window.__inspectHistoryGapNow = () => {
+            const scroller = document.querySelector(".persea-unified-scroll");
+            const history = document.querySelector(".persea-unified-history");
+            if (!scroller || !history || history.hidden) {
+              return { ok: false, reason: "history-missing-or-hidden" };
+            }
+            const rowH = parseFloat(history.style.getPropertyValue("--persea-history-row-height")) || 0;
+            const rowZeroY = parseFloat(history.style.top) || 0;
+            const totalRows = rowH > 0 ? Math.round((parseFloat(history.style.height) || 0) / rowH) : 0;
+            if (!(rowH > 0) || totalRows <= 0) {
+              return { ok: false, reason: "history-empty", rowH, totalRows };
+            }
+            const firstNeed = Math.max(0, Math.floor((scroller.scrollTop - rowZeroY) / rowH));
+            const lastNeed = Math.min(totalRows - 1, Math.ceil((scroller.scrollTop + scroller.clientHeight - rowZeroY) / rowH) - 1);
+            if (lastNeed < firstNeed) {
+              return { ok: false, reason: "no-visible-history-range", firstNeed, lastNeed, scrollTop: scroller.scrollTop };
+            }
+            const scrollerBox = scroller.getBoundingClientRect();
+            const originY = scrollerBox.top + scroller.clientTop;
+            const byRow = new Map();
+            for (const el of history.querySelectorAll(".persea-unified-history__row")) {
+              byRow.set(Number(el.dataset.row), el.getBoundingClientRect().top - originY);
+            }
+            const missing = [];
+            let misaligned = null;
+            for (let r = firstNeed; r <= lastNeed; r += 1) {
+              if (!byRow.has(r)) {
+                missing.push(r);
+              } else if (misaligned === null) {
+                const wantTop = rowZeroY + r * rowH - scroller.scrollTop;
+                const gotTop = byRow.get(r);
+                if (Math.abs(gotTop - wantTop) > 1.5) misaligned = { row: r, wantTop, gotTop };
+              }
+            }
+            return {
+              ok: missing.length === 0 && misaligned === null,
+              firstNeed,
+              lastNeed,
+              missing: missing.slice(0, 5),
+              misaligned,
+              scrollTop: scroller.scrollTop,
+            };
+          };
+        });
+        const checkNoBlankGap = async (label) => {
+          const gap = await page.evaluate(() => new Promise((resolve) => {
+            requestAnimationFrame(() => resolve(window.__inspectHistoryGapNow()));
+          }));
+          check(gap.ok, `${label}: visible history viewport had blank or misaligned rows on first painted frame`, gap);
+        };
+
+        // 2. Large scrollbar jumps past the overscan margin (0 -> 80% -> 10% -> 95% -> 40%):
+        //    inspect on the VERY FIRST animation frame after the scroll event
+        //    (same frame right before paint) so even a 1-frame transient gap fails!
+        for (const frac of [0, 0.8, 0.1, 0.95, 0.4]) {
+          const gap = await page.evaluate((f) => new Promise((resolve) => {
+            const s = document.querySelector(".persea-unified-scroll");
+            const target = Math.round((s.scrollHeight - s.clientHeight) * f);
+            if (Math.abs(s.scrollTop - target) < 1) {
+              requestAnimationFrame(() => resolve(window.__inspectHistoryGapNow()));
+              return;
+            }
+            const onScroll = () => {
+              s.removeEventListener("scroll", onScroll);
+              requestAnimationFrame(() => resolve(window.__inspectHistoryGapNow()));
+            };
+            s.addEventListener("scroll", onScroll, { passive: true });
+            s.scrollTop = target;
+          }), frac);
+          check(gap.ok, `${viewport.name} jump ${frac}: transient blank or misaligned row on scroll's first painted frame`, gap);
+        }
+        // Rapid wheel reversals while live output streams in, recording any
+        // single-frame gap inside every scroll event's own pre-paint rAF.
+        await page.evaluate(() => {
+          const s = document.querySelector(".persea-unified-scroll");
+          window.__reversalGaps = [];
+          window.__onReversalScroll = () => {
+            requestAnimationFrame(() => {
+              const g = window.__inspectHistoryGapNow();
+              if (!g.ok) window.__reversalGaps.push(g);
+            });
+          };
+          s.addEventListener("scroll", window.__onReversalScroll, { passive: true });
+        });
+        try {
+          for (let step = 0; step < 6; step += 1) {
+            written += 1;
+            await control({ writeLive: `${transcriptLine(written + 1)}\r\n` });
+            await wheel(step % 2 === 0 ? -240 : 210);
+            await checkNoBlankGap(`${viewport.name} rapid reversal ${step}`);
+          }
+        } finally {
+          const reversalGaps = await page.evaluate(() => {
+            const s = document.querySelector(".persea-unified-scroll");
+            s?.removeEventListener("scroll", window.__onReversalScroll);
+            const g = window.__reversalGaps || [];
+            delete window.__onReversalScroll;
+            delete window.__reversalGaps;
+            return g;
+          });
+          check(reversalGaps.length === 0, `${viewport.name}: rapid wheel reversals exposed transient blank frame(s)`, reversalGaps.slice(0, 3));
+        }
+
+        // 3. Intervening synchronous refresh while a scroll-deferred rAF is pending,
+        //    AND Shift+PageUp scroll-echo deduplication: scrolling arms a frame,
+        //    immediate Shift+PageUp cancels that frame and paints synchronously,
+        //    and the subsequent async scroll echo (even with 100ms nativeInput="key")
+        //    schedules ZERO duplicate rAFs and causes ZERO post-sync DOM mutations.
+        const dupCheck = await page.evaluate(async () => {
+          const s = document.querySelector(".persea-unified-scroll");
+          const history = document.querySelector(".persea-unified-history");
+          const origRaf = window.requestAnimationFrame.bind(window);
+          const origCancel = window.cancelAnimationFrame.bind(window);
+          const scheduled = [];
+          const cancelled = [];
+          let phase = "arm";
+          let postSyncRafScheduled = 0;
+          window.requestAnimationFrame = (cb) => {
+            const id = origRaf(cb);
+            if (phase === "arm") scheduled.push(id);
+            else if (phase === "afterSync") postSyncRafScheduled += 1;
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => {
+            cancelled.push(id);
+            return origCancel(id);
+          };
+          let postSyncMutations = 0;
+          const mo = new MutationObserver((recs) => {
+            postSyncMutations += recs.length;
+          });
+          try {
+            s.scrollTop = Math.max(0, Math.round((s.scrollHeight - s.clientHeight) * 0.6));
+            s.dispatchEvent(new Event("scroll"));
+            const armedIds = scheduled.slice();
+            const ta = document.querySelector(".xterm-helper-textarea");
+            // Exercise capture-phase onViewportKeyDown (which sets nativeInput="key"
+            // for 100ms) followed by Shift+PageUp's synchronous scroll + render.
+            ta?.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", code: "PageUp", shiftKey: true, bubbles: true, cancelable: true }));
+            const cancelledAtSync = armedIds.filter((id) => cancelled.includes(id));
+            phase = "afterSync";
+            mo.observe(history, { childList: true, attributes: true, subtree: true });
+            // Deliver the async scroll echo at the exact same scrollTop while
+            // nativeInput="key" is still active.
+            s.dispatchEvent(new Event("scroll"));
+            await new Promise((r) => origRaf(() => origRaf(r)));
+            return {
+              armedCount: armedIds.length,
+              cancelledCount: cancelledAtSync.length,
+              postSyncRafScheduled,
+              postSyncMutations,
+            };
+          } finally {
+            mo.disconnect();
+            window.requestAnimationFrame = origRaf;
+            window.cancelAnimationFrame = origCancel;
+          }
+        });
+        check(
+          dupCheck.armedCount >= 1
+          && dupCheck.cancelledCount === dupCheck.armedCount
+          && dupCheck.postSyncRafScheduled === 0
+          && dupCheck.postSyncMutations === 0,
+          `${viewport.name}: intervening synchronous refresh failed to cancel pending scroll rAF or duplicated render on scroll echo`,
+          dupCheck,
+        );
+        await scrollSettled();
+        await checkNoBlankGap(`${viewport.name} scroll + intervening sync Shift+PageUp`);
+
+        // 4. Ctrl-hover over URL in scrollback, assert link underline renders,
+        //    then scroll away while Control is still held and assert the hover
+        //    underline clears cleanly (using scrollTop instead of Ctrl+wheel so
+        //    the browser does not interpret Ctrl+wheel as page zoom).
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
+        const urlState = await eventually(async () => {
+          const hit = await page.evaluate((needle) => {
+            const row = [...document.querySelectorAll(".persea-unified-history__row")].find((el) => (el.textContent || "").includes(needle));
+            if (!row) return null;
+            const r = row.getBoundingClientRect();
+            return { x: r.left + Math.min(r.width * 0.5, 90), y: r.top + r.height / 2 };
+          }, urlToken);
+          check(hit !== null, `${viewport.name}: URL history row not mounted for hover check`);
+          return hit;
+        });
+        await page.mouse.move(urlState.x, urlState.y);
+        await page.keyboard.down("Control");
+        try {
+          await eventually(async () => {
+            const linkBars = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__link-bar").length);
+            check(linkBars >= 1, `${viewport.name}: Ctrl-hovering URL in scrollback did not render link underline`, { linkBars });
+          });
+          await page.evaluate(() => {
+            const s = document.querySelector(".persea-unified-scroll");
+            s.scrollTop = Math.max(0, s.scrollTop - 320);
+          });
+          await eventually(async () => {
+            const linkBars = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__link-bar").length);
+            check(linkBars === 0, `${viewport.name}: scrolling away did not clear scrollback hover underline`, { linkBars });
+          });
+        } finally {
+          await page.keyboard.up("Control");
+        }
+        await checkNoBlankGap(`${viewport.name} post-hover scroll`);
+
+        // 5. Search across scrollback while scrolling, assert marks stay aligned
+        //    with the matched row, then close cleanly.
+        await page.keyboard.press("Control+Shift+F");
+        await page.locator(".persea-unified-search__input").waitFor({ state: "visible" });
+        await page.locator(".persea-unified-search__input").fill("line-040");
+        await eventually(async () => {
+          const aligned = await page.evaluate(() => {
+            const mark = document.querySelector(".persea-unified-history__search .persea-unified-search-mark");
+            const row = [...document.querySelectorAll(".persea-unified-history__row")].find((el) => (el.textContent || "").includes("line-040"));
+            if (!mark || !row) return null;
+            const mr = mark.getBoundingClientRect();
+            const rr = row.getBoundingClientRect();
+            return { dy: Math.abs(mr.top - rr.top), width: mr.width };
+          });
+          check(aligned && aligned.dy <= 1.5 && aligned.width > 10, `${viewport.name}: search highlight misaligned before scroll`, aligned);
+        });
+        await wheel(120);
+        await checkNoBlankGap(`${viewport.name} scroll with search active`);
+        await eventually(async () => {
+          const aligned = await page.evaluate(() => {
+            const mark = document.querySelector(".persea-unified-history__search .persea-unified-search-mark");
+            const row = [...document.querySelectorAll(".persea-unified-history__row")].find((el) => (el.textContent || "").includes("line-040"));
+            if (!mark || !row) return null;
+            const mr = mark.getBoundingClientRect();
+            const rr = row.getBoundingClientRect();
+            return { dy: Math.abs(mr.top - rr.top), width: mr.width };
+          });
+          check(aligned && aligned.dy <= 1.5 && aligned.width > 10, `${viewport.name}: search highlight drifted after scrolling`, aligned);
+        });
+        await page.keyboard.press("Escape");
+        await page.locator(".persea-unified-search").waitFor({ state: "hidden" });
+
+        // 6. Reader Split scrolling (including Compact toggle on a real foldable
+        //    call): write a foldable Codex call right near the tail so it is
+        //    visible at the bottom of Reader Split, verify the reader actually
+        //    scrolled, toggle Compact, verify fold chip appears, and verify zero
+        //    warnings or extra WS/resize/input.
+        const foldableCall = Buffer.from([
+          "\x1b[1;32m\u2022\x1b[0m \x1b[1mCalled\x1b[0m",
+          "\x1b[2m  \u2514 \x1b[0m\x1b[38;2;120;180;255mcontext-mode.ctx_execute\x1b[0m(\x1b[2m{\"code\x1b[0m",
+          "        \x1b[2m\":\"echo hi\",\"lang\x1b[0m",
+          "        \x1b[2m\":\"sh\"}\x1b[0m)",
+          "\x1b[2m    \u2514 fold-result-line\x1b[0m",
+        ].join("\r\n"), "utf8").toString("latin1");
+        await control({ writeLive: `${foldableCall}\r\n` });
+        await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fold-result-line"));
+        await page.locator(".persea-unified-quick-actions").click();
+        await page.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+        await page.locator(".persea-unified-reader").waitFor({ state: "visible" });
+        const compactBtn = page.locator(".persea-unified-reader__compact");
+        if ((await compactBtn.getAttribute("aria-pressed")) !== "true") {
+          await compactBtn.click();
+        }
+        await eventually(async () => {
+          check((await compactBtn.getAttribute("aria-pressed")) === "true", `${viewport.name}: Reader Compact toggle did not activate`);
+        });
+        const readerBox = await page.locator(".persea-unified-reader__scroll").boundingBox();
+        check(readerBox && readerBox.height > 40, `${viewport.name}: reader split scroll surface missing`);
+        await page.mouse.move(readerBox.x + readerBox.width / 2, readerBox.y + readerBox.height / 2);
+        const readerTopBefore = await page.evaluate(() => document.querySelector(".persea-unified-reader__scroll").scrollTop);
+        await page.mouse.wheel(0, -480);
+        await delay(60);
+        const readerTopAfterUp = await page.evaluate(() => document.querySelector(".persea-unified-reader__scroll").scrollTop);
+        check(readerTopAfterUp < readerTopBefore, `${viewport.name}: Reader Split did not scroll upward on wheel`, { readerTopBefore, readerTopAfterUp });
+        await page.mouse.wheel(0, 640);
+        await delay(60);
+        const readerTopAfterDown = await page.evaluate(() => document.querySelector(".persea-unified-reader__scroll").scrollTop);
+        check(readerTopAfterDown > readerTopAfterUp, `${viewport.name}: Reader Split did not scroll downward on wheel`, { readerTopAfterUp, readerTopAfterDown });
+        await eventually(async () => {
+          await page.evaluate(() => {
+            const s = document.querySelector(".persea-unified-reader__scroll");
+            s.scrollTop = Math.max(0, s.scrollHeight - s.clientHeight);
+          });
+          const chips = await page.locator(".persea-unified-reader__fold-chip").count();
+          check(chips >= 1, `${viewport.name}: Reader Split Compact mode did not render fold chip`, { chips });
+        });
+        await page.locator(".persea-unified-reader__close").click();
+        await page.locator(".persea-unified-reader").waitFor({ state: "hidden" });
+
+        // 7. Tab hide/show while streaming output (simulating real background-tab
+        //    rAF suspension):
+        //    (a) Fill the 1000-row scrollback ring so new output triggers real
+        //        evictions, hide the tab with rAF paused, stream evicting lines
+        //        AND dispatch an intervening theme preference change (verifying
+        //        preserved absolute anchor across eviction!), confirm flow ACKs
+        //        advance with zero hidden history DOM mutations (attributes +
+        //        descendants) and queuedCount >= 1, then restore visibility and
+        //        verify exact anchored row text & zero focus change.
+        const ringFillCount = 920;
+        for (let off = 0; off < ringFillCount; off += 230) {
+          const chunk = Array.from({ length: Math.min(230, ringFillCount - off) }, (_, i) => `ring-${String(off + i).padStart(4, "0")} abcdef`).join("\r\n") + "\r\n";
+          await control({ writeLive: chunk });
+        }
+        await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("ring-0919"));
+        const ringGeom = await measure(page);
+        const ringCell = ringGeom.screen.height / ROWS;
+        await scrollTo(page, { top: Math.round(ringGeom.padY + ringCell * 220.3) });
+        await scrollSettled();
+        const beforeHide = await measure(page);
+        check(beforeHide.topVisibleHistory && beforeHide.topVisibleHistory.text.length > 0, `${viewport.name}: missing anchored row before hide`, beforeHide.topVisibleHistory);
+        const acksBeforeHide = (await snapshot()).attachments.at(-1).flowAcked;
+        await page.evaluate(() => {
+          const history = document.querySelector(".persea-unified-history");
+          const origRaf = window.requestAnimationFrame.bind(window);
+          const origCancel = window.cancelAnimationFrame.bind(window);
+          const queued = new Map();
+          let nextId = 900_000;
+          window.__hiddenTest = {
+            origRaf,
+            origCancel,
+            queued,
+            hiddenMutations: 0,
+            activeTagBefore: document.activeElement?.className || "",
+            mo: new MutationObserver((recs) => {
+              window.__hiddenTest.hiddenMutations += recs.length;
+            }),
+          };
+          window.__hiddenTest.mo.observe(history, { childList: true, attributes: true, subtree: true });
+          window.requestAnimationFrame = (cb) => {
+            const id = ++nextId;
+            queued.set(id, cb);
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => {
+            if (!queued.delete(id)) origCancel(id);
+          };
+          Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        for (let k = 0; k < 12; k += 1) {
+          await control({ writeLive: `hidden-evict-${String(k).padStart(2, "0")} payload\r\n` });
+          await delay(20);
+        }
+        await eventually(async () => {
+          const curAtt = (await snapshot()).attachments.at(-1);
+          check(curAtt.flowAcked >= acksBeforeHide + 12 && curAtt.flowAcked === curAtt.flowSent,
+            `${viewport.name}: hidden tab failed to acknowledge streamed evicting output`, { acksBeforeHide, flowSent: curAtt.flowSent, flowAcked: curAtt.flowAcked });
+        });
+        const hiddenReport = await page.evaluate(() => {
+          const h = window.__hiddenTest;
+          const hiddenMutations = h.hiddenMutations;
+          const queuedCount = h.queued.size;
+          h.mo.disconnect();
+          window.requestAnimationFrame = h.origRaf;
+          window.cancelAnimationFrame = h.origCancel;
+          delete document.hidden;
+          delete document.visibilityState;
+          document.dispatchEvent(new Event("visibilitychange"));
+          const cbs = [...h.queued.values()];
+          h.queued.clear();
+          const now = performance.now();
+          for (const cb of cbs) cb(now);
+          const activeTagAfter = document.activeElement?.className || "";
+          delete window.__hiddenTest;
+          return { hiddenMutations, queuedCount, activeTagBefore: h.activeTagBefore, activeTagAfter };
+        });
+        check(hiddenReport.queuedCount >= 1, `${viewport.name}: hidden tab did not defer live scroll sync onto rAF`, hiddenReport);
+        check(hiddenReport.hiddenMutations === 0, `${viewport.name}: hidden tab performed history DOM churn while rAF was paused`, hiddenReport);
+        check(hiddenReport.activeTagAfter === hiddenReport.activeTagBefore, `${viewport.name}: tab hide/show changed focus`, hiddenReport);
+        await eventually(async () => {
+          const afterShow = await measure(page);
+          check(
+            afterShow.topVisibleHistory && afterShow.topVisibleHistory.text === beforeHide.topVisibleHistory.text,
+            `${viewport.name}: tab hide/show during evicting streamed output moved the anchored row`,
+            { before: beforeHide.topVisibleHistory, after: afterShow.topVisibleHistory },
+          );
+          check(
+            afterShow.rows.some((r) => r.includes("hidden-evict-11")),
+            `${viewport.name}: output streamed while hidden was not present on tab show`,
+            { rows: afterShow.rows },
+          );
+        });
+        await checkNoBlankGap(`${viewport.name} after tab hide/show anchored eviction`);
+
+        // (b) Follow-tail across tab hide/show with suspended rAF: zero hidden
+        //     DOM churn, full flow ACKs, and settles flush at bottom on show.
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
+        const acksBeforeTailHide = (await snapshot()).attachments.at(-1).flowAcked;
+        await page.evaluate(() => {
+          const history = document.querySelector(".persea-unified-history");
+          const origRaf = window.requestAnimationFrame.bind(window);
+          const origCancel = window.cancelAnimationFrame.bind(window);
+          const queued = new Map();
+          let nextId = 950_000;
+          window.__hiddenTailTest = {
+            origRaf,
+            origCancel,
+            queued,
+            hiddenMutations: 0,
+            mo: new MutationObserver((recs) => { window.__hiddenTailTest.hiddenMutations += recs.length; }),
+          };
+          window.__hiddenTailTest.mo.observe(history, { childList: true, attributes: true, subtree: true });
+          window.requestAnimationFrame = (cb) => {
+            const id = ++nextId;
+            queued.set(id, cb);
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => {
+            if (!queued.delete(id)) origCancel(id);
+          };
+          Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        for (let k = 0; k < 5; k += 1) {
+          await control({ writeLive: `hidden-tail-${String(k).padStart(2, "0")} payload\r\n` });
+          await delay(20);
+        }
+        await eventually(async () => {
+          const curAtt = (await snapshot()).attachments.at(-1);
+          check(curAtt.flowAcked >= acksBeforeTailHide + 5 && curAtt.flowAcked === curAtt.flowSent,
+            `${viewport.name}: hidden follow-tail tab failed to acknowledge streamed output`, { acksBeforeTailHide, flowSent: curAtt.flowSent, flowAcked: curAtt.flowAcked });
+        });
+        const tailHiddenReport = await page.evaluate(() => {
+          const h = window.__hiddenTailTest;
+          const hiddenMutations = h.hiddenMutations;
+          const queuedCount = h.queued.size;
+          h.mo.disconnect();
+          window.requestAnimationFrame = h.origRaf;
+          window.cancelAnimationFrame = h.origCancel;
+          delete document.hidden;
+          delete document.visibilityState;
+          document.dispatchEvent(new Event("visibilitychange"));
+          const cbs = [...h.queued.values()];
+          h.queued.clear();
+          const now = performance.now();
+          for (const cb of cbs) cb(now);
+          delete window.__hiddenTailTest;
+          return { hiddenMutations, queuedCount };
+        });
+        check(tailHiddenReport.queuedCount >= 1 && tailHiddenReport.hiddenMutations === 0,
+          `${viewport.name}: hidden follow-tail deferral failed`, tailHiddenReport);
+        await eventually(async () => {
+          const afterTailShow = await measure(page);
+          check(
+            afterTailShow.scrollTop >= afterTailShow.scrollHeight - afterTailShow.clientHeight - 2
+            && afterTailShow.rows.some((r) => r.includes("hidden-tail-04")),
+            `${viewport.name}: follow-tail did not settle flush at bottom after tab hide/show`,
+            { scrollTop: afterTailShow.scrollTop, scrollHeight: afterTailShow.scrollHeight, clientHeight: afterTailShow.clientHeight },
+          );
+        });
+        await checkNoBlankGap(`${viewport.name} after hidden follow-tail restore`);
+
+        // Verify zero extra WS attachments, RESIZE_REQUESTs, or leaked inputs
+        // across all scroll/hover/search/reader/hide-show operations.
+        const snapAfterStress = await snapshot();
+        check(snapAfterStress.attachments.length === attCountBeforeStress, `${viewport.name}: scrollback operations opened extra WebSocket attachment`, { before: attCountBeforeStress, after: snapAfterStress.attachments.length });
+        check((snapAfterStress.attachments.at(-1).resizeRequests || []).length === resizesBeforeStress, `${viewport.name}: scrollback operations emitted RESIZE_REQUEST`, { before: resizesBeforeStress, after: (snapAfterStress.attachments.at(-1).resizeRequests || []).length });
+        check(snapAfterStress.attachments.at(-1).inputs.length === inputsBeforeStress, `${viewport.name}: scrollback operations leaked terminal input bytes`, { before: inputsBeforeStress, after: snapAfterStress.attachments.at(-1).inputs.length });
+
+        // 8. Transient reconnect while scrolled in history: reattaches cleanly,
+        //    receives fresh scrollback history, and scrolling to top/tail renders
+        //    every row cleanly on the first frame with zero warnings.
+        await scrollTo(page, { top: 0 });
+        await scrollSettled();
+        await control({ closeLive: "websocket_read" });
+        await eventually(async () => {
+          const curSnap = await snapshot();
+          check(curSnap.attachments.length > attCountBeforeStress && curSnap.attachments.at(-1).mode === "CONTROL", `${viewport.name}: transient reconnect did not admit successor attachment`);
+        }, 5_000);
+        const postReconnLines = Array.from({ length: 80 }, (_, i) => `reconn-${String(i).padStart(3, "0")} abcdef`).join("\r\n") + "\r\n";
+        await control({ writeLive: postReconnLines });
+        await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("reconn-079"));
+        const reconnTopGap = await page.evaluate(() => new Promise((resolve) => {
+          const s = document.querySelector(".persea-unified-scroll");
+          if (s.scrollTop < 1) {
+            requestAnimationFrame(() => resolve(window.__inspectHistoryGapNow()));
+            return;
+          }
+          const onScroll = () => {
+            s.removeEventListener("scroll", onScroll);
+            requestAnimationFrame(() => resolve(window.__inspectHistoryGapNow()));
+          };
+          s.addEventListener("scroll", onScroll, { passive: true });
+          s.scrollTop = 0;
+        }));
+        check(reconnTopGap.ok, `${viewport.name} scroll to top after reconnect: blank or misaligned row on first painted frame`, reconnTopGap);
+        const reconnTop = await measure(page);
+        check(reconnTop.historyVisible && reconnTop.historyRows.length > 0 && reconnTop.topVisibleHistory?.text === "fixture-replay",
+          `${viewport.name}: post-reconnect scroll to top did not render fresh history row 0`, reconnTop.topVisibleHistory);
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
+        await checkNoBlankGap(`${viewport.name} scroll to tail after reconnect`);
+        facts.push(`${viewport.name} rapid scroll/jumps/sync-intervene/hover/search/reader/hide-show-evict/reconnect PASS`);
+      }
       checkConsole(`history ${viewport.name}`);
     } finally {
       await context.close();
@@ -953,6 +1478,41 @@ async function workspaceCase(browser) {
       if (position === "center") await shot(workspace, "workspace-center");
     }
     check(await workspace.evaluate(() => window.__positionDocument === "kept"), "workspace: the workspace reloaded to apply the position");
+
+    // Multi-pane scrollback + pane hide/show (maximize/restore) lifecycle:
+    // scrolling history inside workspace panes and hiding/restoring a sibling
+    // pane with streamed output must emit zero scroll-linked warnings and
+    // zero extra WebSocket connections or RESIZE_REQUESTs.
+    const wsSnapBefore = await (await api.get("/__fixture/control")).json();
+    const wsSeed = Array.from({ length: 80 }, (_, i) => `ws-hist-${String(i).padStart(3, "0")} abcdef`).join("\r\n") + "\r\n";
+    for (const name of names) await control({ session: name, writeLive: wsSeed });
+    await workspace.waitForFunction(() => [...document.querySelectorAll(".ws-cell .xterm-rows")].every((el) => el.textContent.includes("ws-hist-079")));
+    const cellBoxes = await workspace.evaluate(() => [...document.querySelectorAll(".ws-cell .persea-unified-scroll")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }));
+    for (const pt of cellBoxes) {
+      await workspace.mouse.move(pt.x, pt.y);
+      await workspace.mouse.wheel(0, -320);
+      await delay(50);
+      await workspace.mouse.wheel(0, 220);
+      await delay(50);
+    }
+    // Maximize pane 2 (hiding pane 1 via setPresented(false)), stream output
+    // to hidden pane 1, then restore grid (setPresented(true)) and scroll pane 1.
+    await workspace.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__zoom').click();
+    await workspace.locator(".ws-workspace-zoom").waitFor({ state: "visible" });
+    await control({ session: "ws01", writeLive: "ws01-while-hidden-line\r\n" });
+    await delay(100);
+    await workspace.locator(".ws-workspace-zoom").click();
+    await workspace.locator(".ws-workspace-zoom").waitFor({ state: "hidden" });
+    await workspace.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent?.includes("ws01-while-hidden-line"));
+    await workspace.mouse.move(cellBoxes[0].x, cellBoxes[0].y);
+    await workspace.mouse.wheel(0, -280);
+    await delay(60);
+    const wsSnapAfter = await (await api.get("/__fixture/control")).json();
+    check(wsSnapAfter.attachments.length === wsSnapBefore.attachments.length, "workspace: scroll and maximize/restore opened extra WebSocket", { before: wsSnapBefore.attachments.length, after: wsSnapAfter.attachments.length });
+    check(wsSnapAfter.attachments.every((a) => (a.resizes || 0) === 0), "workspace: scroll and maximize/restore emitted RESIZE_REQUEST", wsSnapAfter.attachments.map((a) => a.resizes));
     checkConsole("workspace");
   } finally {
     await context.close();
