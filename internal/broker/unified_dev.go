@@ -639,7 +639,12 @@ func (effects *UnifiedDevPaneEffects) issueGuarded(ctx context.Context, session 
 	case outcome := <-result:
 		return outcome.err
 	case <-unit.done:
-		return errors.New("unified observer is unavailable")
+		select {
+		case outcome := <-result:
+			return outcome.err
+		default:
+			return errors.New("unified observer is unavailable")
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(10 * time.Second):

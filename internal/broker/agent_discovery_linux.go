@@ -114,6 +114,17 @@ type agentDiscoveryEnv struct {
 	codexHomeDir     string
 	expectedUID      uint32
 	queryCodexDaemon func(ctx context.Context, codexHomeDir string, expectedUID uint32) ([]codexLoadedThread, bool)
+	onProcScan       func()
+	onProcLocksRead  func()
+}
+
+func candidatesNeedProcScan(candidates []discoveryCandidate) bool {
+	for _, cand := range candidates {
+		if !(cand.Kind == "codex" && cand.LiveMarker != nil) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveEnvAbsDir(envKey string, expectedUID uint32) string {
@@ -165,6 +176,38 @@ func (e agentDiscoveryEnv) effectiveCodexDir() string {
 		return filepath.Join(e.homeDir, ".codex")
 	}
 	return ""
+}
+
+type procRootAgentInspector struct {
+	procRoot string
+}
+
+func (p procRootAgentInspector) Inspect(ctx context.Context, pid int) (agentProcInfo, error) {
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return agentProcInfo{}, ctx.Err()
+		default:
+		}
+	}
+	full, err := readFullProcStat(p.procRoot, pid)
+	if err != nil {
+		return agentProcInfo{}, err
+	}
+	return agentProcInfo{
+		PID:       full.PID,
+		PPID:      full.PPID,
+		State:     full.State,
+		StartTime: full.StartTime,
+		UID:       full.UID,
+	}, nil
+}
+
+func procInspectorForEnv(env agentDiscoveryEnv) agentProcInspector {
+	if env.procRoot == "" || env.procRoot == "/proc" {
+		return nil
+	}
+	return procRootAgentInspector{procRoot: env.procRoot}
 }
 
 func readFullProcStat(procRoot string, pid int) (fullProcInfo, error) {
@@ -469,8 +512,14 @@ func linuxDevMinor(dev uint64) uint32 {
 	return uint32(dev&0xff) | uint32((dev>>12)&^uint64(0xff))
 }
 
-func parseProcLocksFLOCKForPID(raw []byte, wantPID int) map[procLockKey]bool {
-	locked := map[procLockKey]bool{}
+type procLocksCache struct {
+	loaded bool
+	ok     bool
+	byPID  map[int]map[procLockKey]bool
+}
+
+func parseProcLocksFLOCKByPID(raw []byte) map[int]map[procLockKey]bool {
+	byPID := map[int]map[procLockKey]bool{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if line == "" {
 			continue
@@ -482,7 +531,7 @@ func parseProcLocksFLOCKForPID(raw []byte, wantPID int) map[procLockKey]bool {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[4])
-		if err != nil || pid != wantPID {
+		if err != nil || pid <= 0 {
 			continue
 		}
 		devParts := strings.Split(fields[5], ":")
@@ -495,7 +544,46 @@ func parseProcLocksFLOCKForPID(raw []byte, wantPID int) map[procLockKey]bool {
 		if err1 != nil || err2 != nil || err3 != nil || ino == 0 {
 			continue
 		}
-		locked[procLockKey{major: uint32(maj), minor: uint32(minVal), ino: ino}] = true
+		set := byPID[pid]
+		if set == nil {
+			set = map[procLockKey]bool{}
+			byPID[pid] = set
+		}
+		set[procLockKey{major: uint32(maj), minor: uint32(minVal), ino: ino}] = true
+	}
+	return byPID
+}
+
+func (c *procLocksCache) locksForPID(env agentDiscoveryEnv, wantPID int) (map[procLockKey]bool, bool) {
+	if !c.loaded {
+		c.loaded = true
+		if env.onProcLocksRead != nil {
+			env.onProcLocksRead()
+		}
+		locksFile, err := os.Open(filepath.Join(env.procRoot, "locks"))
+		if err != nil {
+			c.ok = false
+			return nil, false
+		}
+		raw, err := io.ReadAll(io.LimitReader(locksFile, maxProcLocksBytes+1))
+		_ = locksFile.Close()
+		if err != nil || len(raw) > maxProcLocksBytes {
+			c.ok = false
+			return nil, false
+		}
+		c.byPID = parseProcLocksFLOCKByPID(raw)
+		c.ok = true
+	}
+	if !c.ok {
+		return nil, false
+	}
+	return c.byPID[wantPID], true
+}
+
+func parseProcLocksFLOCKForPID(raw []byte, wantPID int) map[procLockKey]bool {
+	locked := parseProcLocksFLOCKByPID(raw)[wantPID]
+	if locked == nil {
+		return map[procLockKey]bool{}
 	}
 	return locked
 }
@@ -509,20 +597,18 @@ func resolveAntigravityViaProcLocks(
 	env agentDiscoveryEnv,
 	presenceDir string,
 	fgPID int,
+	locksCache *procLocksCache,
 ) (string, discoveryOutcome) {
 	if ctx != nil && ctx.Err() != nil {
 		return "", discoveryUnavailable
 	}
-	locksFile, err := os.Open(filepath.Join(env.procRoot, "locks"))
-	if err != nil {
+	if locksCache == nil {
+		locksCache = &procLocksCache{}
+	}
+	locked, ok := locksCache.locksForPID(env, fgPID)
+	if !ok {
 		return "", discoveryUnavailable
 	}
-	raw, err := io.ReadAll(io.LimitReader(locksFile, maxProcLocksBytes+1))
-	_ = locksFile.Close()
-	if err != nil || len(raw) > maxProcLocksBytes {
-		return "", discoveryUnavailable
-	}
-	locked := parseProcLocksFLOCKForPID(raw, fgPID)
 	if len(locked) == 0 {
 		return "", discoveryNotPresent
 	}
@@ -640,7 +726,7 @@ func resolveAntigravityViaProcLocks(
 // resolveAntigravityProcess checks open FDs of an `agy` process (falling back
 // to /proc/locks when /proc/<pid>/fd returns EACCES under cross-GID broker
 // sandboxing) for a single valid UUID lock under `<home>/.gemini/antigravity-cli/presence/`.
-func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, paneRawPath string, requireForeground bool) (discoveredAgent, discoveryOutcome) {
+func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, paneRawPath string, requireForeground bool, locksCache *procLocksCache) (discoveredAgent, discoveryOutcome) {
 	if env.homeDir == "" {
 		return discoveredAgent{}, discoveryUnavailable
 	}
@@ -754,7 +840,7 @@ func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, paneP
 
 	if useProcLocks {
 		var lockOutcome discoveryOutcome
-		foundUUID, lockOutcome = resolveAntigravityViaProcLocks(ctx, env, presenceDir, fg.PID)
+		foundUUID, lockOutcome = resolveAntigravityViaProcLocks(ctx, env, presenceDir, fg.PID, locksCache)
 		if lockOutcome == discoveryUnavailable {
 			return discoveredAgent{}, discoveryUnavailable
 		}
@@ -1598,6 +1684,12 @@ func discoverBatchAgents(
 	if len(candidates) == 0 || (env.homeDir == "" && env.claudeConfigDir == "" && env.codexHomeDir == "") {
 		return res
 	}
+	if !candidatesNeedProcScan(candidates) {
+		return res
+	}
+	if env.onProcScan != nil {
+		env.onProcScan()
+	}
 	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
 	if !ok {
 		for _, cand := range candidates {
@@ -1608,6 +1700,7 @@ func discoverBatchAgents(
 
 	var codexPanes []codexPaneCandidate
 	reservedCodexThreads := map[string]bool{}
+	locksCache := &procLocksCache{}
 	for _, cand := range candidates {
 		if cand.Kind == "codex" && cand.LiveMarker != nil {
 			if cand.LiveMarker.ID != "" {
@@ -1625,7 +1718,7 @@ func discoverBatchAgents(
 		}
 		switch cand.Kind {
 		case "antigravity":
-			disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, cand.PaneRawPath, true)
+			disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, cand.PaneRawPath, true, locksCache)
 			if outcome == discoveryMatched {
 				res.Matched[cand.Key] = disc
 			} else if outcome == discoveryUnavailable {
@@ -1706,9 +1799,62 @@ func discoverSinglePaneAgent(ctx context.Context, env agentDiscoveryEnv, paneID 
 		return discoveredAgent{}, fgOutcome
 	}
 	if canon == "antigravity" {
-		return resolveAntigravityProcess(ctx, env, panePID, fg, "", true)
+		return resolveAntigravityProcess(ctx, env, panePID, fg, "", true, nil)
 	}
 	return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
+}
+
+// parseSyntheticProcGen extracts (PID, Start) from a synthetic process/inferred
+// witness generation ("proc-<pid>-<start>") minted by applyDiscoveredAgent.
+func parseSyntheticProcGen(gen string) (int, uint64, bool) {
+	if !strings.HasPrefix(gen, "proc-") {
+		return 0, 0, false
+	}
+	rest := strings.TrimPrefix(gen, "proc-")
+	pidStr, startStr, ok := strings.Cut(rest, "-")
+	if !ok || pidStr == "" || startStr == "" || strings.Contains(startStr, "-") {
+		return 0, 0, false
+	}
+	if pidStr[0] < '1' || pidStr[0] > '9' || startStr[0] < '1' || startStr[0] > '9' {
+		return 0, 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, 0, false
+	}
+	start, err := strconv.ParseUint(startStr, 10, 64)
+	if err != nil || start == 0 {
+		return 0, 0, false
+	}
+	return pid, start, true
+}
+
+// probeInferredCodexProcess checks whether an inferred Codex process witness
+// ("proc-<pid>-<start>") has definitively exited during a targeted probe on an
+// inactive pane. It NEVER performs single-pane Codex thread inference and never
+// returns discoveryMatched:
+//   - discoveryNotPresent: exact (PID, StartTime, expectedUID) is definitively dead/reused.
+//   - discoveryUnavailable: non-synthetic generation, unreadable /proc, or the
+//     matching process is still alive (thread identity remains uncorroborated).
+func probeInferredCodexProcess(ctx context.Context, env agentDiscoveryEnv, expectGen string) discoveryOutcome {
+	if ctx != nil && ctx.Err() != nil {
+		return discoveryUnavailable
+	}
+	pid, start, ok := parseSyntheticProcGen(expectGen)
+	if !ok {
+		return discoveryUnavailable
+	}
+	info, err := readFullProcStat(env.procRoot, pid)
+	if err != nil {
+		if isDefinitiveProcAbsence(err) {
+			return discoveryNotPresent
+		}
+		return discoveryUnavailable
+	}
+	if isDeadProcState(info.State) || info.UID != env.expectedUID || info.StartTime != start {
+		return discoveryNotPresent
+	}
+	return discoveryUnavailable
 }
 
 // reconcileHookedAgentPane verifies a corroborated live Claude or Antigravity
@@ -1755,7 +1901,7 @@ func reconcileHookedAgentPane(
 			return discoveredAgent{}, discoveryNotPresent
 		}
 		if canon == "antigravity" {
-			return resolveAntigravityProcess(ctx, env, panePID, fg, "", true)
+			return resolveAntigravityProcess(ctx, env, panePID, fg, "", true, nil)
 		}
 		return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
 	}
@@ -1778,7 +1924,7 @@ func reconcileHookedAgentPane(
 		return discoveredAgent{}, discoveryNotPresent
 	}
 	if canon == "antigravity" {
-		return resolveAntigravityProcess(ctx, env, panePID, hp, "", false)
+		return resolveAntigravityProcess(ctx, env, panePID, hp, "", false, nil)
 	}
 	return resolveClaudeProcess(ctx, env, panePID, hp, paneID, false)
 }

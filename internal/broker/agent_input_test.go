@@ -1,6 +1,9 @@
 package broker
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -286,5 +289,165 @@ func TestGuardedAgentInputSucceedsWithLinkedShadowSessionAndRejectsInactivePane(
 	}
 	if res, err := runGuardedAgentInput(d.tmux, work.Authority, otherPane, []byte("echo NO\r"), "", false); err != nil || res.code != "stale_target" {
 		t.Fatalf("expected stale_target for other-session pane, got outcome=%+v err=%v", res, err)
+	}
+}
+
+func TestGuardedAgentInputPinnedPaneRefusesActivePaneSwitch(t *testing.T) {
+	t.Parallel()
+	d := newDisposable(t)
+	d.tmux.Label = "main"
+	d.run("new-session", "-d", "-s", "work", "sh")
+	paneA := d.run("display-message", "-p", "-t", "=work:", "#{pane_id}")
+	paneB := d.run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=work:", "sh")
+
+	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
+	var work proto.Session
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		inv := srv.inventoryServer(d.tmux, 32)
+		for _, s := range inv.Sessions {
+			if s.Name == "work" {
+				work = s
+			}
+		}
+		if work.PaneCommand == "sh" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if work.Authority.SessionID == "" {
+		t.Fatalf("work session missing")
+	}
+
+	// Step 1 on active paneA returns Pane == paneA in agent_input_ok.
+	var wire1 bytes.Buffer
+	srv.agentInput(&lockedWriter{w: &wire1}, proto.Control{
+		Type:       "agent_input",
+		Authority:  &work.Authority,
+		InputBytes: []byte("# draftA"),
+	})
+	frame1, err := proto.ReadFrame(&wire1)
+	if err != nil {
+		t.Fatalf("read step-1 reply: %v", err)
+	}
+	ctrl1, err := proto.DecodeControl(frame1.Payload)
+	if err != nil || ctrl1.Type != "agent_input_ok" || ctrl1.Pane != paneA {
+		t.Fatalf("expected agent_input_ok with Pane=%s, got %+v err=%v", paneA, ctrl1, err)
+	}
+
+	// Switch active pane to paneB, then send pinned step 2 with ExpectedPaneID=paneA.
+	d.run("select-pane", "-t", paneB)
+	var wire2 bytes.Buffer
+	srv.agentInput(&lockedWriter{w: &wire2}, proto.Control{
+		Type:           "agent_input",
+		Authority:      &work.Authority,
+		InputBytes:     []byte("printf 'LEAKED_TO_B\\n'\r"),
+		ExpectedPaneID: paneA,
+	})
+	frame2, err := proto.ReadFrame(&wire2)
+	if err != nil {
+		t.Fatalf("read step-2 reply: %v", err)
+	}
+	ctrl2, err := proto.DecodeControl(frame2.Payload)
+	if err != nil || ctrl2.Type != "agent_input_refused" || ctrl2.Code != "precondition_failed" {
+		t.Fatalf("expected precondition_failed when active pane switched from %s to %s, got %+v err=%v", paneA, paneB, ctrl2, err)
+	}
+	capB, err := guardedSnapshot(d.tmux, work.Authority, paneB, 30)
+	if err != nil {
+		t.Fatalf("snapshot paneB: %v", err)
+	}
+	if strings.Contains(capB.Output, "LEAKED_TO_B") {
+		t.Fatalf("pinned input leaked into paneB: %q", capB.Output)
+	}
+
+	// Pinned send targeting current active paneB succeeds and reports Pane == paneB.
+	var wire3 bytes.Buffer
+	srv.agentInput(&lockedWriter{w: &wire3}, proto.Control{
+		Type:           "agent_input",
+		Authority:      &work.Authority,
+		InputBytes:     []byte("# pinnedB"),
+		ExpectedPaneID: paneB,
+	})
+	frame3, err := proto.ReadFrame(&wire3)
+	if err != nil {
+		t.Fatalf("read step-3 reply: %v", err)
+	}
+	ctrl3, err := proto.DecodeControl(frame3.Payload)
+	if err != nil || ctrl3.Type != "agent_input_ok" || ctrl3.Pane != paneB {
+		t.Fatalf("expected agent_input_ok with Pane=%s, got %+v err=%v", paneB, ctrl3, err)
+	}
+}
+
+func TestRunGuardedAgentInputDistinguishesPreStartFromDeliveryUnknown(t *testing.T) {
+	// Not parallel: swaps package-level agentInputCommandRunner.
+	origRunner := agentInputCommandRunner
+	t.Cleanup(func() { agentInputCommandRunner = origRunner })
+
+	server := config.TmuxServer{Label: "main", SocketPath: "/tmp/nonexistent-test.sock"}
+	auth := proto.Authority{
+		Realm:          "test",
+		Server:         "main",
+		UID:            uint32(os.Getuid()),
+		SelectorKind:   "socket_path",
+		SelectorValue:  server.SocketPath,
+		BootID:         "11111111-2222-3333-4444-555555555555",
+		ServerPID:      1234,
+		ServerStart:    5678,
+		SessionID:      "$1",
+		SessionCreated: 1700000000,
+	}
+
+	// 1. Pre-start failure (cmd.Start failed) -> definitive error (maps to input_failed).
+	agentInputCommandRunner = func(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+		return false, "", "", errors.New("fork/exec tmux: no such file or directory")
+	}
+	if _, err := runGuardedAgentInput(server, auth, "%1", []byte("hi\r"), "", false); err == nil {
+		t.Fatalf("expected error on pre-start failure")
+	}
+
+	// 2. Post-start timeout / exit error with no sentinel -> delivery_unknown (never stale_target/input_failed).
+	agentInputCommandRunner = func(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+		return true, "", "lost server", context.DeadlineExceeded
+	}
+	out, err := runGuardedAgentInput(server, auth, "%1", []byte("hi\r"), "", false)
+	if err != nil || out.code != "delivery_unknown" {
+		t.Fatalf("expected delivery_unknown after post-start timeout, got outcome=%+v err=%v", out, err)
+	}
+
+	// 3. Post-start zero exit with empty stdout (e.g., pane exited between send and display-message) -> delivery_unknown.
+	agentInputCommandRunner = func(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+		return true, "", "", nil
+	}
+	out, err = runGuardedAgentInput(server, auth, "%1", []byte("exit\r"), "", false)
+	if err != nil || out.code != "delivery_unknown" {
+		t.Fatalf("expected delivery_unknown when no sentinel was emitted after start, got outcome=%+v err=%v", out, err)
+	}
+
+	// 4. Explicit rejection sentinels retain definitive precondition_failed / stale_target.
+	extractSentinel := func(script, suffix string) string {
+		for _, tok := range strings.FieldsFunc(script, func(r rune) bool {
+			return r == '\'' || r == '\t' || r == '\n' || r == ' '
+		}) {
+			if strings.HasPrefix(tok, "PERSEA_") && strings.HasSuffix(tok, "_"+suffix) {
+				return tok
+			}
+		}
+		t.Fatalf("missing sentinel %s in script:\n%s", suffix, script)
+		return ""
+	}
+	agentInputCommandRunner = func(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+		return true, extractSentinel(stdin, "AGENT_FAIL") + "\t1\tvim\n", "", nil
+	}
+	out, err = runGuardedAgentInput(server, auth, "%1", []byte("hi"), "sh", true)
+	if err != nil || out.code != "precondition_failed" || out.paneCommand != "vim" || !out.alternate {
+		t.Fatalf("expected definitive precondition_failed, got outcome=%+v err=%v", out, err)
+	}
+
+	agentInputCommandRunner = func(ctx context.Context, argv []string, stdin string) (bool, string, string, error) {
+		return true, extractSentinel(stdin, "AGENT_STALE") + "\n", "", nil
+	}
+	out, err = runGuardedAgentInput(server, auth, "%1", []byte("hi"), "", false)
+	if err != nil || out.code != "stale_target" {
+		t.Fatalf("expected definitive stale_target, got outcome=%+v err=%v", out, err)
 	}
 }

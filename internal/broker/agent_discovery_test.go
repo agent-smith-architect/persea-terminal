@@ -3,6 +3,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -891,5 +893,257 @@ func TestCodexDiscoveryPaneRawPathFallback(t *testing.T) {
 		if !codexTitleMatches("⠋ "+title+" | repo", title) {
 			t.Fatalf("expected spinner-prefixed Codex title for %q to match", title)
 		}
+	}
+}
+
+func TestDiscoverBatchSkipsProcScanForHookOnlyCodexAndSharesProcLocksOnce(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not trigger EACCES when running as root")
+	}
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	homeDir := filepath.Join(root, "home")
+	projectDir := filepath.Join(root, "proj")
+	presenceDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "presence")
+	for _, d := range []string{procRoot, presenceDir, projectDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid := uint32(os.Geteuid())
+
+	// 1. Hook-only Codex candidate batch MUST skip /proc enumeration entirely.
+	var procScans atomic.Int32
+	var locksReads atomic.Int32
+	env := agentDiscoveryEnv{
+		procRoot:        procRoot,
+		homeDir:         homeDir,
+		expectedUID:     uid,
+		onProcScan:      func() { procScans.Add(1) },
+		onProcLocksRead: func() { locksReads.Add(1) },
+	}
+	hookOnly := discoverBatchAgents(context.Background(), env, []discoveryCandidate{
+		{Key: "cx1", PaneID: "%1", PanePID: 100, Kind: "codex", LiveMarker: &proto.AgentMarker{Kind: "codex", ID: "01a2991c-0001-7000-8000-000000000001"}},
+		{Key: "cx2", PaneID: "%2", PanePID: 101, Kind: "codex", LiveMarker: &proto.AgentMarker{Kind: "codex", ID: "01a2991c-0002-7000-8000-000000000002"}},
+	}, nil)
+	if procScans.Load() != 0 {
+		t.Fatalf("hook-only Codex batch scanned /proc %d times, want 0", procScans.Load())
+	}
+	if len(hookOnly.Matched) != 0 || len(hookOnly.Unavailable) != 0 {
+		t.Fatalf("unexpected result for hook-only Codex batch: %+v", hookOnly)
+	}
+
+	// 2. Multiple Antigravity panes hitting /proc/<pid>/fd EACCES MUST read/parse /proc/locks ONCE per batch.
+	uuid1 := "bf2d070e-473e-4cb9-b8d4-431580f5e1c2"
+	uuid2 := "a32391d0-8c0c-4473-ada0-e9b648b943fc"
+	uuid3 := "11111111-2222-4333-8444-555555555555"
+	var st [3]*syscall.Stat_t
+	for i, u := range []string{uuid1, uuid2, uuid3} {
+		p := filepath.Join(presenceDir, u+".lock")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st[i] = fi.Sys().(*syscall.Stat_t)
+	}
+	locksContent := fmt.Sprintf(
+		"1: FLOCK ADVISORY WRITE 901 %02x:%02x:%d 0 EOF\n"+
+			"2: FLOCK ADVISORY WRITE 911 %02x:%02x:%d 0 EOF\n"+
+			"3: FLOCK ADVISORY WRITE 921 %02x:%02x:%d 0 EOF\n",
+		linuxDevMajor(uint64(st[0].Dev)), linuxDevMinor(uint64(st[0].Dev)), st[0].Ino,
+		linuxDevMajor(uint64(st[1].Dev)), linuxDevMinor(uint64(st[1].Dev)), st[1].Ino,
+		linuxDevMajor(uint64(st[2].Dev)), linuxDevMinor(uint64(st[2].Dev)), st[2].Ino,
+	)
+	if err := os.WriteFile(filepath.Join(procRoot, "locks"), []byte(locksContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i, base := range []int{900, 910, 920} {
+		writeFakeProc(t, procRoot, base, 1, base, uint64(36000+i), base+1, "bash", uint64(1000+i), "", nil)
+		writeFakeProc(t, procRoot, base+1, base, base+1, uint64(36000+i), base+1, "agy", uint64(2000+i), "", nil)
+		fdDir := filepath.Join(procRoot, strconv.Itoa(base+1), "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+	}
+
+	batch := discoverBatchAgents(context.Background(), env, []discoveryCandidate{
+		{Key: "a1", PaneID: "%1", PanePID: 900, Kind: "antigravity", PaneRawPath: projectDir},
+		{Key: "a2", PaneID: "%2", PanePID: 910, Kind: "antigravity", PaneRawPath: projectDir},
+		{Key: "a3", PaneID: "%3", PanePID: 920, Kind: "antigravity", PaneRawPath: projectDir},
+	}, nil)
+	if procScans.Load() != 1 {
+		t.Fatalf("expected 1 /proc scan for 3 agy panes, got %d", procScans.Load())
+	}
+	if locksReads.Load() != 1 {
+		t.Fatalf("expected /proc/locks to be parsed ONCE per batch across 3 agy panes, got %d", locksReads.Load())
+	}
+	if batch.Matched["a1"].ID != uuid1 || batch.Matched["a2"].ID != uuid2 || batch.Matched["a3"].ID != uuid3 {
+		t.Fatalf("shared /proc/locks cache mismatched IDs: %+v", batch.Matched)
+	}
+}
+
+func TestProbeInferredCodexProcessDeathVsStillRunningAndAgentProbe(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	if err := os.MkdirAll(procRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Geteuid())
+
+	// Alive matching process: PID 501, start 7001.
+	writeFakeProc(t, procRoot, 501, 1, 501, 35300, 501, "codex", 7001, "", nil)
+	// Recycled PID: PID 502 has different start time 9999 (witness expected 7002).
+	writeFakeProc(t, procRoot, 502, 1, 502, 35301, 502, "bash", 9999, "", nil)
+	// Zombie process: PID 503 with matching start 7003 but state 'Z'.
+	zombieDir := filepath.Join(procRoot, "503")
+	if err := os.MkdirAll(zombieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zombieStat := "503 (codex) Z 1 503 503 35302 503 0 0 0 0 0 0 0 0 0 20 0 1 0 7003 0 0\n"
+	if err := os.WriteFile(filepath.Join(zombieDir, "stat"), []byte(zombieStat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// PID 504 does not exist (ENOENT -> definitively dead).
+
+	env := agentDiscoveryEnv{
+		procRoot:    procRoot,
+		homeDir:     root,
+		expectedUID: uid,
+	}
+
+	// Still running -> MUST stay discoveryUnavailable (never infer single-pane thread!).
+	if got := probeInferredCodexProcess(context.Background(), env, "proc-501-7001"); got != discoveryUnavailable {
+		t.Fatalf("still-running inferred Codex must return discoveryUnavailable, got %v", got)
+	}
+	// Non-synthetic generation -> discoveryUnavailable.
+	if got := probeInferredCodexProcess(context.Background(), env, "hook-gen-1"); got != discoveryUnavailable {
+		t.Fatalf("non-synthetic generation must return discoveryUnavailable, got %v", got)
+	}
+	// Recycled PID (start mismatch) -> definitive death (discoveryNotPresent).
+	if got := probeInferredCodexProcess(context.Background(), env, "proc-502-7002"); got != discoveryNotPresent {
+		t.Fatalf("recycled PID inferred Codex must return discoveryNotPresent, got %v", got)
+	}
+	// Zombie state -> definitive death (discoveryNotPresent).
+	if got := probeInferredCodexProcess(context.Background(), env, "proc-503-7003"); got != discoveryNotPresent {
+		t.Fatalf("zombie inferred Codex must return discoveryNotPresent, got %v", got)
+	}
+	// Missing PID (ENOENT) -> definitive death (discoveryNotPresent).
+	if got := probeInferredCodexProcess(context.Background(), env, "proc-504-7004"); got != discoveryNotPresent {
+		t.Fatalf("missing PID inferred Codex must return discoveryNotPresent, got %v", got)
+	}
+	// Unreadable /proc/<pid>/stat (non-ENOENT) -> conservative discoveryUnavailable.
+	if os.Geteuid() != 0 {
+		writeFakeProc(t, procRoot, 505, 1, 505, 35303, 505, "codex", 7005, "", nil)
+		statPath := filepath.Join(procRoot, "505", "stat")
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+		if got := probeInferredCodexProcess(context.Background(), env, "proc-505-7005"); got != discoveryUnavailable {
+			t.Fatalf("unreadable /proc stat must fail closed as discoveryUnavailable, got %v", got)
+		}
+	}
+
+	// End-to-end broker agentProbe against disposable tmux with inactive pane.
+	d := newDisposable(t)
+	d.tmux.Label = "main"
+	d.run("new-session", "-d", "-s", "work", "sh")
+	inactivePane := d.run("display-message", "-p", "-t", "=work:", "#{pane_id}")
+	activePane := d.run("split-window", "-P", "-F", "#{pane_id}", "-t", "=work:", "sh")
+	d.run("select-pane", "-t", activePane)
+
+	srv := &Server{
+		config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}},
+		discoveryEnv: func(uint32) agentDiscoveryEnv {
+			return env
+		},
+	}
+	inv := srv.inventoryServer(d.tmux, 32)
+	var auth proto.Authority
+	for _, sess := range inv.Sessions {
+		if sess.Name == "work" {
+			auth = sess.Authority
+			break
+		}
+	}
+	if auth.SessionID == "" {
+		t.Fatalf("work session missing from inventory: %+v", inv.Sessions)
+	}
+
+	runProbe := func(agentGen string) string {
+		t.Helper()
+		var wire bytes.Buffer
+		srv.agentProbe(&lockedWriter{w: &wire}, proto.Control{
+			Type:      proto.ControlAgentProbe,
+			Authority: &auth,
+			Pane:      inactivePane,
+			AgentGen:  agentGen,
+			AgentKind: "codex",
+			AgentID:   "01a2991c-0001-7000-8000-000000000001",
+		})
+		frame, err := proto.ReadFrame(&wire)
+		if err != nil {
+			t.Fatalf("read probe reply: %v", err)
+		}
+		ctrl, err := proto.DecodeControl(frame.Payload)
+		if err != nil || ctrl.Type != proto.ControlAgentProbeOK {
+			t.Fatalf("unexpected probe reply: %+v err=%v", ctrl, err)
+		}
+		return ctrl.Mode
+	}
+
+	if mode := runProbe("proc-504-7004"); mode != proto.AgentWitnessAbsent {
+		t.Fatalf("dead inferred Codex on inactive pane: mode=%q want %q", mode, proto.AgentWitnessAbsent)
+	}
+	if mode := runProbe("proc-502-7002"); mode != proto.AgentWitnessAbsent {
+		t.Fatalf("recycled PID inferred Codex on inactive pane: mode=%q want %q", mode, proto.AgentWitnessAbsent)
+	}
+	if mode := runProbe("proc-501-7001"); mode != proto.AgentWitnessUnavailable {
+		t.Fatalf("still-running inferred Codex on inactive pane: mode=%q want %q", mode, proto.AgentWitnessUnavailable)
+	}
+
+	// Inactive-pane inferred-to-hook upgrade on the EXACT same live (PID, Start)
+	// and conversation ID must return AgentWitnessCorroborated (never absent/exited).
+	panePIDRaw := d.run("display-message", "-p", "-t", inactivePane, "#{pane_pid}")
+	inactivePanePID, err := strconv.Atoi(panePIDRaw)
+	if err != nil || inactivePanePID <= 0 {
+		t.Fatalf("parse inactivePanePID %q: %v", panePIDRaw, err)
+	}
+	// Put pane shell (inactivePanePID) and foreground codex child (PID 501, start 7001)
+	// in fake procRoot on the same controlling TTY so both marker corroboration and
+	// reconcileHookedAgentPane succeed against the exact live process.
+	writeFakeProc(t, procRoot, inactivePanePID, 1, inactivePanePID, 35300, 501, "sh", 1000, "", nil)
+	writeFakeProc(t, procRoot, 501, inactivePanePID, 501, 35300, 501, "codex", 7001, "", nil)
+
+	hookSameConv := fmt.Sprintf(`{"v":1,"kind":"codex","id":"01a2991c-0001-7000-8000-000000000001","pane":%q,"pid":501,"start":7001,"gen":"501-7001-hook"}`, inactivePane)
+	d.run("set-option", "-p", "-t", inactivePane, proto.AgentMarkerOption, hookSameConv)
+	if mode := runProbe("proc-501-7001"); mode != proto.AgentWitnessCorroborated {
+		t.Fatalf("live inferred-to-hook upgrade on same (PID,Start,ID) must corroborate: mode=%q want %q", mode, proto.AgentWitnessCorroborated)
+	}
+
+	// Guarded agent_snapshot (allowProcessWitness=false) must STILL reject mismatched
+	// synthetic generation even on the same live process (never weakens read fence).
+	if code, _, _ := srv.verifyAgentPaneOccupancy(d.tmux, auth, inactivePane, "proc-501-7001", "codex", "01a2991c-0001-7000-8000-000000000001", false); code != "conversation_changed" {
+		t.Fatalf("guarded snapshot with synthetic proc gen must still fail closed, got code=%q", code)
+	}
+
+	// Hook on same (PID,Start) for a DIFFERENT conversation ID must return absent.
+	hookDiffConv := fmt.Sprintf(`{"v":1,"kind":"codex","id":"01a2991c-9999-7000-8000-000000009999","pane":%q,"pid":501,"start":7001,"gen":"501-7001-hook2"}`, inactivePane)
+	d.run("set-option", "-p", "-t", inactivePane, proto.AgentMarkerOption, hookDiffConv)
+	if mode := runProbe("proc-501-7001"); mode != proto.AgentWitnessAbsent {
+		t.Fatalf("hook for different conversation ID must report absent: mode=%q want %q", mode, proto.AgentWitnessAbsent)
+	}
+
+	// Hook on a DIFFERENT live (PID,Start) for the same conversation ID must return absent.
+	writeFakeProc(t, procRoot, inactivePanePID, 1, inactivePanePID, 35300, 509, "sh", 1000, "", nil)
+	writeFakeProc(t, procRoot, 509, inactivePanePID, 509, 35300, 509, "codex", 7009, "", nil)
+	hookDiffPID := fmt.Sprintf(`{"v":1,"kind":"codex","id":"01a2991c-0001-7000-8000-000000000001","pane":%q,"pid":509,"start":7009,"gen":"509-7009-hook"}`, inactivePane)
+	d.run("set-option", "-p", "-t", inactivePane, proto.AgentMarkerOption, hookDiffPID)
+	if mode := runProbe("proc-501-7001"); mode != proto.AgentWitnessAbsent {
+		t.Fatalf("hook on different live PID must report absent: mode=%q want %q", mode, proto.AgentWitnessAbsent)
 	}
 }

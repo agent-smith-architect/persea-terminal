@@ -118,7 +118,7 @@ func startOracleImageBroker(t *testing.T, reply oracleBrokerReply) (string, <-ch
 			return
 		}
 		if reply.wrongType {
-			err = proto.WriteFrame(conn, proto.FrameImage, []byte("not-control"))
+			err = proto.WriteFrame(conn, proto.FrameImage, nil)
 		} else if reply.malformed != nil {
 			err = proto.WriteFrame(conn, proto.FrameControl, reply.malformed)
 		} else {

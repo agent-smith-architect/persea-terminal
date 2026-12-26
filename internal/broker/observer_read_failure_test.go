@@ -96,7 +96,11 @@ func TestObserverWaitersRetainReadFailure(t *testing.T) {
 			return unit.awaitReady(ctx, decoder, nil, result)
 		}},
 		{"command", func(ctx context.Context, decoder *controlmode.Decoder) error {
-			return unit.finishCommand(ctx, decoder, nil, result, unifiedDevCommand{blocks: 1})
+			err, fatal := unit.finishCommand(ctx, decoder, nil, result, unifiedDevCommand{blocks: 1})
+			if !fatal {
+				t.Fatalf("command read failure was not marked fatal: %v", err)
+			}
+			return err
 		}},
 		{"adoption_attach", func(ctx context.Context, decoder *controlmode.Decoder) error {
 			return unit.finishAdoptionAttach(ctx, decoder, nil, result)

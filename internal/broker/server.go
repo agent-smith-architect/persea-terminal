@@ -77,6 +77,14 @@ type Server struct {
 	stickyCodexMu      sync.Mutex
 	stickyCodex        map[string]stickyCodexBinding
 	stickyCodexOrder   []string
+	discoveryEnv       func(uint32) agentDiscoveryEnv
+}
+
+func (s *Server) agentDiscoveryEnvFor(uid uint32) agentDiscoveryEnv {
+	if s != nil && s.discoveryEnv != nil {
+		return s.discoveryEnv(uid)
+	}
+	return defaultAgentDiscoveryEnv(uid)
 }
 
 func (s *Server) snapshotStickyCodex() map[string]stickyCodexBinding {
@@ -2408,6 +2416,8 @@ func (s *Server) handleConn(conn net.Conn) {
 					proto.BrokerCapabilityAgentWitness,
 					proto.BrokerCapabilityAgentWitnessV2,
 					proto.BrokerCapabilityAgentSnapshot,
+					proto.BrokerCapabilitySnapshotFacts,
+					proto.BrokerCapabilityAgentInputPanePin,
 					proto.BrokerCapabilityFileHome,
 				},
 			}) != nil {
@@ -2779,9 +2789,9 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 			})
 		}
 	}
-	if len(candidates) > 0 && hasUID {
+	if candidatesNeedProcScan(candidates) && hasUID {
 		discCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+150*time.Millisecond)
-		discovered = discoverBatchAgents(discCtx, defaultAgentDiscoveryEnv(discUID), candidates, s.snapshotStickyCodex())
+		discovered = discoverBatchAgents(discCtx, s.agentDiscoveryEnvFor(discUID), candidates, s.snapshotStickyCodex())
 		cancel()
 	}
 	// Collect confirmed-dead sticky Codex processes on panes that exited back to a shell.
@@ -3263,7 +3273,21 @@ func (s *Server) snapshot(writer *lockedWriter, ctrl proto.Control) {
 	data, bounded := boundHistory([]byte(capture.Output), depth+capture.Height, SnapshotByteLimit)
 	historyRows := returnedHistoryRows(data, capture.Height, depth)
 	truncated := bounded || capture.Truncated || capture.HistorySize > depth
-	meta := proto.Control{Type: "snapshot_ok", Truncated: truncated, Alternate: capture.Alternate, Width: capture.Width, Height: capture.Height, Pane: capture.PaneID, FrozenAt: time.Now().UnixMilli(), Depth: depth, HistoryRows: &historyRows}
+	meta := proto.Control{
+		Type:        "snapshot_ok",
+		Truncated:   truncated,
+		Alternate:   capture.Alternate,
+		Width:       capture.Width,
+		Height:      capture.Height,
+		Pane:        capture.PaneID,
+		FrozenAt:    time.Now().UnixMilli(),
+		Depth:       depth,
+		HistoryRows: &historyRows,
+		PaneCommand: capture.PaneCommand,
+	}
+	if ctrl.Mode == proto.BrokerCapabilitySnapshotFacts {
+		meta.PanePath = capture.PanePath
+	}
 	if writer.control(meta) != nil || writeDataChunks(writer, data) != nil {
 		return
 	}
@@ -3327,9 +3351,10 @@ func (s *Server) verifyAgentPaneOccupancy(
 	if !found {
 		return "stale_target", "", errStaleTarget
 	}
+	discEnv := s.agentDiscoveryEnvFor(want.UID)
 	occ, witness := resolveAgentOccupantWithWitness(
 		context.Background(),
-		nil,
+		procInspectorForEnv(discEnv),
 		want.UID,
 		paneID,
 		panePID,
@@ -3351,10 +3376,24 @@ func (s *Server) verifyAgentPaneOccupancy(
 			return "evidence_incomplete", "", errors.New("different foreground agent provider occupies pane")
 		}
 	}
+	// Targeted probe for an inactive inferred Codex visit: check whether the
+	// exact witnessed (PID, Start) process has definitively exited without ever
+	// attempting single-pane Codex thread inference.
+	if allowProcessWitness && canonExpect == "codex" && (!hasLiveHook || proto.CanonicalAgentKind(occ.Kind) != "codex") {
+		if _, _, synthetic := parseSyntheticProcGen(expectGen); synthetic {
+			pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
+			outcome := probeInferredCodexProcess(pCtx, s.agentDiscoveryEnvFor(want.UID), expectGen)
+			cancel()
+			if outcome == discoveryNotPresent {
+				return "conversation_changed", "", errors.New("inferred codex process exited")
+			}
+			return "evidence_incomplete", "", errors.New("inferred codex occupancy reconciliation unavailable")
+		}
+	}
 	needsHookReconcile := hasLiveHook && (reconcileKind == "claude" || reconcileKind == "antigravity" || reconcileKind == "codex")
 	if needsHookReconcile {
 		pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
-		disc, outcome := reconcileHookedAgentPane(pCtx, defaultAgentDiscoveryEnv(want.UID), paneID, panePID, reconcileKind, witness.ProcessPID, witness.ProcessStart)
+		disc, outcome := reconcileHookedAgentPane(pCtx, s.agentDiscoveryEnvFor(want.UID), paneID, panePID, reconcileKind, witness.ProcessPID, witness.ProcessStart)
 		cancel()
 		switch outcome {
 		case discoveryMatched:
@@ -3372,7 +3411,7 @@ func (s *Server) verifyAgentPaneOccupancy(
 			targetKind = canonExpect
 		}
 		pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
-		disc, outcome := discoverSinglePaneAgent(pCtx, defaultAgentDiscoveryEnv(want.UID), paneID, panePID, targetKind, paneTitle, titleLossy)
+		disc, outcome := discoverSinglePaneAgent(pCtx, s.agentDiscoveryEnvFor(want.UID), paneID, panePID, targetKind, paneTitle, titleLossy)
 		cancel()
 		switch outcome {
 		case discoveryMatched:
@@ -3398,8 +3437,24 @@ func (s *Server) verifyAgentPaneOccupancy(
 	if occ.ID != expectID {
 		return "conversation_changed", "", errors.New("agent conversation id changed")
 	}
-	if witness == nil || witness.MarkerGen == "" || witness.MarkerGen != expectGen {
+	if witness == nil || witness.MarkerGen == "" {
 		return "conversation_changed", "", errors.New("agent marker generation changed")
+	}
+	if witness.MarkerGen != expectGen {
+		// Preserve live same-process upgrade from a process/inferred witness
+		// ("proc-<pid>-<start>") to a corroborated hook marker on the exact
+		// same live (PID, ProcessStart) and conversation during targeted probes
+		// on inactive panes (mirroring agent_registry_store's in-place upgrade).
+		upgradedSameProc := false
+		if allowProcessWitness && witness.Source == proto.AgentWitnessSourceHook {
+			if expPID, expStart, synthetic := parseSyntheticProcGen(expectGen); synthetic &&
+				witness.ProcessPID == expPID && witness.ProcessStart == expStart {
+				upgradedSameProc = true
+			}
+		}
+		if !upgradedSameProc {
+			return "conversation_changed", "", errors.New("agent marker generation changed")
+		}
 	}
 	if !allowProcessWitness && !witness.ReadEligible {
 		return "evidence_incomplete", "", errors.New("guarded snapshot requires hook-fenced marker witness")
@@ -3480,7 +3535,21 @@ func (s *Server) agentSnapshot(writer *lockedWriter, ctrl proto.Control) {
 	data, bounded := boundHistory([]byte(capture.Output), depth+capture.Height, SnapshotByteLimit)
 	historyRows := returnedHistoryRows(data, capture.Height, depth)
 	truncated := bounded || capture.Truncated || capture.HistorySize > depth
-	meta := proto.Control{Type: "snapshot_ok", Truncated: truncated, Alternate: capture.Alternate, Width: capture.Width, Height: capture.Height, Pane: capture.PaneID, FrozenAt: time.Now().UnixMilli(), Depth: depth, HistoryRows: &historyRows}
+	meta := proto.Control{
+		Type:        "snapshot_ok",
+		Truncated:   truncated,
+		Alternate:   capture.Alternate,
+		Width:       capture.Width,
+		Height:      capture.Height,
+		Pane:        capture.PaneID,
+		FrozenAt:    time.Now().UnixMilli(),
+		Depth:       depth,
+		HistoryRows: &historyRows,
+		PaneCommand: capture.PaneCommand,
+	}
+	if ctrl.Mode == proto.BrokerCapabilitySnapshotFacts {
+		meta.PanePath = capture.PanePath
+	}
 	if writer.control(meta) != nil || writeDataChunks(writer, data) != nil {
 		return
 	}

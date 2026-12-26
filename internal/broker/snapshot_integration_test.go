@@ -361,3 +361,55 @@ func TestGuardedSnapshotVanishedPaneFailsClosedAsStale(t *testing.T) {
 		t.Fatalf("vanished pane error = %v, want stale target", err)
 	}
 }
+
+func TestSnapshotIncludesSanitizedPaneFactsWithCapabilityGate(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	dir := shortTempDir(t)
+	weirdDir := filepath.Join(dir, "dir|pipe\nline\ttab")
+	if err := os.Mkdir(weirdDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "facts.sock")
+	tmuxTestCommand(t, socket, "-f", "/dev/null", "new-session", "-d", "-s", "facts", "-c", weirdDir, "exec sleep 600")
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })
+
+	server := config.TmuxServer{Label: "test", SocketPath: socket}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cmd := tmuxTestCommand(t, socket, "display-message", "-p", "-t", "=facts:", "#{pane_current_command}")
+		if cmd == "sleep" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	authority, err := incarnation(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority.Realm, authority.Server = "local", "test"
+	authority.SessionID = tmuxTestCommand(t, socket, "display-message", "-p", "-t", "=facts:", "#{session_id}")
+	authority.SessionCreated, _ = strconv.ParseInt(tmuxTestCommand(t, socket, "display-message", "-p", "-t", "=facts:", "#{session_created}"), 10, 64)
+	s := &Server{config: config.Broker{Realm: "local", Servers: []config.TmuxServer{server}}}
+
+	// With BrokerCapabilitySnapshotFacts negotiated, both PaneCommand and sanitized PanePath are returned.
+	var wireFacts bytes.Buffer
+	s.snapshot(&lockedWriter{w: &wireFacts}, proto.Control{Type: "snapshot", Authority: &authority, Depth: 20, Mode: proto.BrokerCapabilitySnapshotFacts})
+	metaFacts, _ := readSnapshotWire(t, &wireFacts)
+	if metaFacts.PaneCommand != "sleep" {
+		t.Fatalf("expected PaneCommand=sleep, got %q", metaFacts.PaneCommand)
+	}
+	if !strings.Contains(metaFacts.PanePath, "dir|pipelinetab") || strings.ContainsAny(metaFacts.PanePath, "\n\r\t") {
+		t.Fatalf("expected sanitized PanePath with pipe intact and control chars stripped, got %q", metaFacts.PanePath)
+	}
+
+	// Without Mode (legacy frontdoor), PanePath is omitted so strict decoders stay wire-compatible.
+	var wireLegacy bytes.Buffer
+	s.snapshot(&lockedWriter{w: &wireLegacy}, proto.Control{Type: "snapshot", Authority: &authority, Depth: 20})
+	metaLegacy, _ := readSnapshotWire(t, &wireLegacy)
+	if metaLegacy.PaneCommand != "sleep" || metaLegacy.PanePath != "" {
+		t.Fatalf("legacy snapshot expected PaneCommand=sleep and empty PanePath, got %+v", metaLegacy)
+	}
+}
