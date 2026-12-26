@@ -597,6 +597,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private reconcileFrame: number | undefined;
   private autoFitFrame: number | undefined;
   private liveScrollFrame: number | undefined;
+  private historyScrollFrame: number | undefined;
   private pendingLiveScroll?: { generation: number; followTail: boolean; anchor: ScrollAnchor };
   private followingTail = true;
   private lastLiveSyncAt = -Infinity;
@@ -2835,6 +2836,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // scrollRange and break isFollowingTail().
         return;
       }
+      if (
+        this.liveScrollFrame === undefined
+        && this.writesInFlight === 0
+        && this.historyScrollFrame === undefined
+        && movedDistance < 0.5
+        && movedLeft < 0.5
+        && Math.abs(this.viewport.scrollTop - this.historyBackdrop.syncedScrollTop) < 0.5
+        && (this.evictionMarker === undefined || this.evictionMarker.line === this.evictionMarkerRow)
+      ) {
+        // Ignore the asynchronous scroll echo after a synchronous render
+        // (e.g. syncNativeScroll, Shift+PageUp/PageDown, or search jump) when
+        // neither axis moved and the backdrop already painted this exact offset.
+        return;
+      }
       if (!unchangedProgrammatic && (movedDistance > 2 || movedLeft > 2)) {
         this.lastUserScrollAt = performance.now();
         this.userScrollEpoch += 1;
@@ -2860,7 +2875,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.lastSyncedScrollTop = this.viewport.scrollTop;
       this.lastSyncedScrollLeft = this.viewport.scrollLeft;
-      this.applyCanonicalScroll();
+      this.applyCanonicalScroll(true);
     };
     viewport.addEventListener("scroll", onViewportScroll, { passive: true });
     this.cleanupListeners.push(() => viewport.removeEventListener("scroll", onViewportScroll));
@@ -5976,6 +5991,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const flushingSyncFrame = this.syncOutputScrollDeferred;
         this.syncOutputScrollDeferred = false;
         if (bufferTypeAtEnqueue === this.terminal.buffer.active.type) {
+          if (typeof document !== "undefined" && document.hidden) {
+            // Preserve byte parsing and flow ACKs in background tabs while
+            // deferring layout and history-backdrop work to a single rAF that
+            // settles before the first paint when the tab becomes visible.
+            if (this.liveScrollFrame === undefined) {
+              const decision = this.liveScrollDecision();
+              this.scheduleLiveScrollSync(generation, decision.anchor);
+            }
+            return;
+          }
           const decision = this.liveScrollDecision();
           const now = typeof performance !== "undefined" ? performance.now() : 0;
           if (this.writesInFlight === 0 && (flushingSyncFrame || now - this.lastLiveSyncAt >= 16)) {
@@ -8771,9 +8796,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return evicted;
   }
 
-  private syncEvictionForInteractiveRead(): void {
+  private syncEvictionForInteractiveRead(): number {
     const evicted = this.syncEvictionOffset();
-    if (evicted <= 0) return;
+    if (evicted <= 0) return 0;
     const cellHeight = this.cellHeightPixels || this.measureCellHeight();
     if (cellHeight !== undefined && !this.followingTail) {
       const nextTop = Math.max(0, this.viewport.scrollTop - evicted * cellHeight);
@@ -8791,6 +8816,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         anchor: { ...freshAnchor, following: follow },
       };
     }
+    return evicted;
   }
 
   private pinXtermToLiveTail(): void {
@@ -8923,7 +8949,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     };
   }
 
+  private cancelHistoryScrollFrame(): void {
+    if (this.historyScrollFrame !== undefined) {
+      cancelAnimationFrame(this.historyScrollFrame);
+      this.historyScrollFrame = undefined;
+    }
+  }
+
   private cancelLiveScrollSync(): void {
+    this.cancelHistoryScrollFrame();
     if (this.liveScrollFrame !== undefined) cancelAnimationFrame(this.liveScrollFrame);
     this.liveScrollFrame = undefined;
     this.pendingLiveScroll = undefined;
@@ -8953,7 +8987,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (targetGeneration !== this.generation) return;
       this.guardedWriteCallback(targetGeneration, "LIVE_WRITE_FAILED", () => {
         this.lastLiveSyncAt = typeof performance !== "undefined" ? performance.now() : 0;
-        const decision = this.liveScrollDecision();
+        // Preserve a queued non-tail absolute anchor across deferred LIVE
+        // frames (including hidden-tab suspension where an intervening render
+        // such as a theme update may have already advanced evictionOffset).
+        const decision = (
+          pending
+          && !pending.followTail
+          && pending.anchor.bufferType === this.terminal.buffer.active.type
+          && this.parkedAnchor === undefined
+        )
+          ? { followTail: false, anchor: pending.anchor }
+          : this.liveScrollDecision();
         this.syncNativeScroll(decision.followTail, decision.anchor);
       })();
     });
@@ -9363,6 +9407,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.needsRendererRefresh = true;
       this.composer?.setPresented(false);
       this.cancelLiveScrollSync();
+      this.readerSplit.cancelScheduledSync();
       if (this.fontSizeFrame !== undefined) {
         cancelAnimationFrame(this.fontSizeFrame);
         this.fontSizeFrame = undefined;
@@ -9701,10 +9746,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.fitWidthChip.hidden = false;
   }
 
-  private renderHistoryBackdrop(): void {
+  private renderHistoryBackdrop(fromViewportScroll = false): void {
+    this.cancelHistoryScrollFrame();
     if (this.closed || !this.presented) return;
-    this.syncEvictionOffset();
-    this.syncReaderSplit();
+    const evicted = this.syncEvictionForInteractiveRead();
+    if (!fromViewportScroll || evicted > 0) {
+      this.syncReaderSplit();
+    }
     const buffer = this.terminal.buffer.active;
     this.syncLiveSearchHighlight(this.searchSegments);
     if (buffer.type !== "normal" || this.syncedBaseY <= 0) {
@@ -9740,7 +9788,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  private applyCanonicalScroll(): void {
+  private applyCanonicalScroll(deferBackdrop = false): void {
     const cellHeight = this.cellHeightPixels || this.measureCellHeight();
     if (cellHeight === undefined) {
       this.scheduleReconcile();
@@ -9749,7 +9797,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.cellHeightPixels = cellHeight;
     this.pinXtermToLiveTail();
     this.syncEvictionForInteractiveRead();
-    this.renderHistoryBackdrop();
+    if (!deferBackdrop) {
+      this.renderHistoryBackdrop();
+    } else if (this.historyScrollFrame === undefined) {
+      // Keep scroll bookkeeping synchronous. Paint the latest history window
+      // once per animation frame instead of mutating row transforms inside the
+      // scroll handler (avoids Firefox's scroll-linked positioning warning and
+      // coalesces rapid scroll bursts). Any intervening synchronous render
+      // cancels this frame so duplicate renders cannot occur.
+      const gen = this.generation;
+      const epoch = this.presentationEpoch;
+      this.historyScrollFrame = requestAnimationFrame(() => {
+        this.historyScrollFrame = undefined;
+        if (this.closed || !this.presented || this.generation !== gen || this.presentationEpoch !== epoch) return;
+        this.renderHistoryBackdrop(true);
+      });
+    }
     this.updateScrollBottomButton();
   }
 
@@ -9763,17 +9826,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.syncOutputScrollDeferred) {
       this.syncOutputScrollDeferred = false;
       if (this.backlogCoalesce === undefined && buffer.type === "normal") {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this.liveScrollFrame === undefined) {
+            const decision = this.liveScrollDecision();
+            this.scheduleLiveScrollSync(this.generation, decision.anchor);
+          }
+          return;
+        }
         const decision = this.liveScrollDecision();
         this.syncNativeScroll(decision.followTail, decision.anchor);
         return;
       }
-      this.syncReaderSplit();
+      if (!(typeof document !== "undefined" && document.hidden)) this.syncReaderSplit();
       this.scheduleReconcile();
       return;
     }
     if (this.backlogCoalesce === undefined && buffer.type === "normal") {
       const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
       if (buffer.baseY !== this.syncedBaseY || evicted) {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this.liveScrollFrame === undefined) {
+            const decision = this.liveScrollDecision();
+            this.scheduleLiveScrollSync(this.generation, decision.anchor);
+          }
+          return;
+        }
         const decision = this.liveScrollDecision();
         this.syncNativeScroll(decision.followTail, decision.anchor);
         return;
@@ -9782,7 +9859,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.followingTail && this.autoHorizFollow) {
       this.revealCursorHorizontally(false);
     }
-    this.syncReaderSplit();
+    if (!(typeof document !== "undefined" && document.hidden)) this.syncReaderSplit();
     this.scheduleReconcile();
   }
 
@@ -9946,6 +10023,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.projectedRow = -1;
       this.needsRendererRefresh = true;
       if (type === "alternate") {
+        this.cancelHistoryScrollFrame();
         this.finishHistoryDrag(false);
         this.selectionAnchor = undefined;
         this.historyBackdrop.hide();
@@ -9962,6 +10040,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.projectedRow = -1;
     this.clearLinkInteractions();
     if (type === "alternate") {
+      this.cancelHistoryScrollFrame();
       this.finishHistoryDrag(false);
       this.selectionAnchor = undefined;
       this.historyBackdrop.hide();

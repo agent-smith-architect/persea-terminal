@@ -152,6 +152,14 @@ export class TerminalReaderSplit {
   private dividerDrag?: { pointerId: number };
   private copyResetTimer?: number;
   private compactFeedbackTimer?: number;
+  private scrollSyncFrame?: number;
+  private lastRangeHeight = "";
+  private lastRangeWidth = "";
+  private lastFoldsTop = "";
+  private lastFoldsHeight = "";
+  private lastFoldsWidth = "";
+  private lastFoldsRowHeight = "";
+  private lastFoldsFontSize = "";
   private escapeGuardCleanup?: () => void;
   private lastSyncState?: ReaderSplitSyncState;
   private observedTerminal?: Terminal;
@@ -322,7 +330,10 @@ export class TerminalReaderSplit {
         this.followTail = false;
       }
       this.syncLiveButton();
-      this.syncNow();
+      if (this.scrollSyncFrame === undefined && Math.abs(cur - this.backdrop.syncedScrollTop) < 0.5) {
+        return;
+      }
+      this.scheduleScrollSync();
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     this.cleanup.push(() => scroller.removeEventListener("scroll", onScroll));
@@ -466,7 +477,11 @@ export class TerminalReaderSplit {
       ownedFocus = active instanceof Node && (this.panel.contains(active) || this.divider.contains(active));
       this.openState = false;
       this.inAltScreen = false;
+      this.cancelScheduledSync();
       this.lastWrittenScrollTop = -1;
+      this.lastRangeHeight = "";
+      this.lastRangeWidth = "";
+      this.resetFoldsLayerStyleCache();
       this.finishDrag();
       this.clearSelection();
       this.disableCompactState();
@@ -598,10 +613,14 @@ export class TerminalReaderSplit {
   }
 
   reset(): void {
+    this.cancelScheduledSync();
     this.finishDrag();
     this.clearSelection();
     this.observedBufferVersion += 1;
     this.lastWrittenScrollTop = -1;
+    this.lastRangeHeight = "";
+    this.lastRangeWidth = "";
+    this.resetFoldsLayerStyleCache();
     this.lastEvictionOffset = 0;
     this.lastBufferLength = 0;
     this.foldTracker?.reset();
@@ -616,6 +635,7 @@ export class TerminalReaderSplit {
   // marker so exact pre-burst row identity is lost. Clears selection, drag,
   // and cached rows so Copy can never silently retarget unrelated output.
   handleEvictionOverflow(): void {
+    this.cancelScheduledSync();
     this.finishDrag();
     this.clearSelection();
     this.observedBufferVersion += 1;
@@ -628,6 +648,30 @@ export class TerminalReaderSplit {
     if (this.openState) this.syncNow();
   }
 
+  cancelScheduledSync(): void {
+    if (this.scrollSyncFrame !== undefined) {
+      cancelAnimationFrame(this.scrollSyncFrame);
+      this.scrollSyncFrame = undefined;
+    }
+  }
+
+  private scheduleScrollSync(): void {
+    if (this.scrollSyncFrame !== undefined || !this.openState || this.options.isClosed()) return;
+    this.scrollSyncFrame = requestAnimationFrame(() => {
+      this.scrollSyncFrame = undefined;
+      if (!this.openState || this.options.isClosed()) return;
+      this.syncNow();
+    });
+  }
+
+  private resetFoldsLayerStyleCache(): void {
+    this.lastFoldsTop = "";
+    this.lastFoldsHeight = "";
+    this.lastFoldsWidth = "";
+    this.lastFoldsRowHeight = "";
+    this.lastFoldsFontSize = "";
+  }
+
   syncNow(): void {
     if (!this.openState || this.options.isClosed()) return;
     const state = this.options.getSyncState();
@@ -635,6 +679,7 @@ export class TerminalReaderSplit {
   }
 
   sync(state: ReaderSplitSyncState): void {
+    this.cancelScheduledSync();
     if (!this.openState || this.options.isClosed()) return;
     this.lastSyncState = state;
     const { terminal, evictionOffset } = state;
@@ -734,8 +779,16 @@ export class TerminalReaderSplit {
     const visibleRows = nextProj ? nextProj.visibleCount : totalRows;
 
     const contentHeight = Math.max(0, visibleRows * cellHeight + READER_PAD_Y * 2);
-    this.range.style.height = `${contentHeight}px`;
-    this.range.style.width = gridWidthPx || `${terminal.cols * cellWidth + padX * 2}px`;
+    const rangeHeightPx = `${contentHeight}px`;
+    const rangeWidthPx = gridWidthPx || `${terminal.cols * cellWidth + padX * 2}px`;
+    if (this.lastRangeHeight !== rangeHeightPx) {
+      this.range.style.height = rangeHeightPx;
+      this.lastRangeHeight = rangeHeightPx;
+    }
+    if (this.lastRangeWidth !== rangeWidthPx) {
+      this.range.style.width = rangeWidthPx;
+      this.lastRangeWidth = rangeWidthPx;
+    }
 
     // Maintain parked scroll position across scrollback ring eviction,
     // cell-height changes (font refits / Compact pre-split font hold), and
@@ -847,6 +900,7 @@ export class TerminalReaderSplit {
   }
 
   dispose(): void {
+    this.cancelScheduledSync();
     this.finishDrag();
     this.inAltScreen = false;
     this.clearCompactFeedback();
@@ -1032,12 +1086,32 @@ export class TerminalReaderSplit {
     }
 
     if (this.foldsLayer.hidden) this.foldsLayer.hidden = false;
-    this.foldsLayer.style.top = `${READER_PAD_Y}px`;
-    this.foldsLayer.style.height = `${visibleRows * cellHeight}px`;
-    this.foldsLayer.style.width = gridWidthPx || `${cols * cellWidth + padX * 2}px`;
-    this.foldsLayer.style.setProperty("--persea-unified-grid-width", gridWidthPx || `${cols * cellWidth + padX * 2}px`);
-    this.foldsLayer.style.setProperty("--persea-history-row-height", `${cellHeight}px`);
-    this.foldsLayer.style.fontSize = `${fontSizePx}px`;
+    const foldsTop = `${READER_PAD_Y}px`;
+    const foldsHeight = `${visibleRows * cellHeight}px`;
+    const foldsWidth = gridWidthPx || `${cols * cellWidth + padX * 2}px`;
+    const foldsRowHeight = `${cellHeight}px`;
+    const foldsFontSize = `${fontSizePx}px`;
+    if (this.lastFoldsTop !== foldsTop) {
+      this.foldsLayer.style.top = foldsTop;
+      this.lastFoldsTop = foldsTop;
+    }
+    if (this.lastFoldsHeight !== foldsHeight) {
+      this.foldsLayer.style.height = foldsHeight;
+      this.lastFoldsHeight = foldsHeight;
+    }
+    if (this.lastFoldsWidth !== foldsWidth) {
+      this.foldsLayer.style.width = foldsWidth;
+      this.foldsLayer.style.setProperty("--persea-unified-grid-width", foldsWidth);
+      this.lastFoldsWidth = foldsWidth;
+    }
+    if (this.lastFoldsRowHeight !== foldsRowHeight) {
+      this.foldsLayer.style.setProperty("--persea-history-row-height", foldsRowHeight);
+      this.lastFoldsRowHeight = foldsRowHeight;
+    }
+    if (this.lastFoldsFontSize !== foldsFontSize) {
+      this.foldsLayer.style.fontSize = foldsFontSize;
+      this.lastFoldsFontSize = foldsFontSize;
+    }
 
     const { first, end } = this.backdrop.getVisibleRange();
     if (end <= first) {
@@ -1122,17 +1196,21 @@ export class TerminalReaderSplit {
           : `Expand ${fold.hiddenCount} argument ${noun}`;
       }
 
-      btn.style.transform = `translateY(${visRow * cellHeight}px)`;
-      btn.style.height = `${cellHeight}px`;
+      const chipTransform = `translateY(${visRow * cellHeight}px)`;
+      const chipHeight = `${cellHeight}px`;
+      if (btn.style.transform !== chipTransform) btn.style.transform = chipTransform;
+      if (btn.style.height !== chipHeight) btn.style.height = chipHeight;
       const desiredLeft = padX + fold.invocationEndCol * cellWidth + 8;
       if (desiredLeft + chipReservePx <= maxFreeRight) {
-        btn.style.left = `${desiredLeft}px`;
-        btn.style.right = "";
-        delete btn.dataset.docked;
+        const leftPx = `${desiredLeft}px`;
+        if (btn.style.left !== leftPx) btn.style.left = leftPx;
+        if (btn.style.right !== "") btn.style.right = "";
+        if (btn.dataset.docked !== undefined) delete btn.dataset.docked;
       } else {
-        btn.style.left = "";
-        btn.style.right = `${padX}px`;
-        btn.dataset.docked = "right";
+        const rightPx = `${padX}px`;
+        if (btn.style.left !== "") btn.style.left = "";
+        if (btn.style.right !== rightPx) btn.style.right = rightPx;
+        if (btn.dataset.docked !== "right") btn.dataset.docked = "right";
       }
       if (isNew) {
         /* already queued in toAppend */

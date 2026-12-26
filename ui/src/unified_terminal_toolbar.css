@@ -786,6 +786,7 @@ button[data-copy-state="failed"] {
   left: 0;
   box-sizing: border-box;
   overflow: hidden;
+  contain: layout style paint;
   padding: 0 var(--persea-unified-pad-x, 0.5rem);
   background: var(--persea-terminal-bg, #111318);
   color: var(--persea-terminal-fg, #f3f4f6);
@@ -806,7 +807,7 @@ button[data-copy-state="failed"] {
   overflow: hidden;
   pointer-events: none;
 }
-.persea-unified-history__rows { z-index: 1; }
+.persea-unified-history__rows { z-index: 1; contain: layout style paint; }
 .persea-unified-history__selection { z-index: 2; }
 .persea-unified-history__search { z-index: 2; }
 .persea-unified-history__links { z-index: 3; }
@@ -815,6 +816,7 @@ button[data-copy-state="failed"] {
   top: 0;
   left: 0;
   right: 0;
+  contain: layout style;
   white-space: pre;
   font-kerning: none;
 }
