@@ -508,6 +508,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await respond({ text: "split", hold: true });
       await start(alpha);
       await click(alpha, "stop");
+      await page.waitForFunction(() => !!voice.release);
       await field(alpha).fill("edited A");
       await page.evaluate(() => voice.release());
       await action(alpha, "accept").waitFor();
