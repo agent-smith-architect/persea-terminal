@@ -33,9 +33,11 @@ Cancel uses a × icon below 240 px. Below
 200 px the timer remains available to assistive technology. With the full
 layout the timer sits to the right of Stop. Recording and review actions
 stay clear of Insert, including the wider **Insert anyway** confirmation.
-Starting dictation disarms that confirmation. For 350 ms after a footer
-swap or the disappearance of Undo, the footer ignores pointer taps so a
-second tap cannot activate a replacement command. Keyboard actions still work.
+Starting dictation disarms that confirmation. For 350 ms after the footer
+changes actions or Undo disappears, a second pointer tap cannot activate
+a replacement command. This includes **Stop** revealing **Add to draft**,
+**Add to note** or retry controls. **Single** and **Live** respond immediately,
+even just after **Mic**. Keyboard actions still work.
 
 Use Left or Right to move through the toolbar, Home or End to jump to either
 end, and Tab to leave it. Pointer actions preserve editor focus. Activating
@@ -44,12 +46,15 @@ keeping keys away from the old pane without focusing the new textarea.
 The polite status announces completion. During Live recording a pulsing
 dot indicates processing without announcing each upload. It stays still
 when reduced motion is requested.
-Disclosure, review and failure details appear below the editor. Only the
-local editor body scrolls to reveal them, once on entry. During a Live
-review, **Stop** ends capture and exposes the pending placement controls.
-Reviewing the expanded transcript triggers a fresh local reveal. Long
-dictated text scrolls inside Composer across successive phrases and Undo
-until a manual edit, grip resize or viewport change allows it to grow again.
+Disclosure, review and failure details appear below the editor. The local
+editor body scrolls to reveal them on entry and when its size changes.
+When Composer has less than 40 px for the body, a scrollable panel above
+the footer keeps the explanation and actions visible. **Review pending**
+means automatic placement has paused. Tap **Stop** to review the transcript.
+Composer holds its height across dictated edits until a manual edit, grip
+resize or viewport change. Each append follows the new text inside the
+editor if the selection ended at the end of the draft and the view was
+within 24 px of the bottom. Scrolling up keeps the reading position.
 
 ## Editing
 
@@ -64,8 +69,9 @@ until a manual edit, grip resize or viewport change allows it to grow again.
    to use the current selection, or **Discard** to skip one result. An empty result
    leaves the selection intact. A reconciled or rejected Notes image counts
    as an edit. Single matching sentence endings at either boundary are reused,
-   with the caret placed after a reused ending for the next phrase. A Markdown
-   image opener (`![`) always stays intact.
+   with the caret placed after a reused ending for the next phrase. A lone
+   punctuation transcript preserves the mark when replacing selected text, and
+   a Markdown image opener (`![`) always stays intact.
 4. **Stop** lets the queue finish. **Cancel** aborts the current operation.
    Escape cancels disclosure, microphone access, capture and transcription.
    A finished review or failure requires an explicit choice. With multiple
@@ -108,14 +114,21 @@ Thirty seconds without speech ends the session. Capture is capped at the
 smaller of the advertised duration and five minutes. Restarting a recorder
 during a forced cut can lose audio at the boundary.
 
-The browser requests Web Audio resume during activation. Until the context
-is running and its clock advances, silence and pause decisions are suspended.
-This also covers a suspended or interrupted iOS audio context, a stalled
-analyser and a muted microphone track. The recording clock and byte caps
-continue. Recovery requires 240 ms of sustained clock progress before the
-silence timer restarts. After about 1.5 seconds of intermittent or missing
-analysis, the recorder switches to manual Single mode with a
-notice. Press **Stop** to submit the clip even without detected energy.
+The browser requests Web Audio resume during activation and retries after
+microphone access if the context is still suspended. On a running, unmuted
+input, repeated audio-clock readings are skipped. After 160 ms without
+progress, pause detection is suspended. A suspended context, a muted track
+or a measurement error suspends detection immediately. Recording and byte
+limits continue. After 240 ms of stable measurements the detector restarts
+the pause timer, keeping earlier speech, short bursts of energy and the
+original 45-second clip deadline.
+
+About 1.5 seconds of unreliable analysis switches capture to manual Single
+with a notice. An advancing clock with 1.5 seconds of consecutive all-zero
+buffers does the same. Any nonzero sample clears the zero timer, so quiet
+room noise still counts as audio. These checks cannot identify every
+stale nonzero signal. Press **Stop** to submit an uncertain clip even
+without detected speech. An unavailable level reads zero in reduced motion.
 A persistently muted or ended track stops capture. A usable partial recording
 is transcribed for explicit review. Cancellation or loss of ownership always
 discards uncommitted audio.

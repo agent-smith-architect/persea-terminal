@@ -84,7 +84,7 @@ function installMedia(engine) {
     }
     createMediaStreamSource() { return { connect() {} }; }
     createAnalyser() {
-      return { getFloatTimeDomainData(samples) { samples.fill(mock.loud ? 0.2 : 0); } };
+      return { getFloatTimeDomainData(samples) { samples.fill(mock.zero ? 0 : mock.loud ? 0.2 : 0.000316); } };
     }
     async close() { --mock.contexts; }
   };
@@ -150,7 +150,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
   const context = await browser.newContext({
     ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 900 },
     ...(mode === "phone" ? { screen: { width: 390, height: 844 } } : {}),
-    hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone"].includes(mode),
+    hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone",
+      "append", "rapid", "pending", "budgets"].includes(mode),
     reducedMotion: mode === "touch" ? "reduce" : "no-preference",
   });
   const page = await context.newPage();
@@ -176,7 +177,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
   await page.addInitScript(() => {
     new MutationObserver(records => {
       for (const { target, oldValue } of records) {
-        if ((target.matches(".dictation-normal") && (oldValue === null) === target.hidden)
+        if ((target.matches(".dictation-normal, .dictation-stop, .dictation-confirm, .dictation-accept, .dictation-again, .dictation-retry, .dictation-cancel-all")
+          && (oldValue === null) === target.hidden)
           || (target.matches(".dictation-undo") && oldValue === null && target.hidden)) {
           const slot = target.closest(".dictation-slot");
           if (slot) slot.lastSwap = performance.now();
@@ -239,6 +241,12 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await page.waitForFunction(() => voice.tracks === 0 && voice.contexts === 0);
   };
   const respond = (...items) => page.evaluate(replies => voice.replies.push(...replies), items);
+  const phrase = async () => {
+    await page.evaluate(() => { voice.loud = true; });
+    await page.waitForTimeout(320);
+    await page.evaluate(() => { voice.loud = false; });
+  };
+  const tap = (x, y) => engine === "firefox" ? page.mouse.click(x, y) : page.touchscreen.tap(x, y);
   const select = (host, start, end = start) => field(host).evaluate((area, range) => {
     area.focus();
     area.setSelectionRange(...range);
@@ -513,7 +521,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await page.evaluate(() => voice.release());
       await action(alpha, "accept").waitFor();
       const narrowAccept = await action(alpha, "accept").boundingBox();
-      await action(alpha, "accept").click();
+      await click(alpha, "accept");
       await action(alpha, "mic").waitFor();
       const narrowSend = await alpha.locator(".attachment-page__composer-send").boundingBox();
       assert.ok(narrowAccept && narrowSend && narrowAccept.x + narrowAccept.width <= narrowSend.x,
@@ -723,7 +731,6 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       // Tap the right edge, inside the old collision zone even when only
       // part of Stop was over the wider multiline confirmation.
       const x = box.x + box.width - 6, y = box.y + box.height / 2;
-      const tap = (x, y) => engine === "firefox" ? page.mouse.click(x, y) : page.touchscreen.tap(x, y);
       await tap(x, y);
       await page.waitForTimeout(95);
       await tap(x, y);
@@ -745,6 +752,181 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         assert.equal(await send.textContent(), "Insert anyway", "old confirmation must be disarmed");
         await noDelivery();
       }
+      return;
+    }
+    if (mode === "rapid") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await settle();
+      for (const name of ["mic", "live", "single"]) {
+        const box = await action(composer, name).boundingBox();
+        await tap(box.x + box.width / 2, box.y + box.height / 2);
+        if (name !== "mic") assert.equal(await action(composer, name).getAttribute("aria-pressed"), "true");
+        await page.waitForTimeout(95);
+      }
+      await click(composer, "cancel");
+      await noDelivery();
+      return;
+    }
+    if (mode === "pending") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      for (const host of [composer, notes]) {
+        if (host === notes) {
+          await page.locator(".persea-unified-quick-actions").click();
+          await page.locator(".persea-unified-sheet__notes").click();
+          await page.locator(".persea-notes__new").click();
+        }
+        await field(host).fill("preserve me");
+        await select(host, 11);
+        await respond({ text: "X", hold: true });
+        await start(host);
+        await click(host, "live");
+        await phrase();
+        await page.waitForFunction(() => !!voice.release);
+        await select(host, 0, 11);
+        await page.evaluate(() => voice.release());
+        const cue = action(host, "explanation").filter({ hasText: /Review pending.*Stop/ });
+        await cue.waitFor();
+        await settle();
+        assert.ok(await cue.evaluate(el => {
+          const r = el.getClientRects()[0];
+          return el.contains(document.elementFromPoint(r.left + 2, r.top + r.height / 2));
+        }), "review pending cue is visible");
+        const box = await action(host, "stop").boundingBox();
+        const x = box.x + box.width - 10, y = box.y + box.height / 2;
+        await tap(x, y);
+        await page.waitForTimeout(95);
+        const add = action(host, "accept");
+        assert.ok(await add.evaluate((b, [x, y]) => b.contains(document.elementFromPoint(x, y)), [x, y]),
+          "second tap must actually land on " + await add.textContent());
+        await tap(x, y);
+        await settle();
+        assert.deepEqual(await field(host).evaluate(t => [t.value, t.selectionStart, t.selectionEnd]), ["preserve me", 0, 11]);
+        assert.ok(await add.isVisible());
+        await click(host, "discard");
+      }
+      await noDelivery();
+      return;
+    }
+    if (mode === "append") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const area = field(composer);
+      for (const focused of [true, false]) {
+        await area.fill("");
+        if (!focused) await area.evaluate(t => t.blur());
+        await settle();
+        const bounds = await area.boundingBox();
+        await start(composer);
+        if (await action(composer, "live").getAttribute("aria-pressed") !== "true") await click(composer, "live");
+        let draft = "";
+        for (const word of ["first", "empty", "second", "third", "fourth"]) {
+          if (word === "empty") {
+            await respond({ text: "" });
+            await phrase();
+            await page.waitForFunction(() => document.querySelector(".dictation-details")?.textContent?.includes("No speech detected"));
+            await settle();
+            assert.deepEqual(await area.boundingBox(), bounds, "empty Live response must not shift textarea");
+            continue;
+          }
+          const reading = word === "fourth";
+          if (reading) await area.evaluate(t => { t.scrollTop = 0; });
+          const text = "This is the " + word + " dictated phrase with enough words to wrap.";
+          await respond({ text });
+          await phrase();
+          draft = (draft + " " + text).trim();
+          await expectText(composer, draft);
+          await settle();
+          assert.deepEqual(await area.boundingBox(), bounds);
+          const state = await area.evaluate(t => ({
+            scroll: t.scrollTop, max: t.scrollHeight - t.clientHeight, end: t.selectionEnd,
+            focused: document.activeElement === t, page: window.scrollY, body: t.parentElement.scrollTop,
+          }));
+          assert.equal(state.focused, focused);
+          assert.equal(state.page + state.body, 0);
+          assert.equal(state.end, draft.length);
+          if (word === "third") assert.ok(state.max > 24 && state.scroll > 0);
+          assert.ok(Math.abs(state.scroll - (reading ? 0 : state.max)) <= 1, word + " " + JSON.stringify(state));
+        }
+        await click(composer, "stop");
+        await clean();
+        await action(composer, "mic").waitFor();
+      }
+      await noDelivery();
+      return;
+    }
+    if (mode === "budgets") {
+      const area = field(composer);
+      await area.fill("existing draft\n".repeat(12));
+      // Keep the simulated inset budget through viewport auto-grow passes.
+      await composer.evaluate(p => {
+        const set = p.style.setProperty.bind(p.style);
+        p.style.setProperty = (key, value, priority) =>
+          set(key, key === "--persea-composer-inset-budget" && voice.budget || value, priority);
+      });
+      const sweep = async (control, pattern) => {
+        await action(composer, control).waitFor();
+        for (const [width, height] of [[320, 568], [390, 844], [667, 375], [375, 812], [430, 932]]) {
+          await page.setViewportSize({ width, height });
+          for (const budget of [160, 150, 140, 130, 90, 48]) {
+            await composer.evaluate((p, h) => p.style.setProperty("--persea-composer-inset-budget", voice.budget = h + "px"), budget);
+            await settle();
+            await settle();
+            const state = await composer.evaluate(panel => {
+              const bounds = panel.getBoundingClientRect();
+              const slot = panel.querySelector(".dictation-slot").getBoundingClientRect();
+              const details = panel.querySelector(".dictation-details");
+              const explanation = details.querySelector(".dictation-explanation");
+              const line = explanation.getClientRects()[0];
+              const covered = [...panel.querySelectorAll(".dictation-bar button")].filter(b => {
+                if (!b.getClientRects().length) return false;
+                const r = b.getBoundingClientRect();
+                return r.height < 44 || [r.top + 1, r.bottom - 1].some(y => !b.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+              }).map(b => b.className);
+              return {
+                pinned: slot.height === 44 && slot.top >= bounds.top && slot.bottom <= bounds.bottom + .5,
+                rows: getComputedStyle(panel).gridTemplateRows.split(" ").length, height: bounds.height,
+                readable: line?.height > 0 && line.bottom <= slot.top && line.top >= 0
+                  && details.contains(document.elementFromPoint(line.left + 2, line.top + line.height / 2)),
+                text: explanation.textContent, covered, scroll: window.scrollY,
+              };
+            });
+            assert.ok(state.pinned && state.height <= budget + .5 && state.rows === 2 && state.readable
+              && pattern.test(state.text) && !state.covered.length && !state.scroll,
+              control + " " + width + "x" + height + " budget " + budget + " " + JSON.stringify(state));
+          }
+        }
+      };
+      await click(composer, "mic");
+      await sweep("confirm", /remote transcription/);
+      await click(composer, "confirm");
+      await page.evaluate(() => { voice.zero = true; });
+      await click(composer, "live");
+      await page.waitForFunction(() => document.querySelector(".dictation-live").disabled);
+      await sweep("stop", /Live detection unavailable/);
+      await respond({ hold: true, text: "pending text ".repeat(100) });
+      await click(composer, "stop");
+      await page.waitForFunction(() => !!voice.release);
+      await area.evaluate(t => t.setSelectionRange(0, 0));
+      await page.evaluate(() => voice.release());
+      await sweep("accept", /Review the transcript/);
+      // H2: Keyboard-reduced landscape visual viewport (165 px) with 48 px budget
+      // must keep the floating review explanation clamped inside visible space (>= 0).
+      await page.setViewportSize({ width: 844, height: 390 });
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, "height", { configurable: true, value: 165 });
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      await composer.evaluate(p => p.style.setProperty("--persea-composer-inset-budget", voice.budget = "48px"));
+      await settle();
+      await settle();
+      const clamped = await composer.evaluate(panel => {
+        const details = panel.querySelector(".dictation-details").getBoundingClientRect();
+        const line = panel.querySelector(".dictation-explanation").getClientRects()[0];
+        return { detailsTop: details.top, lineTop: line?.top ?? -1, height: details.height };
+      });
+      assert.ok(clamped.detailsTop >= 0 && clamped.lineTop >= 0 && clamped.height > 0,
+        "floating explanation clipped above 165px viewport: " + JSON.stringify(clamped));
+      await click(composer, "discard");
+      await noDelivery();
       return;
     }
     if (mode === "geometry" || mode === "phone-geometry") {
@@ -826,7 +1008,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await area.fill("existing draft\n".repeat(12));
       await settle();
       await page.evaluate(() => {
-        Object.defineProperty(visualViewport, "height", { configurable: true, value: 255 });
+        // Leave enough body height for the inline, locally scrolled details.
+        Object.defineProperty(visualViewport, "height", { configurable: true, value: 265 });
         visualViewport.dispatchEvent(new Event("resize"));
       });
       await settle();
@@ -1150,6 +1333,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           assert.deepEqual(await contrastFailures(action(host, "single")), [], "selected mode must meet WCAG AA");
           assert.deepEqual(await contrastFailures(action(host, "stop")), [], "Stop must meet WCAG AA");
           await click(host, "live");
+          assert.deepEqual(await contrastFailures(action(host, "live")), [], "Live must meet WCAG AA");
           await click(host, "cancel");
           assert.deepEqual(await contrastFailures(action(host, "badge")), [], "Live badge must meet WCAG AA");
           await mic.focus();
@@ -1244,6 +1428,28 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await expectText(composer, large);
       await click(composer, "undo");
       await expectText(composer, "");
+      // M3: Escalating an ordinary review accept into an offline-storage
+      // override must rearm the 350 ms pointer settle guard.
+      await field(composer).fill("keep");
+      await respond({ text: large, hold: true });
+      await start(composer);
+      await click(composer, "stop");
+      await page.waitForFunction(() => !!voice.release);
+      await select(composer, 0, 4);
+      await page.evaluate(() => voice.release());
+      await action(composer, "accept").waitFor();
+      await page.waitForTimeout(380);
+      const acceptBox = await action(composer, "accept").boundingBox();
+      await page.mouse.click(acceptBox.x + acceptBox.width / 2, acceptBox.y + acceptBox.height / 2);
+      await page.waitForFunction(() => /offline reload storage/.test(document.querySelector(".dictation-status")?.textContent || ""));
+      await page.waitForTimeout(150);
+      await page.mouse.click(acceptBox.x + acceptBox.width / 2, acceptBox.y + acceptBox.height / 2);
+      await settle();
+      assert.equal(await field(composer).inputValue(), "keep", "double-tap must not bypass offline-storage warning");
+      await page.waitForTimeout(250);
+      await click(composer, "discard");
+      await action(composer, "mic").waitFor();
+      await field(composer).fill("");
       await reviewSize(composer, "é".repeat(131073), /paste limit/);
       await click(composer, "accept");
       assert.equal(await field(composer).inputValue(), "");
@@ -1296,6 +1502,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         assert.deepEqual(violations, [], engine + " " + width + " " + JSON.stringify(violations));
       }
       assert.equal(await composer.locator("meter").evaluate(m => m.value), 0.5);
+      await page.evaluate(() => { voice.frozen = true; });
+      await page.waitForFunction(() => document.querySelector(".dictation-bar meter").value === 0);
       await click(composer, "cancel");
       return;
     }
@@ -1541,6 +1749,8 @@ async function main() {
         }
         continue;
       }
+      for (const mode of ["rapid", "pending", "append"]) await scenario(browser, engine, speech, mode);
+      await scenario(browser, engine, { ...speech, remote: true }, "budgets");
       await scenario(browser, engine, speech, "phone-geometry");
       await scenario(browser, engine, speech, "geometry");
       await scenario(browser, engine);

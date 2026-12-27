@@ -1,5 +1,5 @@
 import { DictationController, DictationCoordinator, type DictationTarget } from "../src/dictation_controller";
-import type { RecorderEvents } from "../src/dictation_recorder";
+import { openRecorder, type RecorderEvents } from "../src/dictation_recorder";
 import { DictationVAD, dbFS } from "../src/dictation_vad";
 import { transcribe, TranscriptionError } from "../src/transcription_client";
 
@@ -11,7 +11,7 @@ const coordinator = new DictationCoordinator();
 const capability = { enabled: true, mode: "utterance", streaming: false, max_bytes: 32, max_duration_seconds: 300,
   remote: false, media_types: ["audio/webm"] } as const;
 
-function setup(selected = false) {
+function setup(selected = false, recorder?: typeof openRecorder) {
   let draft = selected ? "Keep OLD here" : "";
   let policyChanges = 0;
   let target: DictationTarget = { start: 0, end: 0, scopeGeneration: 1, draftRevision: 0 };
@@ -31,13 +31,13 @@ function setup(selected = false) {
       target = { ...target, draftRevision: target.draftRevision + 1 };
       return true;
     },
-  }, async (_cap, _signal, callbacks) => {
+  }, recorder ?? (async (_cap, _signal, callbacks) => {
     events = callbacks;
     return {
       close() { closed++; },
       async finish(rotate) { if (!rotate) closed++; return new Blob(["voice"]); },
     };
-  }, () => new Promise<string>((ok, fail) => { requests++; resolve = ok; reject = fail; }));
+  }), () => new Promise<string>((ok, fail) => { requests++; resolve = ok; reject = fail; }));
   return {
     ctrl, results, draft: () => draft, policyChanges: () => policyChanges,
     interrupted: () => events.interrupted("Microphone disconnected.", true),
@@ -54,7 +54,90 @@ function setup(selected = false) {
   };
 }
 
+// Drive the real recorder's sampling loop independently of the audio clock.
+async function clockTraces(): Promise<void> {
+  let now = 0, audioTime = 0, level = 0, reads = 0;
+  let sample!: () => void;
+  const mocks = {
+    performance: { now: () => now },
+    navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    setInterval(callback: () => void, ms: number) {
+      check(ms === 40, "sampling cadence");
+      sample = callback;
+    },
+    AudioContext: class extends EventTarget {
+      state = "running";
+      get currentTime() { return audioTime / 1000; }
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect() {} }; }
+      createAnalyser() {
+        return { getFloatTimeDomainData(buffer: Float32Array) { reads++; buffer.fill(level); } };
+      }
+    },
+    MediaRecorder: class {
+      static isTypeSupported() { return true; }
+      ondataavailable?: (chunk: { data: Blob }) => void;
+      onstop?: () => void;
+      start() {}
+      stop() {
+        this.ondataavailable?.({ data: new Blob(["speech"]) });
+        this.onstop?.();
+      }
+    },
+  };
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  const failures: string[] = [];
+  try {
+    for (const [key, value] of Object.entries(mocks)) Object.defineProperty(globalThis, key, { configurable: true, value });
+    for (const [trace, expected] of [
+      ["one duplicate", 1720], ["280ms", 1720], ["400ms", 1720], ["quantized", 1720],
+      ["interrupted", 2280], ["400ms cap", 45000], ["interrupted cap", 45000],
+      ["late stall cap", 45000], ["late freeze cap", 45000],
+      ["frozen", 1680], ["zeros", 1560], ["zeros + stalls", 1560], ["quiet", 3200], ["zero reset", 2800],
+    ] as const) {
+      now = audioTime = reads = 0;
+      const s = setup(false, openRecorder);
+      await s.ctrl.start();
+      s.ctrl.setLive(true);
+      const manual = trace === "frozen" || trace === "zeros" || trace === "zeros + stalls";
+      const quiet = trace === "quiet" || trace === "zero reset";
+      let advanced = 0;
+      for (now = 40; now <= expected; now += 40) {
+        const duplicate = trace === "frozen" || (trace === "one duplicate" && now === 1000)
+          || (trace.startsWith("interrupted") && now >= 1000 && now < 1240)
+          || (trace === "late stall cap" && now >= 44800 && now < 46160)
+          || (trace === "late freeze cap" && now >= 44800)
+          || (trace === "zeros + stalls" && now % 1000 >= 800)
+          || (trace.startsWith("400") && now % 400 === 0) || (trace === "280ms" && now % 280 === 0);
+        const next = duplicate ? audioTime : trace === "quantized" ? Math.floor(now / 100) * 100 : now;
+        if (next > audioTime) advanced++;
+        audioTime = next;
+        level = trace.startsWith("zeros") || (trace === "zero reset" && now !== 1400) ? 0
+          : !quiet && (now <= 920 || trace.endsWith("cap")) ? 0.1 : 0.000316;
+        sample();
+        if (s.ctrl.processing !== "idle" || s.ctrl.manualOnly) break;
+      }
+      if (s.ctrl.manualOnly !== manual || s.ctrl.live === manual || reads !== advanced
+        || now !== (quiet ? expected + 40 : expected) || (manual && !s.ctrl.notice.includes("Live detection unavailable"))) {
+        failures.push(trace + " at " + now + "ms, manual=" + s.ctrl.manualOnly + ", reads=" + reads + "/" + advanced);
+      }
+      if (manual || quiet) s.ctrl.stop();
+      await tick();
+      if (s.requests() !== (quiet ? 0 : 1)) failures.push(trace + " uploads=" + s.requests());
+      s.ctrl.cancel();
+    }
+  } finally {
+    for (const key of Object.keys(mocks)) {
+      if (original[key]) Object.defineProperty(globalThis, key, original[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+  check(!failures.length, failures.join(", "));
+}
+
 async function run(): Promise<void> {
+  await clockTraces();
   const vad = new DictationVAD();
   check(vad.sample(-80, 30_000) === "idle" && !vad.voiced, "idle");
   check(dbFS(new Float32Array([0.1, -0.1])) < -19, "RMS");
@@ -95,6 +178,24 @@ async function run(): Promise<void> {
   quiet.reply(" ");
   await tick();
   check(!quiet.results.length && !quiet.ctrl.busy, "empty text left alone");
+
+  for (const review of [false, true]) {
+    const next = setup();
+    await next.ctrl.start();
+    next.ctrl.setLive(true);
+    next.phrase(0);
+    await tick();
+    next.reply(" ");
+    await tick();
+    check(next.ctrl.notice === "No speech detected", "empty phrase notice");
+    next.phrase(1200);
+    await tick();
+    if (review) next.edit();
+    next.reply("speech");
+    await tick();
+    check(!next.ctrl.notice && (review ? next.ctrl.review : next.draft()) === "speech", "clear stale empty notice");
+    next.ctrl.cancel();
+  }
 
   for (const reason of ["manual", "interrupt", "limit", "recovered"]) {
     const s = setup();

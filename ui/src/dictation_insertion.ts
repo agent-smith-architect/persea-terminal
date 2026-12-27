@@ -42,11 +42,13 @@ export function planDictationInsertion(existing: string, start: number, end: num
   if (["**", "__", "~~", "*", "_", "`"].some(mark => left.endsWith(mark) && right.startsWith(mark))) {
     return { replacement: text, next: left + text + right, caret: start + text.length };
   }
-  if (duplicateEnding(left, text)) text = text.slice(1);
+  // Coalescing a lone mark must never turn a replacement into a deletion.
+  const canCoalesce = start === end || text.length > 1;
+  if (canCoalesce && duplicateEnding(left, text)) text = text.slice(1);
   // The exclamation mark belongs to the image, including on the next
   // phrase. Keep the caret before the separating space.
   const image = right.startsWith("![");
-  const reuse = !image && duplicateEnding(text, right);
+  const reuse = canCoalesce && !image && duplicateEnding(text, right);
   if (reuse) text = text.slice(0, -1);
   const phrase = (needsSeparator(left, text) ? " " : "") + text;
   const replacement = phrase + (image || needsSeparator(text, right) ? " " : "");
