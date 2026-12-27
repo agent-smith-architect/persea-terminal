@@ -157,8 +157,8 @@ jobs:
       matrix:
         include:
           - name: Keys
-            command: npm run test:browser:controls:keys
-            browsers: chromium webkit
+            command: npm run test:browser:controls:keys && npm run test:dictation-browser
+            browsers: chromium firefox webkit
             needs_go: "false"
           - name: Clipboard Chromium
             command: npm run test:clipboard-browser:chromium

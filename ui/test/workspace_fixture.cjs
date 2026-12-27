@@ -509,6 +509,11 @@ function startWorkspaceFixture(ui, options = {}) {
               }
             }
             if (typeof input.writeLive === "string") writeLive(session, input.writeLive);
+            if (input.setMode === "CONTROL" || input.setMode === "OBSERVE") {
+              for (const attachment of state.attachments) {
+                if (attachment.session === session.name && !attachment.socket.closed) attachment.setMode?.(input.setMode);
+              }
+            }
             if (typeof input.endLive === "string") {
               // The front's in-band END: the epoch ended, the socket stays open.
               for (const attachment of state.attachments) {
@@ -1214,6 +1219,17 @@ function startWorkspaceFixture(ui, options = {}) {
         rows, ansi_rows: ansiRows, width: session.columns, height: session.rows, captured_at: Date.now(), truncated: false }));
       return;
     }
+    if (options.speechToText && request.method === "POST" && request.url === "/api/transcriptions") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const valid = request.headers["x-persea-csrf"] === CSRF_TOKEN
+        && request.headers.cookie?.includes("__Host-persea-terminal-csrf=")
+        && !request.headers["content-encoding"] && options.speechToText.media_types.includes(request.headers["content-type"])
+        && Buffer.concat(chunks).toString() === "complete clip";
+      response.writeHead(valid ? 200 : 400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(valid ? { text: "spoken" } : { code: "invalid_audio_request" }));
+      return;
+    }
     // The real front door mints the CSRF cookie on this small read.
     if (request.method === "GET" && url.pathname === "/api/csrf") {
       state.counters.csrf += 1;
@@ -1665,6 +1681,12 @@ function startWorkspaceFixture(ui, options = {}) {
       response.setHeader("Content-Security-Policy", exact ? attributeCSP : baseCSP);
       response.setHeader("Set-Cookie", `__Host-persea-terminal-csrf=${CSRF_TOKEN}; Path=/; Secure; SameSite=Strict`);
       let htmlDoc = index;
+      const speech = url.pathname !== "/file" && options.speechToText;
+      response.setHeader("Permissions-Policy", speech ? "microphone=(self)" : "microphone=()");
+      if (speech) {
+        const content = JSON.stringify(speech).replaceAll('"', "&quot;");
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-speech-to-text" content="${content}"></head>`);
+      }
       if (state.usageGauge) {
         htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-usage-gauge" content="1"></head>');
       }
@@ -1920,6 +1942,10 @@ function startWorkspaceFixture(ui, options = {}) {
             if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`${data}\r\n`, "binary") }));
           };
         }
+        attachment.setMode = mode => {
+          attachment.mode = mode;
+          socket.sendAttachment(frame({ type: "MODE", mode }));
+        };
         // The front's in-band END: the epoch ended; the socket stays open.
         attachment.endLive = (reason) => { if (!socket.closed) socket.sendAttachment(frame({ type: "END", reason })); };
         return;
@@ -1930,8 +1956,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (offered.mode === "observe" && value.mode === "CONTROL") { closeWith(1011, "observe_mode"); return; }
         const grantMode = () => {
           if (socket.closed) return;
-          attachment.mode = value.mode;
-          socket.sendAttachment(frame({ type: "MODE", mode: value.mode }));
+          attachment.setMode(value.mode);
         };
         if (session.holdModeMs > 0) {
           const hold = session.holdModeMs;

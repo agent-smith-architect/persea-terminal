@@ -340,6 +340,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   snippets?: SnippetServicePort;
   preferences?: OperatorPreferencePort;
   workspaceCell?: boolean;
+  speechToText?: import("./capabilities").SpeechCapability;
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
   noteRealms?: readonly string[];
@@ -635,6 +636,9 @@ export class UnifiedPaneController {
       ...(options.snippets ? { snippets: options.snippets } : {}),
       ...(options.preferences ? { preferences: options.preferences } : {}),
       ...(options.workspaceCell ? { workspaceCell: true } : {}),
+      speechToText: options.speechToText,
+      canDictate: () => !this.disposed && !this.switchPending,
+      isDesignatedPane: () => this.host.isDesignatedPane?.() ?? true,
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
       ...(options.noteRealms && options.noteRealms.length > 0 ? { noteRealms: options.noteRealms } : {}),
@@ -748,6 +752,7 @@ export class UnifiedPaneController {
   // the operator's back and never leave pending gates stuck on return.
   cancelPendingAuthority(): void {
     if (this.disposed) return;
+    this.cancelDictation();
     this.operationToken = (this.operationToken ?? 0) + 1;
     this.reloadMintAbort?.abort();
     this.reloadMintAbort = undefined;
@@ -840,6 +845,10 @@ export class UnifiedPaneController {
 
   isSuspended(): boolean {
     return this.resumeOnRestore;
+  }
+
+  cancelDictation(): void {
+    this.page?.cancelDictation?.();
   }
 
   setPresented(presented: boolean): void {
@@ -935,6 +944,7 @@ export class UnifiedPaneController {
   // promoted into a workspace cell without closing its WebSocket or xterm.
   setHostPolicy(next: UnifiedPaneHostPolicy, snapshotGeneration?: number): void {
     if (this.disposed) return;
+    this.cancelDictation();
     this.reloadMintAbort?.abort();
     this.reloadMintAbort = undefined;
     this.panePathHostEpoch += 1;
@@ -1322,6 +1332,7 @@ export class UnifiedPaneController {
       return Object.freeze({ ok: false, message: this.blockedSessionMessage(session) });
     }
 
+    this.cancelDictation();
     this.switchPending = true;
     // The pending phase does not revoke A: its reconnect/remint work remains
     // valid until the one synchronous commit below makes B current.

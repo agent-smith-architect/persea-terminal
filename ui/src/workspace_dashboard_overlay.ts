@@ -1,5 +1,6 @@
 import "./dashboard.css";
 import "./workspace_dashboard_overlay.css";
+import { coordinatorFor } from "./dictation_controller";
 import { Dashboard, type DashboardHost, type DashboardInventory, type DashboardOpenTarget, type DashboardSession, type WorkspaceSwitchOutcome } from "./dashboard";
 export type { DashboardOpenTarget } from "./dashboard";
 import type { AgentInsertTarget, AgentRefInsertResult } from "./agent_row";
@@ -147,6 +148,7 @@ export class WorkspaceDashboardOverlay {
     this.syncTheme();
     this.syncTopOffset();
     this.installHeaderObserver();
+    coordinatorFor(this.win.document).cancel();
     this.setUnderlyingInert(true);
 
     const firstMount = this.dashboard === undefined;

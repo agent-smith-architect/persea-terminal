@@ -168,6 +168,11 @@ type Server struct {
 	imageTransferTimeout    time.Duration
 	brokerImageStageTimeout time.Duration
 	uploadMu                sync.Mutex
+	transcriber             Transcriber
+	transcriberErr          error
+	transcriptionSlots      chan struct{}
+	transcriptionLimiter    operatorLimiter
+	transcriptionShutdown   context.Context
 	uploadInFlightBytes     int64
 	uploadInFlightCount     int
 	maxUploadInFlightBytes  int64
@@ -362,6 +367,9 @@ func Run(cfg config.Front, staticDir string) error {
 	defer s.diagnostic.close()
 	defer s.clipboardImages.close()
 	defer s.agentRegistry.close()
+	if s.transcriberErr != nil {
+		return s.transcriberErr
+	}
 	s.logUnavailableStores()
 	ln, cleanup, err := listenIngressForRun(cfg.Ingress)
 	if err != nil {
@@ -399,6 +407,7 @@ func Run(cfg config.Front, staticDir string) error {
 	}
 	httpServer := &http.Server{Handler: s.handler(), ConnContext: trustedContext, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32768}
 	shutdownContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	s.transcriptionShutdown = shutdownContext
 	defer stopSignals()
 	clipboardTicks := time.NewTicker(clipboardReapInterval)
 	defer clipboardTicks.Stop()
@@ -594,6 +603,10 @@ func newServer(cfg config.Front, staticDir, listen string) *Server {
 	s.agentRegistry, s.agentRegistryErr = openAgentRegistryStore(cfg.AliasStorePath)
 	s.agentActivity = newAgentActivityTracker(time.Now)
 	s.assets = loadAssetVersions(staticDir)
+	if cfg.SpeechToText != nil {
+		s.transcriber, s.transcriberErr = newTranscriber(cfg)
+		s.transcriptionSlots = make(chan struct{}, 2)
+	}
 	return s
 }
 func (s *Server) handler() http.Handler {
@@ -619,6 +632,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/preferences", s.getPreferences)
 	mux.HandleFunc("PUT /api/preferences", s.putPreferences)
 	mux.HandleFunc("GET /api/capabilities", s.getCapabilities)
+	if s.transcriber != nil && s.cfg.Ingress.PeerUIDConfigured {
+		mux.HandleFunc("POST /api/transcriptions", s.transcribeAudio)
+	}
 	mux.HandleFunc("GET /api/usage", s.getUsage)
 	mux.HandleFunc("GET /api/files/roots", s.getFileRoots)
 	mux.HandleFunc("GET /api/files/stat", s.getFileStat)
@@ -702,6 +718,12 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce := base64.RawStdEncoding.EncodeToString(nonceBytes)
 	body := s.assets.versionedDocument(bytes.Replace(template, []byte(styleNoncePlaceholder), []byte(nonce), 1))
+	if capability := s.speechCapability(); capability != nil && (r.URL.Path == "/" || r.URL.Path == "/terminal" || r.URL.Path == "/workspace") {
+		data, _ := json.Marshal(capability)
+		meta := `<meta name="persea-speech-to-text" content="` + html.EscapeString(string(data)) + `">`
+		body = bytes.Replace(body, []byte("</head>"), []byte(meta+"</head>"), 1)
+		w.Header().Set("Permissions-Policy", permissionsPolicyPrefix+"(self)")
+	}
 	if s.cfg.FilePreviewURL != "" {
 		metaTag := []byte(`<meta name="persea-file-preview-url" content="` + html.EscapeString(s.cfg.FilePreviewURL) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
@@ -782,13 +804,15 @@ func validateListenAddress(address string) error {
 	}
 	return nil
 }
+const permissionsPolicyPrefix = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone="
+
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", baseContentSecurityPolicy)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=()")
+		w.Header().Set("Permissions-Policy", permissionsPolicyPrefix+"()")
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)

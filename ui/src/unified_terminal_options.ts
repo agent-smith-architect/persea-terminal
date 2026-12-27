@@ -73,6 +73,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // page). Absent, the composer runs storage-degraded: drafts live only in
   // this tab.
   composerStorageScope?: string;
+  canDictate?(): boolean;
+  isDesignatedPane?(): boolean;
   // Image staging for the composer, present exactly when the dashboard's
   // inventory advertised the capability for this session's realm (the
   // display/UX-only image_realm fragment field). The server re-authorizes
@@ -175,6 +177,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
   onOpenAgent?(target: TerminalIdentityAgentOpenTarget): void;
   // Optional operator-configured external file preview endpoint advertised by
   // GET /api/capabilities. Absent leaves external preview fallback disabled.
+  speechToText?: import("./capabilities").SpeechCapability;
   filePreviewUrl?: string;
   // Realms advertising built-in `/api/files/*` file-browser support.
   fileBrowserRealms?: readonly string[];

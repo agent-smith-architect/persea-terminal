@@ -1,3 +1,7 @@
+import { normalizeComposedText } from "./dictation_insertion";
+export { normalizeComposedText } from "./dictation_insertion";
+import type { SpeechCapability } from "./capabilities";
+import { DictationBar } from "./dictation_bar";
 import { clipboardIcon } from "./clipboard_icons";
 import {
   ATTACHMENT_LIMIT_REASON,
@@ -39,6 +43,7 @@ import {
 } from "./composer_session_state";
 import {
   MAX_COMPOSER_DRAFT_AGE_MS,
+  MAX_COMPOSER_DRAFT_ENTRY_BYTES,
   deleteStoredComposerDraft,
   readStoredComposerDraft,
   writeStoredComposerDraft,
@@ -148,6 +153,11 @@ export type ComposerFocusScrollEvent = Readonly<{
 }>;
 
 export type ComposerOptions = Readonly<{
+  speechToText?: SpeechCapability;
+  canDictate?(): boolean;
+  hasControl?(): boolean;
+  authorityGeneration?(): number;
+  isDesignatedPane?(): boolean;
   page: HTMLElement;
   dock: HTMLElement;
   storageScope?: string;
@@ -247,7 +257,6 @@ const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
 // Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
 // CSS-free for standalone esbuild test harnesses).
 const MAX_COMPOSER_INPUT_BYTES = 262_144;
-const MAX_STORED_BYTES = 128 * 1024;
 const MAX_STORED_AGE_MS = MAX_COMPOSER_DRAFT_AGE_MS;
 const SAVE_DEBOUNCE_MS = 200;
 const HISTORY_CLEAR_ARM_GUARD_MS = 400;
@@ -296,21 +305,9 @@ export function serializeComposerSegments(segments: readonly ComposerSegment[], 
   return lead === "" ? joined : `${lead} ${joined}`;
 }
 
-/**
- * Produces pasteable text without ever manufacturing an Enter. Ordering is
- * intentional: carriage returns are made visible to the trailing-newline rule,
- * hostile controls (including ESC) are removed, and only then are terminal
- * newlines discarded.
- */
-export function normalizeComposedText(value: string): string {
-  return value
-    .replace(/\r\n?|\n/g, "\n")
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
-    .replace(/\n+$/g, "");
-}
 
 export class Composer {
+  private readonly dictation?: DictationBar;
   readonly panel: HTMLDivElement;
   readonly textarea: HTMLTextAreaElement;
 
@@ -720,6 +717,31 @@ export class Composer {
     // The action buttons are grouped so a narrow layout can give the status
     // its own full-width line above them. Clear sits to the left of Attach so
     // an accidental thumb tap beside Send cannot wipe a draft and staged images.
+    if (options.speechToText?.enabled) {
+      this.panel.dataset.dictation = "true";
+      this.dictation = new DictationBar(this.textarea, options.speechToText, {
+        available: () => !this.destroyed && this.openState && this.presented && !this.pendingInsert
+          && (this.options.canDictate?.() ?? true),
+        scope: () => this.currentScope,
+        generation: () => this.scopeGeneration + options.interactionGeneration(),
+        hasControl: options.hasControl,
+        authorityGeneration: options.authorityGeneration,
+        designated: options.isDesignatedPane,
+        fits: value => {
+          if (!this.fitsDraft(value)) return { message: "Draft exceeds the 256 KiB paste limit. Trim it before inserting." };
+          if (new TextEncoder().encode(this.serializeStoredDraft(value, Date.now())).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
+            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Insert here to continue without offline recovery.", allowOverride: true };
+          }
+        },
+        changed: () => { if (!this.destroyed) this.render(); },
+      });
+      this.panel.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !event.isComposing && this.dictation?.cancelActive()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }, true);
+    }
     const actions = document.createElement("div");
     actions.className = "attachment-page__composer-actions";
     actions.append(
@@ -727,6 +749,7 @@ export class Composer {
       this.newButton,
       this.restoreButton,
       this.clearButton,
+      ...(this.dictation ? [this.dictation.mic] : []),
       ...(this.attachButton ? [this.attachButton] : []),
       this.sendButton,
     );
@@ -737,6 +760,7 @@ export class Composer {
       ...(this.chipStrip ? [this.chipStrip] : []),
       this.textarea,
       guardActions,
+      ...(this.dictation ? [this.dictation.element] : []),
       footer,
       ...(this.fileInput ? [this.fileInput] : []),
     );
@@ -851,6 +875,7 @@ export class Composer {
     heightScope?: string,
   ): void {
     if (this.destroyed) return;
+    this.dictation?.reset();
     this.settleDrag();
     this.shiftDown = false;
     const prevScope = this.currentScope;
@@ -983,14 +1008,7 @@ export class Composer {
     const targetCaret = computed.caret;
 
     const availability = this.options.availability();
-    const combinedSerialized = serializeComposerSegments([
-      Object.freeze({ kind: "text" as const, value: next }),
-      ...stagedArtifactSegments(this.attachments),
-    ], Date.now());
-    const normalizedCombined = normalizeComposedText(combinedSerialized);
-    const framedBytes = new TextEncoder().encode(normalizedCombined.replace(/\r?\n/g, "\r")).byteLength
-      + (shouldFrameBracketedPaste(normalizedCombined, availability.bracketedPasteMode) ? 12 : 0);
-    if (framedBytes > MAX_COMPOSER_INPUT_BYTES) {
+    if (!this.fitsDraft(next)) {
       return "too_large";
     }
 
@@ -1226,6 +1244,7 @@ export class Composer {
 
   destroy(): void {
     if (this.destroyed) return;
+    this.dictation?.destroy();
     this.settleDrag();
     this.setHistoryOpen(false);
     this.flushStoredDraft();
@@ -1284,9 +1303,18 @@ export class Composer {
     this.panel.remove();
   }
 
+  syncDictationControl(): void {
+    this.dictation?.syncAvailability();
+  }
+
+  cancelDictation(): void {
+    this.dictation?.cancelActive();
+  }
+
   setPresented(presented: boolean): void {
     if (this.destroyed || this.presented === presented) return;
     if (!presented) {
+      this.cancelDictation();
       this.setHistoryOpen(false);
       if (this.openState && this.panel.isConnected) {
         this.parkedScrollTop = this.textarea.scrollTop;
@@ -1357,9 +1385,12 @@ export class Composer {
   }
 
   private setText(value: string): void {
-    if (this.textValue !== value) this.volatileMutationSeq += 1;
+    if (this.textValue !== value) {
+      this.volatileMutationSeq += 1;
+      this.dictation?.edited();
+    }
     this.textValue = value;
-    this.textarea.value = value;
+    if (this.textarea.value !== value) this.textarea.value = value;
   }
 
   // Whether the draft has anything to insert: text, or at least one STAGED
@@ -1388,6 +1419,7 @@ export class Composer {
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
     if (!open) {
+      this.dictation?.reset();
       this.setHistoryOpen(false);
       this.resetHistoryBrowse();
       delete this.panel.dataset.sentReopened;
@@ -1399,7 +1431,16 @@ export class Composer {
     else this.removeInset();
   }
 
+  private fitsDraft(value: string): boolean {
+    const serialized = serializeComposerSegments([
+      { kind: "text", value }, ...stagedArtifactSegments(this.attachments),
+    ], Date.now());
+    return pasteFrameBytes(normalizeComposedText(serialized), this.options.availability().bracketedPasteMode)
+      <= MAX_COMPOSER_INPUT_BYTES;
+  }
+
   private send(event: Event, refocusTerminal = true, flattenLines = false): void {
+    if (this.dictation?.busy) { event.preventDefault(); return; }
     if (!event.isTrusted || this.destroyed) return;
     event.preventDefault();
     // A held Insert changes nothing: the pending one still owns the
@@ -1643,7 +1684,10 @@ export class Composer {
     const inGuard = this.contentState === "guard";
     this.guardActions.hidden = !inGuard || !availability.canInject;
     this.joinButton.hidden = !inGuard || !availability.canInject;
-    this.joinButton.disabled = !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
+    if (this.dictation) {
+      this.dictation.mic.hidden = !!this.pendingInsert || (this.contentState === "sent" && !this.panel.dataset.sentReopened);
+    }
+    this.joinButton.disabled = this.dictation?.busy || !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
     this.newButton.hidden = !(this.contentState === "sent"
       && this.delivery === "written"
       && this.pendingInsert === undefined
@@ -1666,7 +1710,7 @@ export class Composer {
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
     this.clearButton.disabled = !hasClearable || this.pendingInsert !== undefined;
-    this.sendButton.disabled = !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
+    this.sendButton.disabled = this.dictation?.busy || !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
     this.sendButton.setAttribute("aria-disabled", this.sendButton.disabled ? "true" : "false");
     this.enterPreview = this.wantsEnterPreview();
     this.renderSendLabel();
@@ -2084,6 +2128,10 @@ export class Composer {
     }, SAVE_DEBOUNCE_MS);
   }
 
+  private serializeStoredDraft(text: string, savedAt: number): string {
+    return JSON.stringify({ text, mode: this.mode, size: this.size, savedAt } satisfies StoredDraft);
+  }
+
   private flushStoredDraft(force = false): boolean {
     if (this.saveTimer !== undefined) {
       window.clearTimeout(this.saveTimer);
@@ -2108,8 +2156,8 @@ export class Composer {
       return false;
     }
     const savedAt = Date.now();
-    const value = JSON.stringify({ text, mode: this.mode, size: this.size, savedAt } satisfies StoredDraft);
-    if (new TextEncoder().encode(value).byteLength > MAX_STORED_BYTES) {
+    const value = this.serializeStoredDraft(text, savedAt);
+    if (new TextEncoder().encode(value).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
       this.storageDegraded = true;
       this.storageFailures += 1;
       if (!wasDegraded) this.render();
@@ -2147,7 +2195,7 @@ export class Composer {
         deleteStoredComposerDraft(this.storageKey);
         return;
       }
-      if (new TextEncoder().encode(raw).byteLength > MAX_STORED_BYTES) {
+      if (new TextEncoder().encode(raw).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
         deleteStoredComposerDraft(this.storageKey);
         throw new Error("stored composer draft is oversized");
       }

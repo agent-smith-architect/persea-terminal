@@ -1,0 +1,38 @@
+/**
+ * Produces pasteable text without ever manufacturing an Enter. Ordering is
+ * intentional: carriage returns are made visible to the trailing-newline rule,
+ * hostile controls (including ESC) are removed, and only then are terminal
+ * newlines discarded.
+ */
+export function normalizeComposedText(value: string): string {
+  return value
+    .replace(/\r\n?|\n/g, "\n")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
+    .replace(/\n+$/g, "");
+}
+
+function needsSeparator(left: string, right: string): boolean {
+  if (!left || !right || /[\s\p{Ps}\p{Pi}—/\\'-]$/u.test(left)
+    || /^[\s\p{Pe}\p{Pf}.,;:!?…。，、！？：；—/\\'-]/u.test(right)) return false;
+  // A straight quote has no Unicode open/close category. Use the
+  // character outside the quote to distinguish its inner edge.
+  if (/(?:^|[\s\p{Ps}])"$/u.test(left) || /^"(?:$|[\s\p{Pe}.,;:!?])/u.test(right)) return false;
+  const unspaced = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}。，、！？：；]/u;
+  return !unspaced.test(left.match(/.$/u)![0]) && !unspaced.test(right.match(/^./u)![0]);
+}
+
+export function planDictationInsertion(existing: string, start: number, end: number, transcript: string) {
+  const text = normalizeComposedText(transcript).trim();
+  if (!text || start < 0 || end < start || end > existing.length) return;
+  const left = existing.slice(0, start);
+  const right = existing.slice(end);
+  // A selected Markdown span owns its delimiters. Separating them
+  // from the replacement changes the Markdown grammar.
+  if (["**", "__", "~~", "*", "_", "`"].some(mark => left.endsWith(mark) && right.startsWith(mark))) {
+    return { replacement: text, next: left + text + right, caret: start + text.length };
+  }
+  const phrase = (needsSeparator(left, text) ? " " : "") + text;
+  const replacement = phrase + (needsSeparator(text, right) ? " " : "");
+  return { replacement, next: left + replacement + right, caret: start + phrase.length };
+}

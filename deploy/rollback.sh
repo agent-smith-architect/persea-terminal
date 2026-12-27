@@ -56,6 +56,7 @@ target_units=()
 persea_read_release_inventory "$target_release" target_units
 persea_load_release_manifest "$target_release"
 persea_verify_host_accounts
+persea_verify_speech preflight
 # Preflight helper: refuse rollback to an older target release whose broker
 # .titles.json reader ceiling is smaller than any live notes .titles.json
 # sidecar (preventing lossy malformed-sidecar rewrite). Checked both BEFORE

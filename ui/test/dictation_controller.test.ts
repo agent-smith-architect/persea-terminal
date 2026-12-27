@@ -1,0 +1,216 @@
+import { DictationController, DictationCoordinator, type DictationTarget } from "../src/dictation_controller";
+import type { RecorderEvents } from "../src/dictation_recorder";
+import { DictationVAD, dbFS } from "../src/dictation_vad";
+import { TranscriptionError } from "../src/transcription_client";
+
+function check(ok: boolean, what: string): void {
+  if (!ok) throw new Error(what);
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const coordinator = new DictationCoordinator();
+const capability = { enabled: true, mode: "utterance", streaming: false, max_bytes: 32, max_duration_seconds: 300,
+  remote: false, media_types: ["audio/webm"] } as const;
+
+function setup() {
+  let target: DictationTarget = { start: 0, end: 0, scopeGeneration: 1, draftRevision: 0 };
+  let events!: RecorderEvents;
+  let closed = 0;
+  let requests = 0;
+  let resolve!: (text: string) => void;
+  let reject!: (error: Error) => void;
+  const results: string[] = [];
+  const ctrl = new DictationController(capability, coordinator, {
+    available: () => true, snapshot: () => target, changed() {}, meter() {},
+    insert: (text) => {
+      results.push(text);
+      target = { ...target, draftRevision: target.draftRevision + 1 };
+      return true;
+    },
+  }, async (_cap, _signal, callbacks) => {
+    events = callbacks;
+    return {
+      close() { closed++; },
+      async finish(rotate) { if (!rotate) closed++; return new Blob(["voice"]); },
+    };
+  }, () => new Promise<string>((ok, fail) => { requests++; resolve = ok; reject = fail; }));
+  return {
+    ctrl, results, closed: () => closed, requests: () => requests,
+    edit: () => target = { ...target, start: 3, end: 3 },
+    rescope: () => target = { ...target, scopeGeneration: 2 },
+    reattach: () => target = { ...target, authorityGeneration: 2 },
+    reply: (text: string) => resolve(text),
+    fail: (code: TranscriptionError["code"] = "transcription_busy", wait = 0) => reject(new TranscriptionError(code, wait)),
+    sample: (db: number, elapsed: number) => events.sample(db, elapsed),
+    phrase(start: number) {
+      for (let t = 40; t <= 1200; t += 40) events.sample(t <= 400 ? -20 : -90, start + t);
+    },
+  };
+}
+
+async function run(): Promise<void> {
+  const vad = new DictationVAD();
+  check(vad.sample(-80, 30_000) === "idle" && !vad.voiced, "idle");
+  check(dbFS(new Float32Array([0.1, -0.1])) < -19, "RMS");
+  vad.sample(-20, 0);
+  vad.sample(-20, 150);
+  check(vad.sample(-20, 30_000) === "continue" && vad.sample(-45, 45_000) === "rotate", "hard cap");
+  const fan = new DictationVAD();
+  for (let t = 0; t <= 30_000; t += 40) {
+    check(fan.sample(-40, t) === (t < 30_000 ? "continue" : "idle"), "stationary fan must reach idle");
+  }
+  const speech = new DictationVAD();
+  for (let t = 0; t < 5000; t += 40) speech.sample(-40, t);
+  for (let t = 5000; t < 6200; t += 40) speech.sample(-26 + 3 * Math.sin(t / 100), t);
+  check(speech.voiced && speech.sample(-40, 7000) === "rotate", "speech over fan noise");
+
+  for (const trace of [[-21, -22, -24], [-25, -80, -23], [-80, -80, -80]]) {
+    const tail = setup();
+    await tail.ctrl.start();
+    tail.ctrl.setLive(true);
+    trace.forEach((db, i) => tail.sample(db, i * 40));
+    tail.ctrl.stop();
+    await tick();
+    check(tail.requests() === (trace[0] > -40 ? 1 : 0), "explicit stop " + trace);
+    tail.ctrl.cancel();
+  }
+  const quiet = setup();
+  await quiet.ctrl.start();
+  quiet.ctrl.setLive(true);
+  quiet.sample(-70, 30_000);
+  check(!quiet.ctrl.busy && !quiet.requests() && quiet.closed() === 1, "discard silence and release device");
+  quiet.ctrl.setLive(false);
+  await quiet.ctrl.start();
+  await quiet.ctrl.start();
+  quiet.sample(-20, 300_000);
+  quiet.ctrl.stop();
+  await tick();
+  check(quiet.closed() === 2 && quiet.requests() === 1, "duration limit finalizes once");
+  quiet.reply(" ");
+  await tick();
+  check(!quiet.results.length && !quiet.ctrl.busy, "empty text left alone");
+
+  const a = setup();
+  await a.ctrl.start();
+  a.ctrl.setLive(true);
+  for (const t of [0, 1200, 2400]) a.phrase(t);
+  await tick();
+  check(a.closed() === 1 && a.requests() === 1 && a.ctrl.busy, "must stop and drain at capacity");
+  for (const text of ["A", "B", "C"]) {
+    a.reply(text);
+    await tick();
+  }
+  check(!a.ctrl.busy && a.results.join("") === "ABC", "queue order");
+  a.ctrl.setLive(false);
+  await a.ctrl.start();
+  a.ctrl.stop();
+  await tick();
+  a.edit();
+  a.reply("review");
+  await tick();
+  check(a.ctrl.processing === "review" && a.results.length === 3, "changed target");
+  a.ctrl.accept();
+  check(a.results.at(-1) === "review", "explicit insert");
+  await a.ctrl.start();
+  a.ctrl.stop();
+  await tick();
+  a.fail();
+  await tick();
+  check(a.ctrl.processing === "failed" && a.requests() === 5, "no automatic retries");
+  a.ctrl.retry();
+  await tick();
+  check(a.requests() === 6, "explicit retry");
+  a.rescope();
+  a.reply("stale");
+  await tick();
+  check(a.results.length === 4, "scope fence");
+  await a.ctrl.start();
+  a.ctrl.stop();
+  await tick();
+  a.reattach();
+  a.reply("retired");
+  await tick();
+  check(!a.ctrl.busy && a.results.length === 4, "attachment generation fence");
+  const b = setup();
+  await a.ctrl.start();
+  await b.ctrl.start();
+  check(!a.ctrl.busy && b.ctrl.busy, "single owner");
+  b.ctrl.stop();
+  await tick();
+  b.ctrl.cancel();
+  b.reply("late");
+  await tick();
+  check(!b.results.length, "late reply");
+  for (const code of ["audio_upload_timeout", "network", "transcription_provider_error", "transcription_busy",
+    "transcription_unavailable", "transcription_timeout"] as const) {
+    check(new TranscriptionError(code).retryable, "retryable " + code);
+  }
+  for (const code of ["audio_too_large", "unsupported_audio", "invalid_audio", "transcription_configuration",
+    "access_denied", "invalid_audio_request"] as const) {
+    const permanent = setup();
+    await permanent.ctrl.start();
+    permanent.ctrl.stop();
+    await tick();
+    permanent.fail(code);
+    await tick();
+    permanent.ctrl.retry();
+    check(permanent.ctrl.canRecordAgain && !permanent.ctrl.canRetry && permanent.requests() === 1, "permanent " + code);
+    permanent.ctrl.discard();
+  }
+  for (const retry of [true, false]) {
+    const delayed = setup();
+    await delayed.ctrl.start();
+    delayed.ctrl.stop();
+    await tick();
+    let now = 0;
+    const originalNow = Date.now;
+    const originalSchedule = globalThis.setTimeout;
+    let expire!: () => void;
+    try {
+      Date.now = () => now;
+      globalThis.setTimeout = (callback, delay) => {
+        check(delay === 90_000, "60s backoff needs 90s retention");
+        expire = () => { if (typeof callback === "function") callback(); };
+        return 1;
+      };
+      delayed.fail("transcription_unavailable", 60);
+      await Promise.resolve();
+      now = 59_999;
+      delayed.ctrl.retry();
+      check(delayed.requests() === 1, "must honor Retry-After");
+      now = 60_000;
+      check(delayed.ctrl.canRetry, "must still have audio");
+      if (retry) {
+        delayed.ctrl.retry();
+        check(delayed.requests() === 2, "retry at 60s");
+        delayed.reply("recovered");
+        await Promise.resolve();
+        check(delayed.results[0] === "recovered", "recovered");
+      } else {
+        now = 90_000;
+        expire();
+        check(!delayed.ctrl.canRetry && !delayed.ctrl.busy, "must expire after usable window");
+      }
+    } finally { Date.now = originalNow; globalThis.setTimeout = originalSchedule; }
+  }
+  const expiring = setup();
+  await expiring.ctrl.start();
+  expiring.ctrl.stop();
+  await tick();
+  const schedule = globalThis.setTimeout;
+  let expire: (() => void) | undefined;
+  try {
+    globalThis.setTimeout = (callback, delay) => {
+      if (delay !== 60_000 || typeof callback !== "function") throw new Error("unexpected timer");
+      expire = () => callback();
+      return 1;
+    };
+    expiring.fail();
+    await Promise.resolve();
+    check(expiring.ctrl.canRetry, "failed recording retained briefly");
+    expire!();
+    expiring.ctrl.retry();
+    check(!expiring.ctrl.busy && !expiring.ctrl.canRetry && expiring.requests() === 1, "audio expired");
+  } finally { globalThis.setTimeout = schedule; }
+  console.log("dictation controller and VAD passed");
+}
+void run();

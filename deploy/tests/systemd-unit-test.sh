@@ -64,7 +64,17 @@ grep -Fxq 'Environment=GOMEMLIMIT=512MiB' "$candidate/units/persea-terminal-fron
 grep -Fxq 'MemoryMax=512M' "$candidate/units/persea-terminal-tailscaled.service"
 ! grep -Eq '^MemoryHigh=' "$candidate/units/persea-terminal-tailscaled.service"
 ! grep -q 'persea-terminal-staging' "$candidate/units/persea-terminal-front.service"
+# Production verification runs this gate too. Before systemd 250 the
+# analyzer can verify syntax, but offline scoring needs a backport.
+read -r _ version _ <<<"$(systemd-analyze --version)"
+[[ $version =~ ^[0-9]+$ ]] || exit 1
+offline=1
+if ((version < 250)) && [[ $(systemd-analyze --help) != *--offline=* ]]; then
+  offline=0
+  printf 'systemd %s lacks offline security scoring. Unit syntax checks remain active.\n' "$version" >&2
+fi
 for unit in "$candidate"/units/*.service; do
+  ((offline)) || break
   report="$TMP/$(basename "$unit").security"
   systemd-analyze security --offline=yes --no-pager "$unit" >"$report"
   score=$(sed -n 's/.*Overall exposure level.*: \([0-9][0-9.]*\) .*/\1/p' "$report")
@@ -73,4 +83,95 @@ for unit in "$candidate"/units/*.service; do
   [[ $(basename "$unit") != persea-terminal-tailscaled.service ]] || limit=4.5
   awk -v score="$score" -v limit="$limit" 'BEGIN { exit !(score <= limit) }' || { printf 'systemd exposure %s exceeds %s for %s\n' "$score" "$limit" "$unit" >&2; exit 1; }
 done
-printf 'systemd unit syntax and offline security: PASS\n'
+for profile in unix loopback remote; do
+  # Every example uses LoadCredential. Only remote needs SocketBindDeny.
+  ((version >= 247)) || break
+  [[ $profile != remote || $version -ge 249 ]] || continue
+  python3 - "$DEPLOY_DIR/host.stt.example.json" "$TMP/$profile.json" "$profile" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    manifest = json.load(f)
+cfg = manifest["front"]["speech_to_text"]
+if sys.argv[3] != "unix":
+    del cfg["unix_socket"], cfg["socket_group"]
+    cfg["endpoint_url"] = "http://127.0.0.1:8190"
+if sys.argv[3] == "remote":
+    cfg.update(endpoint_url="https://speech.example.org", allow_remote=True)
+with open(sys.argv[2], "w") as f:
+    json.dump(manifest, f)
+PY
+  "$DEPLOY_DIR/generate-candidate.sh" --host-config "$TMP/$profile.json" --output "$TMP/$profile" >/dev/null
+  unit="$TMP/$profile/units/persea-terminal-front.service"
+  install -m 0444 "$unit" "$unit_root/"
+  systemd-analyze --root="$root" verify persea-terminal-front.service
+  ((offline)) || continue
+  report="$TMP/$profile.security"
+  systemd-analyze security --offline=yes --no-pager "$unit" >"$report"
+  score=$(sed -n 's/.*Overall exposure level.*: \([0-9][0-9.]*\) .*/\1/p' "$report")
+  printf 'speech %s exposure %s\n' "$profile" "$score"
+  # Opening IP address families and removing the IP deny list each
+  # increase exposure. Keep the existing Unix and broker ceilings intact.
+  case $profile in
+    unix) limit=3.0 ;;
+    loopback) limit=3.1 ;;
+    remote) limit=3.3 ;;
+  esac
+  [[ -n $score ]] && awk -v score="$score" -v limit="$limit" 'BEGIN { exit !(score <= limit) }' || exit 1
+done
+# Exercise the same D-Bus queries as active verification without a live manager.
+python3 - "$DEPLOY_DIR/speech-to-text.py" <<'PY'
+import json, os, runpy, subprocess, sys
+from unittest.mock import patch
+
+speech = runpy.run_path(sys.argv[1])
+token = "speech_to_text_token"
+source = "/etc/fixture.token"
+
+def manager(command, **kwargs):
+    if command == ["systemd-analyze", "--version"]:
+        return f"systemd {version}"
+    assert command[0] == "busctl"
+    if "introspect" in command:
+        props = "".join(f'<property name="{name}"/>' for name in values)
+        return f'<node><interface name="org.freedesktop.systemd1.Service">{props}</interface></node>'
+    assert "get-property" in command
+    key = command[-1]
+    if key not in values:
+        raise subprocess.CalledProcessError(1, command)
+    return json.dumps({"data": values[key]})
+
+with patch("subprocess.check_output", manager):
+    for version in (249, 247, 246, 250):
+        for enabled in (False, True):
+            if enabled and version < 247:
+                continue
+            settings = speech["expected"]({"unix_socket": "/run/fixture.sock", "bearer_token_file": source} if enabled else {})
+            values = {
+                "RestrictAddressFamilies": [True, ["AF_UNIX"]], "SupplementaryGroups": [],
+                "IPAddressDeny": [[2, [0]*4, 0], [10, [0]*16, 0]], "IPAddressAllow": [],
+                "DropInPaths": [], "NeedDaemonReload": False,
+            }
+            if version >= 247:
+                values["LoadCredential"] = [[token, source]] if enabled else []
+            if version >= 249:
+                values.update(SocketBindAllow=[], SocketBindDeny=[])
+            if version >= 250:
+                values["LoadCredentialEncrypted"] = []
+            verify = speech["check_active"]
+            args = (speech["FRONT"], str(os.getpid()), False, settings)
+            verify(*args)
+            for name in ("LoadCredential", "LoadCredentialEncrypted"):
+                if name in values:
+                    with patch.dict(values, {name: [["unexpected", source]]}):
+                        try:
+                            verify(*args)
+                        except SystemExit as exc:
+                            assert "active credential drift" in str(exc)
+                        else:
+                            raise AssertionError(f"systemd {version} accepted unexpected {name}")
+PY
+if ((offline)); then
+  printf 'systemd unit syntax and offline security: PASS\n'
+else
+  printf 'systemd unit syntax: PASS\n'
+fi

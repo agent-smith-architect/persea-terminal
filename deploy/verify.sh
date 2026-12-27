@@ -33,6 +33,7 @@ release="$install_root/$target"
 persea_verify_release "$release"
 cmp -s "$PERSEA_HOST_MANIFEST_PATH" "$release/config/host.json" || persea_die 'installed host manifest drift; run the guarded installer'
 persea_verify_host_accounts
+persea_verify_speech preflight
 persea_assert_installed_units "$release" "$unit_root"
 declare -a unified_realm_indexes=()
 declare -a unified_runtime_dirs=()
@@ -175,8 +176,8 @@ if ((require_active && ${#unified_realm_indexes[@]} > 0)) && [[ $PERSEA_HERMETIC
 fi
 for unit in "${PERSEA_UNITS[@]}"; do
   ! grep -n -E '^PrivateTmp=' "$release/units/$unit" >/dev/null || persea_die 'broker/front units must not use PrivateTmp'
-  grep -Fxq 'RestrictAddressFamilies=AF_UNIX' "$release/units/$unit" || persea_die "application unit is not AF_UNIX-only: $unit"
 done
+persea_verify_speech units "$release/units" "${PERSEA_UNITS[@]}"
 if [[ $PERSEA_HERMETIC == 1 ]]; then
   systemd-analyze verify "$release"/units/*.service >/dev/null
 else
@@ -195,6 +196,7 @@ if ((require_active)); then
     [[ $fragment == "$unit_root/$unit" ]] || persea_die "active unit fragment drift: $unit"
     main_pid=$(systemctl show "$unit" --property=MainPID --value)
     [[ $main_pid =~ ^[1-9][0-9]*$ ]] || persea_die "active unit has no MainPID: $unit"
+    persea_verify_speech active "$unit" "$main_pid"
     if [[ $PERSEA_HERMETIC == 1 ]]; then
       process_metadata=$(persea-process-metadata "$unit" "$main_pid" "$release/bin/persea-terminal")
     else

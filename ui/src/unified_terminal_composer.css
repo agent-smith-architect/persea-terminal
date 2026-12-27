@@ -764,3 +764,32 @@
     gap: 0.35rem;
   }
 }
+
+/* A workspace cell may be phone-sized even in a wide viewport. Let the
+   action group wrap as a unit independently of viewport media queries. */
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-bar {
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-footer,
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions {
+  flex-wrap: wrap;
+  overflow: visible;
+  min-width: 0;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .25rem;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions button {
+  flex: none;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

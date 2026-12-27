@@ -384,7 +384,7 @@ async function limitsCase({ browser, fixture, api, control: set, snapshot }) {
   const { page, requests, finish } = await openPage(browser, DESKTOP);
   await openTerminal(page, fixture, api);
   const plain = ["Plain words cost $5 to $10.", "", "```sh", "echo $$", "```", "", "┌───┐", "│ a │", "└───┘"];
-  await set({ writeLive: screen([...plain, "", "```mermaid", "graph TD", "  A --> B", "```", "", "\\[", "x^2 + y = 1", "\\]", "the end"]) });
+  await set({ writeLive: screen([...plain, "", "```mermaid", "graph TD", '  A["persea-inert-style &lt;style&gt;"] --> B', "```", "", "\\[", "x^2 + y = 1", "\\]", "the end"]) });
   await page.getByText("screen-ready").first().waitFor();
   const before = await snapshot();
   requests.length = 0;

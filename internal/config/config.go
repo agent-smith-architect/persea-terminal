@@ -274,6 +274,7 @@ type AgentAPI struct {
 const DefaultAgentSocketPath = "/var/lib/persea-terminal-agent/agent.sock"
 
 type Front struct {
+	SpeechToText   *SpeechToText `json:"speech_to_text,omitempty"`
 	Ingress        Ingress   `json:"ingress"`
 	AgentAPI       *AgentAPI `json:"agent_api,omitempty"`
 	Realms         []Realm   `json:"realms"`
@@ -837,6 +838,11 @@ func LoadFront(path string) (Front, error) {
 	}
 	if err := validateAgentAPI(c.AgentAPI, c.Ingress, uint32(os.Geteuid())); err != nil {
 		return c, err
+	}
+	if c.SpeechToText != nil {
+		if err := c.SpeechToText.Validate(c); err != nil {
+			return c, err
+		}
 	}
 	if c.AliasStorePath == "" || !filepath.IsAbs(c.AliasStorePath) || filepath.Clean(c.AliasStorePath) != c.AliasStorePath {
 		return c, fmt.Errorf("alias_store_path must be a clean absolute path")

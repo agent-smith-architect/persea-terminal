@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import posixpath
@@ -27,7 +28,7 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "review_root", "notes_root", "agent_api", "file_preview_url", "usage_gauge_dir"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "review_root", "notes_root", "agent_api", "file_preview_url", "usage_gauge_dir", "speech_to_text"}
 AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
 AGENT_API_OPTIONAL = {"max_connections"}
 DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
@@ -405,6 +406,82 @@ def file_browser_config(value: Any, where: str) -> dict[str, Any] | None:
     return rendered
 
 
+SPEECH_KEYS = {
+    "enabled", "provider", "unix_socket", "socket_group", "endpoint_url", "path",
+    "allow_remote", "bearer_token_file", "model", "language", "prompt", "max_bytes",
+    "max_duration_seconds",
+}
+
+# Keep literal-address classification in sync with config.PublicSpeechAddress.
+# The front also checks the entire DNS result on every outbound connection.
+SPEECH_SPECIAL = tuple(map(ipaddress.ip_network, (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "168.63.129.16/32",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.31.196.0/24",
+    "192.52.193.0/24", "192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+    "2001::/23", "2001:db8::/32", "2002::/16", "2620:4f:8000::/48", "3fff::/20",
+)))
+
+
+def validate_speech_origin(cfg: dict[str, Any]) -> None:
+    match = re.fullmatch(r"(https?)://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::([1-9][0-9]{0,4}))?", cfg["endpoint_url"])
+    if not match or int(match[3] or 0) > 65535:
+        fail("invalid speech_to_text endpoint origin")
+    host = match[2].lower()
+    if host in {"127.0.0.1", "[::1]"}:
+        if not match[3] or "allow_remote" in cfg:
+            fail("speech_to_text loopback requires an explicit port and no remote opt-in")
+        return
+    if match[1] != "https" or cfg.get("allow_remote") is not True or "bearer_token_file" not in cfg:
+        fail("remote speech_to_text requires HTTPS, allow_remote and a credential")
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        labels = host.split(".")
+        if (len(host) > 253 or len(labels) < 2 or host.endswith(".localhost")
+                or not all(DNS_LABEL_RE.fullmatch(label) for label in labels) or not labels[-1][0].isalpha()):
+            fail("invalid remote speech_to_text host")
+    else:
+        if (ip.version == 6 and ip not in ipaddress.ip_network("2000::/3")) or any(ip in prefix for prefix in SPEECH_SPECIAL):
+            fail("unsafe remote speech_to_text address")
+
+
+def speech_to_text_config(value: Any, sockets: set[str]) -> dict[str, Any]:
+    if (not isinstance(value, dict) or set(value) - SPEECH_KEYS or value.get("enabled") is not True
+            or value.get("provider") != "openai" or ("unix_socket" in value) == ("endpoint_url" in value)):
+        fail("invalid front.speech_to_text block")
+    cfg = {"path": "/v1/audio/transcriptions", "max_bytes": 8388608, "max_duration_seconds": 300, **value}
+    for key in cfg.keys() - {"enabled", "allow_remote", "max_bytes", "max_duration_seconds"}:
+        if not exact_string(cfg[key], "speech_to_text." + key):
+            fail("empty speech_to_text field")
+    for key, limit in (("path", 1024), ("unix_socket", 107), ("bearer_token_file", 4095)):
+        if key in cfg:
+            p = cfg[key]
+            if (not re.fullmatch(r"/[a-zA-Z0-9_./~-]+", p) or p.startswith("//")
+                    or posixpath.normpath(p) != p or len(p) > limit):
+                fail("unsafe speech_to_text." + key)
+    if "unix_socket" in cfg:
+        if "allow_remote" in cfg or cfg["unix_socket"] in sockets:
+            fail("invalid speech_to_text socket or remote opt-in")
+        if "socket_group" in cfg and account_name(cfg["socket_group"], "speech_to_text.socket_group") == "root":
+            fail("speech_to_text socket_group cannot be root")
+    else:
+        if "socket_group" in cfg:
+            fail("socket_group requires unix_socket")
+        validate_speech_origin(cfg)
+    if "model" in cfg and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", cfg["model"]):
+        fail("invalid speech_to_text.model")
+    if "language" in cfg and (len(cfg["language"]) > 35 or not re.fullmatch(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*", cfg["language"])):
+        fail("invalid speech_to_text.language")
+    prompt = cfg.get("prompt", "")
+    if (prompt.strip() != prompt or "\ufffd" in prompt or any(unicodedata.category(c) in {"Cc", "Cs"} for c in prompt)
+            or len(prompt.encode()) > 4096):
+        fail("invalid speech_to_text.prompt")
+    exact_int(cfg["max_bytes"], "speech_to_text.max_bytes", 1, 26214400)
+    exact_int(cfg["max_duration_seconds"], "speech_to_text.max_duration_seconds", 1, 1200)
+    return cfg
+
+
 def validate_manifest(value: Any) -> dict[str, Any]:
     root = exact_keys(value, TOP_KEYS, "manifest")
     if root["version"] != 1 or isinstance(root["version"], bool):
@@ -760,6 +837,11 @@ def validate_manifest(value: Any) -> dict[str, Any]:
                     if paths_overlap(realm_notes_dir, rp):
                         fail(f"notes_dir {realm_notes_dir!r} must not overlap file_browser root {rp!r}")
 
+    speech = None
+    if "speech_to_text" in front:
+        sockets = global_socket_paths | {"/run/persea-terminal/front.sock", DEFAULT_AGENT_SOCKET_PATH}
+        sockets.update(f"/run/persea-terminal-{realm['id']}/broker.sock" for realm in realms)
+        speech = speech_to_text_config(front["speech_to_text"], sockets)
     return {
         "version": 1,
         "front": {
@@ -774,6 +856,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             **({"review_root": review_root} if review_root is not None else {}),
             **({"notes_root": notes_root} if notes_root is not None else {}),
             **({"agent_api": agent_api} if agent_api is not None else {}),
+            **({"speech_to_text": speech} if speech is not None else {}),
             **({"file_preview_url": file_preview_url} if file_preview_url is not None else {}),
             **({"usage_gauge_dir": usage_gauge_dir} if usage_gauge_dir is not None else {}),
         },
@@ -797,8 +880,17 @@ def compact_json(value: Any) -> bytes:
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
-def hardening() -> str:
-    return """NoNewPrivileges=yes
+def hardening(speech: dict[str, Any] | None = None) -> str:
+    network = "RestrictAddressFamilies=AF_UNIX\nIPAddressDeny=any"
+    if speech:
+        if "endpoint_url" in speech:
+            network = "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
+            network += "SocketBindDeny=any" if speech.get("allow_remote") else "IPAddressDeny=any\nIPAddressAllow=localhost"
+        if "socket_group" in speech:
+            network += f"\nSupplementaryGroups={speech['socket_group']}"
+        if "bearer_token_file" in speech:
+            network += f"\nLoadCredential=speech_to_text_token:{speech['bearer_token_file']}"
+    return f"""NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 PrivateDevices=yes
@@ -810,8 +902,7 @@ ProtectKernelTunables=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictAddressFamilies=AF_UNIX
-IPAddressDeny=any
+{network}
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -919,7 +1010,7 @@ ReadWritePaths={read_write_paths}
 {inaccessible_line}MemoryHigh=768M
 MemoryMax=1G
 Environment=GOMEMLIMIT=512MiB
-{hardening()}
+{hardening(manifest["front"].get("speech_to_text"))}
 
 [Install]
 WantedBy=multi-user.target
@@ -1075,6 +1166,11 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["file_upload_max_bytes"] = manifest["front"]["file_upload_max_bytes"]
     if "agent_api" in manifest["front"]:
         front_config["agent_api"] = manifest["front"]["agent_api"]
+    if "speech_to_text" in manifest["front"]:
+        speech = manifest["front"]["speech_to_text"].copy()
+        if speech.pop("bearer_token_file", None):
+            speech["bearer_token_credential"] = "speech_to_text_token"
+        front_config["speech_to_text"] = speech
     if "file_preview_url" in manifest["front"]:
         front_config["file_preview_url"] = manifest["front"]["file_preview_url"]
     if "usage_gauge_dir" in manifest["front"]:

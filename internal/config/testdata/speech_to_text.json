@@ -1,0 +1,39 @@
+{
+  "valid": [
+    {"unix_socket":"/run/persea-voice/api.sock"},
+    {"unix_socket":"/run/persea-voice/api.sock","socket_group":"persea-voice","bearer_token_file":"/etc/test/key","model":"cohere-transcribe-2-nano"},
+    {"endpoint_url":"http://127.0.0.1:8190","language":"auto"},
+    {"endpoint_url":"https://[::1]:443","max_bytes":26214400,"max_duration_seconds":1200},
+    {"endpoint_url":"https://speech.example.com","allow_remote":true,"bearer_token_file":"/etc/test/key","path":"/openai/v1/audio/transcriptions","prompt":"Transcribe Ä.","language":"en-US"},
+    {"endpoint_url":"https://[2606:4700:4700::1111]:8443","allow_remote":true,"bearer_token_file":"/etc/test/key"}
+  ],
+  "invalid": [
+    {}, {"enabled":false}, {"unix_socket":"/run/a","provider":"unknown"},
+    {"unix_socket":"/run/a","enabled":1}, {"unix_socket":"/run/a","Model":"no"},
+    {"unix_socket":"/run/a","model":""}, {"unix_socket":"/run/a","language":null},
+    {"unix_socket":"/run/a","prompt":" "}, {"unix_socket":"/run/a","prompt":"a\nb"},
+    {"unix_socket":"/run/a","language":"en with spaces"}, {"unix_socket":"/run/a","noise":true},
+    {"unix_socket":"/run/a","max_bytes":0}, {"unix_socket":"/run/a","max_bytes":26214401},
+    {"unix_socket":"/run/a","max_duration_seconds":0}, {"unix_socket":"/run/a","max_duration_seconds":1201},
+    {"unix_socket":"/run/a","max_bytes":true}, {"unix_socket":"/run/a","path":"//other"},
+    {"unix_socket":"/run/a","path":"/v1/%2e"}, {"unix_socket":"/run/a","path":"/../foo"},
+    {"unix_socket":"/run/a","bearer_token_file":"/etc/%n"}, {"unix_socket":"/run/a","socket_group":"root"},
+    {"unix_socket":"/run/a","socket_group":"oops\nGroup=root"}, {"unix_socket":"/run/a","allow_remote":true},
+    {"unix_socket":"relative"}, {"unix_socket":"/tmp/../a"}, {"unix_socket":"/run/persea-terminal/front.sock"},
+    {"unix_socket":"/var/lib/persea-terminal-agent/agent.sock"}, {"unix_socket":"/run/a","endpoint_url":"http://127.0.0.1:80"},
+    {"endpoint_url":"http://localhost:80"}, {"endpoint_url":"http://127.0.0.1"},
+    {"endpoint_url":"http://127.0.0.1:0"}, {"endpoint_url":"http://127.0.0.1:123/"},
+    {"endpoint_url":"http://127.0.0.1:123","socket_group":"test"},
+    {"endpoint_url":"http://127.0.0.1:123","allow_remote":true},
+    {"endpoint_url":"https://speech.example.org","bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://speech.example.org","allow_remote":true},
+    {"endpoint_url":"http://speech.example.org","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://me@example.org","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://example.org?","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://example.org#","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://localhost:443","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://[::ffff:127.0.0.1]","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://192.0.2.12","allow_remote":true,"bearer_token_file":"/etc/test/key"},
+    {"endpoint_url":"https://169.254.169.254","allow_remote":true,"bearer_token_file":"/etc/test/key"}
+  ]
+}

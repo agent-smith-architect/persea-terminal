@@ -1,4 +1,5 @@
 import "./quick_shell_drawer.css";
+import { coordinatorFor } from "./dictation_controller";
 import { boundedFetch } from "./bounded_fetch";
 import { readScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
@@ -177,6 +178,7 @@ export type QuickShellDrawerOptions = Readonly<{
   fetch?: typeof boundedFetch;
   preferences?: OperatorPreferencePort;
   snippets?: SnippetServicePort;
+  speechToText?: import("./capabilities").SpeechCapability;
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
   phoneFullScreen?: boolean;
@@ -3435,6 +3437,7 @@ export class QuickShellDrawer {
       ...(this.options.snippets ? { snippets: this.options.snippets } : {}),
       ...(this.options.preferences ? { preferences: this.options.preferences } : {}),
       workspaceCell: true,
+      speechToText: this.options.speechToText,
       ...(this.options.filePreviewUrl ? { filePreviewUrl: this.options.filePreviewUrl } : {}),
       ...(this.options.fileBrowserRealms ? { fileBrowserRealms: this.options.fileBrowserRealms } : {}),
       paneRealm: shell.realm,
@@ -4899,6 +4902,7 @@ export class QuickShellDrawer {
     this.syncPaneToolsSlotGeometry();
     this.syncSurfaceResizeObserver(true);
     if (!wasOpen) {
+      if (this.phoneFullScreen) coordinatorFor(this.win.document).cancel();
       this.installCloseWatcher();
       this.options.onPresentationChange?.(true);
     }

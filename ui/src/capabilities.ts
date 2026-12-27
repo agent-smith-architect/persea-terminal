@@ -2,7 +2,39 @@ import { parseSafeHttpUrl } from "./terminal_links";
 
 const REALM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
+export type SpeechCapability = Readonly<{
+  enabled: true;
+  max_bytes: number;
+  max_duration_seconds: number;
+  mode: "utterance";
+  streaming: false;
+  media_types: readonly string[];
+  remote: boolean;
+}>;
+
+export function parseSpeechCapability(payload: unknown): SpeechCapability | undefined {
+  const value = (payload as { speech_to_text?: Partial<SpeechCapability> } | null)?.speech_to_text;
+  if (!value || value.enabled !== true || value.mode !== "utterance" || value.streaming !== false
+    || typeof value.remote !== "boolean") return;
+  const { max_bytes, max_duration_seconds, media_types } = value;
+  if (!max_bytes || !Number.isSafeInteger(max_bytes) || max_bytes < 1 || max_bytes > 25 * 1024 * 1024
+    || !max_duration_seconds || !Number.isSafeInteger(max_duration_seconds)
+    || max_duration_seconds < 1 || max_duration_seconds > 1200
+    || !Array.isArray(media_types) || !media_types.length
+    || !media_types.every(type => ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"].includes(type))) return;
+  return Object.freeze({ enabled: true, mode: "utterance", streaming: false, remote: value.remote,
+    max_bytes, max_duration_seconds, media_types: Object.freeze([...media_types]) });
+}
+
+function documentSpeech(doc: Document): SpeechCapability | undefined {
+  const raw = doc.querySelector<HTMLMetaElement>('meta[name="persea-speech-to-text"]')?.content;
+  if (!raw) return;
+  try { return parseSpeechCapability({ speech_to_text: JSON.parse(raw) }); }
+  catch { return; }
+}
+
 export type DocumentCapabilities = Readonly<{
+  speechToText?: SpeechCapability;
   filePreviewUrl?: string;
   fileBrowserRealms: readonly string[];
   reviewRealms: readonly string[];
@@ -28,6 +60,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
       ephemeralApi: false,
     });
   }
+  const speechToText = documentSpeech(doc);
   const meta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-preview-url"]');
   const raw = meta?.content?.trim() ?? "";
   const filePreviewUrl = raw ? parseSafeHttpUrl(raw) : undefined;
@@ -57,6 +90,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     ? Math.min(parsedMax, 100 * 1024 * 1024)
     : 0;
   return Object.freeze({
+    ...(speechToText ? { speechToText } : {}),
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
     fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
     reviewRealms: parseRealmList("persea-review-realms"),
