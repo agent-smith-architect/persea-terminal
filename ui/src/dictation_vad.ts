@@ -19,6 +19,16 @@ export class DictationVAD {
 
   get hasEnergy(): boolean { return this.firstEnergy !== undefined; }
 
+  recover(elapsed: number): void {
+    // The encoder kept the phrase. Only consecutive observations and the
+    // duration of the pause became unreliable during the interruption.
+    this.loudSince = undefined;
+    this.speaking = false;
+    this.flatFrames = 0;
+    this.flatLevel = -Infinity;
+    if (this.voiced) this.lastVoice = elapsed;
+  }
+
   sample(db: number, elapsed: number): "continue" | "rotate" | "idle" {
     // A fan just above onset can otherwise hold the speech gate open
     // forever. Require many consecutive, nearly identical quiet frames.

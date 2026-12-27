@@ -106,7 +106,8 @@
    layout-viewport safe area sits underneath the keyboard, so the pad must not
    apply then — hence the :has gate rather than an unconditional pad. */
 .persea-unified-terminal:has(.persea-unified-keybar[hidden]) .attachment-page__composer {
-  padding-bottom: calc(.3rem + env(safe-area-inset-bottom, 0px));
+  --composer-safe-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: calc(.3rem + var(--composer-safe-bottom));
 }
 
 .persea-unified-composer-dock .attachment-page__composer-grip {
@@ -298,13 +299,13 @@
    the same selectors as before and keep applying. */
 .attachment-page__composer-actions { display: contents; }
 @media (max-width: 719px) {
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) {
     grid-template-rows: auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) .attachment-page__composer-footer {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-footer {
     display: contents;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) .attachment-page__composer-status {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-status {
     grid-row: 4;
     grid-column: 1 / -1;
     min-width: 0;
@@ -314,10 +315,10 @@
     overflow-wrap: anywhere;
     padding: .1rem .15rem 0;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) .attachment-page__composer-header {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-header {
     grid-row: 5;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-actions {
     grid-row: 5;
     grid-column: 2;
     display: flex;
@@ -329,30 +330,30 @@
     overflow: hidden;
   }
   /* With the chip strip present the rows renumber once more. */
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]) {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) {
     grid-template-rows: auto auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]) .attachment-page__composer-status {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-status {
     grid-row: 5;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-actions {
     grid-row: 6;
   }
   /* with no status to show, the chrome row moves up so the
      empty status track costs no gap. */
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) {
     grid-template-rows: auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
     grid-row: 4;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) {
     grid-template-rows: auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
     grid-row: 5;
   }
 }
@@ -768,7 +769,25 @@
 /* Keep the footer out of the editor scrollport, including when the keyboard
    leaves less room than the grip, chips and minimum editor height need. */
 .persea-unified-composer-dock .attachment-page__composer[data-dictation] {
-  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) var(--action-height) / minmax(0, 1fr);
+  /* At the minimum budget, padding must yield before any of the footer. */
+  --spare: max(0px, var(--persea-composer-inset-budget, 20rem) - var(--action-height));
+  --pad: min(.3rem, var(--spare) / 3);
+  row-gap: min(.25rem, var(--spare) / 3);
+  padding-top: var(--pad);
+  padding-bottom: min(calc(.3rem + var(--composer-safe-bottom, 0px)), var(--spare) - 2 * var(--pad));
+}
+/* The dock is the positioned ancestor, outside both clipped scrollports. */
+.persea-unified-composer-dock .dictation-details[data-floating] {
+  position: absolute;
+  z-index: 1;
+  bottom: 100%;
+  inset-inline: .5rem;
+  max-height: min(7em, 40dvh, var(--dictation-float-max, 40dvh));
+  overscroll-behavior: contain;
+  background: var(--persea-chrome-bg, #1b1e25);
+  border: 1px solid var(--persea-chrome-muted-fg, #8191a6);
+  border-radius: .4rem;
 }
 .attachment-page__composer-body {
   display: flex;

@@ -504,16 +504,18 @@
 
 /* Both layers occupy exactly the same track. Container queries measure the
    actual pane, including when a workspace or drawer changes width. */
-.dictation-slot {
+.dictation-slot, .attachment-page__composer[data-dictation] {
   --action-height: 40px;
+}
+@media (pointer: coarse) {
+  .dictation-slot, .attachment-page__composer[data-dictation] { --action-height: 44px; }
+}
+.dictation-slot {
   container: dictation / inline-size;
   display: grid;
   grid-template: var(--action-height) / minmax(0, 1fr);
   min-width: 0;
   position: relative;
-}
-@media (pointer: coarse) {
-  .dictation-slot { --action-height: 44px; }
 }
 .dictation-normal, .dictation-bar {
   grid-area: 1 / 1;
@@ -546,6 +548,10 @@
 }
 .dictation-details:has(.dictation-transcript:not([hidden])) .dictation-explanation {
   color: color-mix(in srgb, currentColor 85%, transparent);
+}
+.dictation-details[data-pending] {
+  border-inline-start: 3px solid var(--persea-accent, #8fc7ff);
+  font-weight: 700;
 }
 .dictation-transcript {
   display: block;
@@ -597,11 +603,17 @@
   transform: translateY(1px);
 }
 .dictation-bar button:disabled, .dictation-mic:disabled { opacity: .65; cursor: default; }
-.dictation-bar [aria-pressed="true"] {
+.dictation-bar .dictation-mode button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 24%, var(--persea-chrome-bg, #1b1e25));
   border-color: var(--persea-accent, #8fc7ff);
   box-shadow: inset 0 0 0 1px var(--persea-accent, #8fc7ff);
   text-decoration: underline;
   text-underline-offset: .2em;
+}
+.dictation-mode .dictation-live:disabled {
+  background: transparent;
+  border-style: dashed;
+  text-decoration: line-through;
 }
 .dictation-slot button:focus-visible, .dictation-details button:focus-visible {
   outline: 2px solid var(--persea-accent, #8fc7ff);

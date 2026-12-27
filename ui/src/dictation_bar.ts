@@ -141,7 +141,7 @@ export class DictationBar {
         const seconds = Math.floor(elapsed / 1000);
         const clock = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
         if (timer.textContent !== clock) timer.textContent = clock;
-        meter.value = reduced.matches ? 0.5 : Math.max(0, Math.min(1, (db + 65) / 55));
+        meter.value = db === undefined ? 0 : reduced.matches ? 0.5 : Math.max(0, Math.min(1, (db + 65) / 55));
       },
     });
 
@@ -229,6 +229,8 @@ export class DictationBar {
     const dismiss = button("dismiss", "Dismiss", () => ctrl.cancel());
     const explanation = doc.createElement("span");
     explanation.className = "dictation-explanation";
+    explanation.id = transcript.id + "-explanation";
+    consent.setAttribute("aria-describedby", explanation.id);
     details.append(explanation, transcript, countdown, dismiss);
     bar.append(cancel, cancelAll, discard, progress, mode, stop, levels, consent, accept, retry, again);
     const { signal } = this.listeners;
@@ -272,7 +274,37 @@ export class DictationBar {
     // Moving a button changes the size of the observed editor. Schedule
     // that write outside ResizeObserver's delivery loop.
     let resizeFrame = 0;
-    const resize = new ResizeObserver(() => {
+    const clampFloating = () => {
+      const dock = slot.closest(".persea-unified-composer-dock") ?? slot;
+      const topLimit = win.visualViewport?.offsetTop ?? 0;
+      const available = Math.max(24, Math.floor(dock.getBoundingClientRect().top - topLimit - 8));
+      details.style.setProperty("--dictation-float-max", available + "px");
+    };
+    let currentDetail = "";
+    const revealDetails = () => {
+      if (this.reveal !== undefined) win.cancelAnimationFrame(this.reveal);
+      this.reveal = win.requestAnimationFrame(() => {
+        this.reveal = undefined;
+        const body = details.parentElement;
+        if (!body || details.hidden) return;
+        const bounds = body.getBoundingClientRect();
+        const floatNotice = host.destination === "draft" && currentDetail === "notice" && ctrl.capture === "recording";
+        const floating = host.destination === "draft" && (bounds.height < 40 || floatNotice);
+        details.toggleAttribute("data-floating", floating);
+        if (floating) {
+          clampFloating();
+          details.tabIndex = 0;
+          return;
+        }
+        details.style.removeProperty("--dictation-float-max");
+        details.removeAttribute("tabindex");
+        const rect = details.getBoundingClientRect();
+        const delta = Math.min(rect.top - bounds.top, Math.max(0, rect.bottom - bounds.bottom));
+        if (delta) body.scrollTop += delta;
+      });
+    };
+    const resize = new ResizeObserver(entries => {
+      if (!details.hidden && entries.some(entry => entry.target === details.parentElement)) revealDetails();
       if (bar.hidden) return;
       if ((!cancelAll.hidden || details.contains(discard)) && !resizeFrame) resizeFrame = win.requestAnimationFrame(() => {
         resizeFrame = 0;
@@ -293,6 +325,7 @@ export class DictationBar {
       win.cancelAnimationFrame(resizeFrame);
     });
     let previousDetail = "";
+    let previousAction: HTMLButtonElement | string = mic;
     let requesting = false;
     this.render = () => {
       const focused = doc.activeElement;
@@ -301,8 +334,14 @@ export class DictationBar {
       const review = ctrl.processing === "review";
       const failed = ctrl.processing === "failed";
       const busy = ctrl.busy;
+      // Recording can give way to a consequential action while still busy,
+      // and an ordinary review accept can escalate to a storage override.
+      const primary = recording ? stop : disclosure ? consent : review ? accept
+        : failed ? (ctrl.canRetry ? retry : again) : busy ? cancel : mic;
+      const actionKey: HTMLButtonElement | string = primary === accept && ctrl.error ? "override" : primary;
+      if (actionKey !== previousAction) this.settleUntil = performance.now() + 350;
+      previousAction = actionKey;
       if (watching !== busy) {
-        this.settleUntil = performance.now() + 350;
         if (busy) {
           this.added = false;
           host.starting?.();
@@ -318,11 +357,11 @@ export class DictationBar {
         } else observer.disconnect();
       }
 
-      const detail = disclosure ? "disclosure" : review ? (recording ? "live-review" : "review") : failed ? "failed"
+      const detail = currentDetail = disclosure ? "disclosure" : review ? (recording ? "live-review" : "review") : failed ? "failed"
         : ctrl.notice ? "notice" : "";
       const description = [
         disclosure ? "Audio will be sent to a remote transcription service. Continue for this browser session?" : "",
-        review ? (recording ? "Review pending. Stop recording to review the transcript."
+        review ? (recording ? "Review pending — tap Stop."
           : `Review the transcript before adding it to your ${host.destination} at the current selection.`) : "",
         !capability && ctrl.notice ? "Speech policy changed. Dictation is unavailable. Reload to check again." : ctrl.notice,
         ctrl.error,
@@ -335,6 +374,7 @@ export class DictationBar {
       const message = [recording ? "Recording" : phase, description, completion].filter(Boolean).join(" ");
       if (status.textContent !== message) status.textContent = message;
       if (explanation.textContent !== description) explanation.textContent = description;
+      details.toggleAttribute("data-pending", recording && review);
       progress.hidden = recording || !phase;
       progress.textContent = phase;
       processing.hidden = !recording || !phase;
@@ -377,21 +417,25 @@ export class DictationBar {
       undo.hidden = busy || !this.undo;
       dismiss.hidden = busy || !ctrl.notice;
       details.hidden = !detail;
+      // Float transient live-recording notices before paint so empty-speech
+      // notices appear and clear without shifting the textarea.
+      if (host.destination === "draft" && detail === "notice" && recording) {
+        details.setAttribute("data-floating", "");
+        clampFloating();
+      } else if (!detail) {
+        details.removeAttribute("data-floating");
+        details.style.removeProperty("--dictation-float-max");
+      }
       normal.hidden = busy;
       bar.hidden = !busy;
       placeDiscard();
       if (detail !== previousDetail) {
         previousDetail = detail;
-        if (this.reveal !== undefined) win.cancelAnimationFrame(this.reveal);
-        if (detail) this.reveal = win.requestAnimationFrame(() => {
-          this.reveal = undefined;
-          const body = details.parentElement;
-          if (!body || details.hidden) return;
-          const bounds = body.getBoundingClientRect();
-          const rect = details.getBoundingClientRect();
-          const delta = Math.min(rect.top - bounds.top, Math.max(0, rect.bottom - bounds.bottom));
-          if (delta) body.scrollTop += delta;
-        });
+        if (detail) {
+          details.scrollTop = 0;
+          if (host.destination === "draft" && details.parentElement) resize.observe(details.parentElement);
+          revealDetails();
+        } else if (details.parentElement) resize.unobserve(details.parentElement);
       }
       const next = disclosure ? consent : recording ? stop : review ? accept : ctrl.canRecordAgain ? again
         : failed ? (retry.hidden || retry.disabled ? discard : retry) : busy ? cancel : handoff && !mic.disabled ? mic : area;
@@ -416,6 +460,9 @@ export class DictationBar {
       this.render();
     });
     fullScreen.addEventListener("change", cancelInaccessible, { signal });
+    const viewportChange = () => { if (!details.hidden && details.hasAttribute("data-floating")) clampFloating(); };
+    win.visualViewport?.addEventListener("resize", viewportChange, { signal });
+    win.visualViewport?.addEventListener("scroll", viewportChange, { signal });
     const selection = () => {
       if (!this.applying && ctrl.busy) ctrl.selectionChanged();
     };
@@ -430,6 +477,7 @@ export class DictationBar {
   }
 
   blocksTap(event: Event): boolean {
+    if (event.target instanceof Element && event.target.closest(".dictation-single, .dictation-live")) return false;
     return performance.now() < this.settleUntil && (event.type.startsWith("pointer")
       || (event.type === "click" && (event as MouseEvent).detail > 0));
   }
@@ -492,6 +540,8 @@ export class DictationBar {
     if (!plan || this.composing) return { message: "Finish editing before inserting." };
     const issue = this.host.fits?.(plan.next);
     if (issue && (!issue.allowOverride || !confirmed)) return issue;
+    const scrollTop = area.scrollTop;
+    const follow = end === before.length && scrollTop + area.clientHeight >= area.scrollHeight - 24;
     this.applying = true;
     try {
       const doc = area.ownerDocument;
@@ -505,6 +555,15 @@ export class DictationBar {
       if (area.value !== plan.next) return { message: "Could not insert the transcript." };
       area.setSelectionRange(plan.caret, plan.caret);
       if (revision === this.revision) area.dispatchEvent(new Event("input", { bubbles: true }));
+      // Native insertion can scroll the caret even when reading older text.
+      area.scrollTop = follow ? area.scrollHeight : scrollTop;
+      if (!follow) {
+        // Firefox can reveal the caret on the next frame even after a range edit.
+        const inserted = this.revision;
+        doc.defaultView?.requestAnimationFrame(() => {
+          if (this.revision === inserted && area.selectionEnd === plan.caret) area.scrollTop = scrollTop;
+        });
+      }
       // Retain a single bounded recovery step and never undo over typing.
       this.added = true;
       this.undo = before.length + plan.next.length <= 1_048_576 ? { before, after: plan.next, start, end } : undefined;

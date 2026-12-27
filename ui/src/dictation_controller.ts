@@ -1,5 +1,5 @@
 import type { SpeechCapability } from "./capabilities";
-import { openRecorder, type Recording } from "./dictation_recorder";
+import { openRecorder, type AudioLevel, type Recording } from "./dictation_recorder";
 import { DictationVAD } from "./dictation_vad";
 import { transcribe, TranscriptionError } from "./transcription_client";
 import { normalizeComposedText } from "./dictation_insertion";
@@ -26,7 +26,7 @@ interface Editor {
   insert(text: string, confirmed?: boolean): true | InsertionIssue;
   changed(): void;
   policyChanged?(): void;
-  meter(db: number, elapsed: number): void;
+  meter(db: number | undefined, elapsed: number): void;
 }
 
 export class DictationCoordinator {
@@ -54,6 +54,7 @@ export function coordinatorFor(doc: Document): DictationCoordinator {
 }
 
 const manualNotice = "Live detection unavailable. Recording continues until you press Stop.";
+const emptyNotice = "No speech detected";
 const consentKey = "persea.dictation.remote.v1";
 function disclosed(): boolean {
   try { return sessionStorage.getItem(consentKey) === "yes"; }
@@ -88,6 +89,7 @@ export class DictationController {
   private suspended = false;
   private lastMeter = -Infinity;
   private unreliableSince?: number;
+  private zeroSince?: number;
   private stableSince?: number;
   private uncertainClip = false;
   manualOnly = false;
@@ -158,8 +160,8 @@ export class DictationController {
     this.editor.changed();
     try {
       const recording = await this.record(this.cap, this.operation!.signal, {
-        sample: (db, elapsed) => {
-          if (this.current(generation) && this.capture === "recording") this.sample(db, elapsed);
+        sample: (db, elapsed, allZero) => {
+          if (this.current(generation) && this.capture === "recording") this.sample(db, elapsed, allZero);
         },
         interrupted: (message, recover) => {
           if (!this.current(generation)) return;
@@ -177,7 +179,7 @@ export class DictationController {
       this.segmentStart = 0;
       this.submitted = false;
       this.lastMeter = -Infinity;
-      this.unreliableSince = this.stableSince = undefined;
+      this.unreliableSince = this.stableSince = this.zeroSince = undefined;
       this.manualOnly = !!this.queue[0]?.replacing;
       this.uncertainClip = false;
       this.editor.changed();
@@ -220,10 +222,21 @@ export class DictationController {
     if (this.busy) this.suspended = true;
   }
 
-  private sample(db: number | undefined, elapsed: number): void {
-    if (elapsed - this.lastMeter >= 80) {
-      this.lastMeter = elapsed;
-      this.editor.meter(db ?? -100, elapsed);
+  private sample(db: AudioLevel, elapsed: number, allZero = false): void {
+    if (db !== "duplicate") {
+      if (allZero) this.zeroSince ??= elapsed;
+      else if (typeof db === "number") this.zeroSince = undefined;
+      // A dead input can still have a running clock. Count the zero run
+      // toward the same fallback deadline as missing measurements.
+      if (this.zeroSince !== undefined && elapsed - this.zeroSince >= 1500) {
+        this.unreliableSince = this.unreliableSince === undefined
+          ? this.zeroSince : Math.min(this.unreliableSince, this.zeroSince);
+        db = undefined;
+      }
+      if (elapsed - this.lastMeter >= 80) {
+        this.lastMeter = elapsed;
+        this.editor.meter(db, elapsed);
+      }
     }
     if (db === undefined) {
       this.uncertainClip = true;
@@ -241,19 +254,24 @@ export class DictationController {
       this.stop();
       return;
     }
-    if (db === undefined || this.manualOnly) return;
+    const clipElapsed = elapsed - this.segmentStart;
+    // Enforce the physical 45 s Live clip ceiling even during a clock stall
+    // or recovery run so confirmed speech rotates on time.
+    if (this.live && !this.manualOnly && clipElapsed >= 45_000) {
+      this.segmentStart = elapsed;
+      this.flush(true);
+      return;
+    }
+    if (typeof db !== "number" || this.manualOnly) return;
     if (this.unreliableSince !== undefined) {
       // A single advancing frame can alternate with stalls indefinitely.
       // Require a continuous run of good samples before clearing the fault.
       this.stableSince ??= elapsed;
       if (elapsed - this.stableSince < 240) return;
-      // Silence during interruption is unknown. Restart the pause clock,
-      // but retain the clip even if we missed its only speech.
-      this.vad = new DictationVAD();
-      this.segmentStart = elapsed;
+      this.vad.recover(clipElapsed);
       this.unreliableSince = undefined;
     }
-    const decision = this.vad.sample(db, elapsed - this.segmentStart);
+    const decision = this.vad.sample(db, clipElapsed);
     if (this.live && decision === "idle") {
       this.notice = "Stopped after 30 seconds without speech.";
       this.flush(false);
@@ -283,7 +301,7 @@ export class DictationController {
     if (!this.recording) return;
     if (this.notice === manualNotice) this.notice = "";
     if (this.live && !this.uncertainClip && !this.vad.voiced && !(explicit && this.vad.hasEnergy)) {
-      this.interrupt(this.notice || (this.submitted ? "" : "No speech detected"));
+      this.interrupt(this.notice || (this.submitted ? "" : emptyNotice));
       return;
     }
     // Reserve the slot BEFORE requesting final data. onstop callbacks may
@@ -363,10 +381,11 @@ export class DictationController {
     this.selectionChanged();
     this.queue[0].audio = undefined;
     if (!text) {
-      this.notice ||= "No speech detected";
+      this.notice ||= emptyNotice;
       this.advance();
       return;
     }
+    if (this.notice === emptyNotice) this.notice = "";
     const result = this.suspended ? undefined : this.editor.insert(text);
     if (result !== true) {
       this.issue = result;

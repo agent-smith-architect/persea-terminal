@@ -2196,6 +2196,10 @@ export class Composer {
         // scroll offset saved ahead of DOM detach parking.
         const scrollTop = this.parkedScrollTop ?? this.textarea.scrollTop;
         const scrollLeft = this.parkedScrollLeft ?? this.textarea.scrollLeft;
+        // The temporary auto height can also clamp the enclosing body's
+        // scroll position, hiding a just-revealed disclosure or review.
+        const body = this.dictation?.details.parentElement;
+        const bodyTop = body?.scrollTop;
         this.parkedScrollTop = undefined;
         this.parkedScrollLeft = undefined;
         this.textarea.style.height = "auto";
@@ -2223,6 +2227,7 @@ export class Composer {
         this.textarea.style.height = `${Math.max(24, height)}px`;
         this.textarea.scrollTop = scrollTop;
         this.textarea.scrollLeft = scrollLeft;
+        if (body && bodyTop) body.scrollTop = bodyTop;
       } finally {
         dock.style.minHeight = previousDockMinHeight;
       }

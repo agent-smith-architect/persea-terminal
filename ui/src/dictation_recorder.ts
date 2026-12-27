@@ -7,9 +7,10 @@ export interface Recording {
   close(): void;
 }
 
+export type AudioLevel = number | "duplicate" | undefined;
 export type RecorderEvents = {
   // Missing measurements must never be treated as silence.
-  sample(db: number | undefined, elapsed: number): void;
+  sample(db: AudioLevel, elapsed: number, allZero?: boolean): void;
   interrupted(message: string, recover?: boolean): void;
 };
 
@@ -168,6 +169,7 @@ export async function openRecorder(cap: SpeechCapability, signal: AbortSignal, e
     const samples = new Float32Array(1024);
     clip = beginClip(stream, types, cap.max_bytes, events, signal);
     const started = performance.now();
+    let lastProgressAt = started;
     // Verify startup and recovery on the same bounded wall-clock ticks.
     // The encoder runs while the analyser proves its clock is advancing.
     let stalled = false;
@@ -178,10 +180,25 @@ export async function openRecorder(cap: SpeechCapability, signal: AbortSignal, e
         return;
       }
       const time = context?.currentTime ?? 0;
+      const advanced = Number.isFinite(time) && time > lastTime;
+      // A clock reset must catch up before stale samples count as progress.
+      if (advanced) {
+        lastProgressAt = now;
+        lastTime = time;
+      }
       let db: number | undefined;
-      if (mutedAt === undefined && !recovery && context?.state === "running" && time > lastTime && analyser) {
+      let allZero = false;
+      const running = mutedAt === undefined && !recovery && context?.state === "running";
+      // A quantized audio clock can repeat across several wall-clock ticks.
+      // Keep the duration limit running without counting the same frame twice.
+      if (running && analyser && !advanced && now - lastProgressAt < 160) {
+        events.sample("duplicate", now - started);
+        return;
+      }
+      if (running && analyser && advanced) {
         try {
           analyser.getFloatTimeDomainData(samples);
+          allZero = samples.every(sample => sample === 0);
           const level = dbFS(samples);
           if (Number.isFinite(level)) db = level;
         } catch { /* keep enforcing recording limits without VAD */ }
@@ -189,9 +206,7 @@ export async function openRecorder(cap: SpeechCapability, signal: AbortSignal, e
       if (db === undefined && mutedAt === undefined && !stalled) resume();
       stalled = db === undefined;
       recovery = false;
-      // A clock reset must catch up before stale samples count as progress.
-      if (Number.isFinite(time)) lastTime = Math.max(lastTime, time);
-      events.sample(db, now - started);
+      events.sample(db, now - started, allZero);
     }, 40);
     return {
       close,
