@@ -191,6 +191,8 @@ function startWorkspaceFixture(ui, options = {}) {
     state.reviewRealms = [];
     state.reviewDocs = new Map();
     state.noteRealms = [];
+    state.speechToText = options.speechToText;
+    state.speechPolicies = [];
     state.noteImageMaxBytes = 10 * 1024 * 1024;
     state.noteDocs = new Map(); // `${realm}/${name}` -> { realm, name, path, title, content, sha256, mtime_ms }
     state.noteTrash = new Map(); // `${realm}/${trashId}` -> { ...doc, trashId, deletedAt }
@@ -294,6 +296,7 @@ function startWorkspaceFixture(ui, options = {}) {
 
   const snapshot = () => ({
     counters: { ...state.counters, inventoryResponses },
+    speechPolicies: state.speechPolicies,
     staged: staged.snapshot(),
     snippets: snippets.stats(),
     preferences: { ...state.preferences },
@@ -420,6 +423,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
         if (input.clearReviews) state.reviewDocs.clear();
         if (Array.isArray(input.noteRealms)) state.noteRealms = input.noteRealms.map(String);
+        if ("speechToText" in input) state.speechToText = input.speechToText;
         if (typeof input.noteImageMaxBytes === "number") state.noteImageMaxBytes = input.noteImageMaxBytes;
         if (input.clearNotes) {
           state.noteDocs.clear();
@@ -1219,12 +1223,24 @@ function startWorkspaceFixture(ui, options = {}) {
         rows, ansi_rows: ansiRows, width: session.columns, height: session.rows, captured_at: Date.now(), truncated: false }));
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/capabilities") {
+      response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      response.end(JSON.stringify({ speech_to_text: state.speechToText }));
+      return;
+    }
     if (options.speechToText && request.method === "POST" && request.url === "/api/transcriptions") {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
+      const policy = request.headers["x-persea-speech-policy"];
+      state.speechPolicies.push(policy);
+      if (!state.speechToText || policy !== (state.speechToText.remote ? "remote" : "local")) {
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "speech_policy_changed" }));
+        return;
+      }
       const valid = request.headers["x-persea-csrf"] === CSRF_TOKEN
         && request.headers.cookie?.includes("__Host-persea-terminal-csrf=")
-        && !request.headers["content-encoding"] && options.speechToText.media_types.includes(request.headers["content-type"])
+        && !request.headers["content-encoding"] && state.speechToText.media_types.includes(request.headers["content-type"])
         && Buffer.concat(chunks).toString() === "complete clip";
       response.writeHead(valid ? 200 : 400, { "Content-Type": "application/json" });
       response.end(JSON.stringify(valid ? { text: "spoken" } : { code: "invalid_audio_request" }));

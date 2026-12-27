@@ -7,6 +7,20 @@ function check(condition: boolean, what: string): void {
 
 for (const [before, speech, after] of [
   ...["*", "**", "_", "__", "`", "~~"].map(mark => [mark + "[old]" + mark, "new", mark + "new|" + mark]),
+  ...[...".?!。！？"].flatMap(mark => [
+    ["Use |" + mark, "this" + mark, "Use this" + mark + "|"],
+    ["Use" + mark + "|", mark + " Next", "Use" + mark + " Next|"],
+  ]),
+  ["Use this.|", "Next.", "Use this. Next.|"],
+  ["Use |...", "this.", "Use this.|..."],
+  ["Use |.", "this...", "Use this...|."],
+  ["Wow!!|", "! yes", "Wow!!! yes|"],
+  ["Why|?", "now??", "Why now??|?"],
+  ["Use |?!", "this?", "Use this?|?!"],
+  ["Use |!", "this?!", "Use this?!|!"],
+  ["Value |.14", "3.", "Value 3.|.14"],
+  ["Use |.", "3.14.", "Use 3.14.|"],
+  ["**[old]**", "new.", "**new.|**"],
   ["Hello|world", " beautiful ", "Hello beautiful| world"],
   ["Hello |world", "a", "Hello a| world"],
   ["Hello| world", "a", "Hello a| world"],
@@ -31,6 +45,11 @@ for (const [before, speech, after] of [
   check(!!plan && plan.next.slice(0, plan.caret) + "|" + plan.next.slice(plan.caret) === after
     && draft.slice(0, start) + plan.replacement + draft.slice(end) === plan.next, before);
 }
+const image = "![alt](image.png)";
+const wow = planDictationInsertion("See " + image, 4, 4, "Wow!")!;
+check(wow.next === "See Wow! " + image && wow.caret === 8, "Markdown image opener is not punctuation");
+const next = planDictationInsertion(wow.next, wow.caret, wow.caret, "Next.")!;
+check(next.next === "See Wow! Next. " + image, "next phrase preserves Markdown image");
 check(planDictationInsertion("[old](link)", 1, 4, "new")?.next === "[new](link)", "link label");
 for (const text of ["", " \n\t", "\u0000\u001b"]) {
   check(!planDictationInsertion("keep", 0, 4, text), "empty result erased selection");

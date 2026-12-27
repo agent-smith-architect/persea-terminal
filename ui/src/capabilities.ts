@@ -1,3 +1,4 @@
+import { boundedFetch } from "./bounded_fetch";
 import { parseSafeHttpUrl } from "./terminal_links";
 
 const REALM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -26,7 +27,34 @@ export function parseSpeechCapability(payload: unknown): SpeechCapability | unde
     max_bytes, max_duration_seconds, media_types: Object.freeze([...media_types]) });
 }
 
+// Mounted panes and parked editors can outlive the policy injected at boot.
+// An explicit undefined override also fences newly mounted stale snapshots.
+const overrides = new WeakMap<Document, SpeechCapability | undefined>();
+export function currentSpeech(doc: Document, initial?: SpeechCapability): SpeechCapability | undefined {
+  return overrides.has(doc) ? overrides.get(doc) : initial;
+}
+
+const policyEvent = "persea-speech-policy";
+export function watchSpeech(doc: Document, signal: AbortSignal, update: (cap?: SpeechCapability) => void): void {
+  doc.addEventListener(policyEvent, () => update(overrides.get(doc)), { signal });
+}
+
+export async function refreshSpeech(doc: Document): Promise<void> {
+  const publish = (cap?: SpeechCapability) => {
+    overrides.set(doc, cap);
+    doc.dispatchEvent(new Event(policyEvent));
+  };
+  publish(); // Block fresh activations while the new policy is unknown.
+  try {
+    const response = await boundedFetch("/api/capabilities", {
+      credentials: "same-origin", cache: "no-store", redirect: "error",
+    });
+    if (response.ok) publish(parseSpeechCapability(await response.json()));
+  } catch { /* Remain disabled until a successful refresh or reload. */ }
+}
+
 function documentSpeech(doc: Document): SpeechCapability | undefined {
+  if (overrides.has(doc)) return overrides.get(doc);
   const raw = doc.querySelector<HTMLMetaElement>('meta[name="persea-speech-to-text"]')?.content;
   if (!raw) return;
   try { return parseSpeechCapability({ speech_to_text: JSON.parse(raw) }); }

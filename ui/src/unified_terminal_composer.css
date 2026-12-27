@@ -765,31 +765,147 @@
   }
 }
 
-/* A workspace cell may be phone-sized even in a wide viewport. Let the
-   action group wrap as a unit independently of viewport media queries. */
+/* Keep the footer out of the editor scrollport, including when the keyboard
+   leaves less room than the grip, chips and minimum editor height need. */
 .persea-unified-composer-dock .attachment-page__composer[data-dictation] {
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
 }
-.persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-bar {
-  grid-column: 1 / -1;
-  justify-content: flex-end;
-}
-.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-footer,
-.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions {
-  flex-wrap: wrap;
-  overflow: visible;
-  min-width: 0;
-}
-.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions {
+.attachment-page__composer-body {
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
   gap: .25rem;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
 }
-.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-actions button {
+.attachment-page__composer-body > * { flex: none; }
+.attachment-page__composer-body .attachment-page__composer-status:empty::before { content: "\00a0"; }
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-body .attachment-page__composer-status {
   flex: none;
-  max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+.persea-unified-composer-dock .dictation-normal .attachment-page__composer-header-actions,
+.persea-unified-composer-dock .dictation-normal .attachment-page__composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-normal .attachment-page__composer-actions {
+  margin-left: auto;
+  gap: 4px;
+  overflow: visible;
+}
+.persea-unified-composer-dock .dictation-normal .attachment-page__composer-footer {
+  flex: 1;
+  justify-content: flex-end;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-normal .attachment-page__button {
+  flex: none;
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: var(--action-height);
+  height: var(--action-height);
+}
+.persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-close,
+.persea-unified-composer-dock .dictation-normal .composer-more,
+.persea-unified-composer-dock .dictation-normal .attachment-page__composer-attach { width: 44px; }
+/* A desktop drawer overlays the left side while both editors remain live.
+   Keep the active controls together on the exposed side of the footer. */
+body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
+  .dictation-bar :is(.dictation-cancel, .dictation-cancel-all, .dictation-cancel-all[hidden] + .dictation-discard) {
+  margin-left: auto;
+  margin-right: 0;
+}
+body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
+  :is(.dictation-details, .dictation-progress) {
+  text-align: right;
+}
+body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
+  .dictation-progress { flex: 0 1 auto; }
+body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
+  .dictation-bar .dictation-discard { margin-right: 0; }
+.composer-measure {
+  position: absolute;
+  visibility: hidden;
+  display: flex;
+  gap: 4px;
+  width: max-content;
+}
+.composer-overflow:popover-open { display: flex; }
+.composer-overflow:not([popover]):not([hidden]) {
+  display: flex;
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  margin: auto;
+  width: max-content;
+  height: max-content;
+  padding: 1rem;
+}
+.composer-overflow {
+  flex-wrap: wrap;
+  max-width: min(90vw, 22rem);
+  gap: 4px;
+  border-radius: .5rem;
+  border: 1px solid var(--persea-chrome-muted-fg, #8191a6);
+  background: var(--persea-chrome-bg, #1b1e25);
+}
+
+/* The timer can occupy the delivery target, but no recording or review
+   action may occupy it, even immediately after disarming Insert anyway. */
+.attachment-page__composer .dictation-bar {
+  --delivery-width: max(44px, var(--insert-zone, 44px));
+  padding-right: calc(var(--delivery-width) + 4px);
+}
+.attachment-page__composer .dictation-bar[data-recording] {
+  padding-right: max(0px, var(--delivery-width) - 72px);
+}
+.attachment-page__composer[data-dictation][data-content="sent"]:not([data-sent-reopened]) .dictation-normal {
+  flex-direction: row-reverse;
+}
+.attachment-page__composer[data-dictation][data-content="sent"]:not([data-sent-reopened]) .attachment-page__composer-body {
+  flex: 1;
+}
+.attachment-page__composer[data-dictation][data-content="sent"]:not([data-sent-reopened]) .dictation-slot {
+  width: 128px;
+}
+@container dictation (width < 188px) {
+  .persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-normal,
+  .persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-normal .attachment-page__composer-actions,
+  .dictation-bar { gap: 0; }
+  .attachment-page__composer .dictation-bar:not([data-recording]) { padding-right: calc(var(--action-height, 44px) + 4px); }
+}
+@container dictation (width < 176px) {
+  /* During a resize, don't hit-test Discard over the delivery target
+     before it moves to the exceptional detail region on the next frame. */
+  .attachment-page__composer .dictation-cancel-all:not([hidden]) + .dictation-discard { display: none; }
+  /* Keep normal LTR flow with footer right-anchored so Insert always sits at
+     the rightmost delivery edge (never colliding with Add to draft / Retry / Redo). */
+  .attachment-page__composer .dictation-normal {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .persea-unified-composer-dock .dictation-normal .attachment-page__composer-footer {
+    flex: none;
+    margin-left: auto;
+  }
+  .persea-unified-composer-dock .dictation-normal .attachment-page__composer-actions {
+    flex: none;
+  }
+}
+@container dictation (width < 400px) {
+  .attachment-page__composer .dictation-bar { --delivery-width: var(--action-height, 44px); }
+  .persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-send {
+    width: var(--action-height, 44px);
+    padding: 0;
+  }
+  .persea-unified-composer-dock .attachment-page__composer[data-content="guard"] .dictation-slot .attachment-page__composer-send {
+    font-size: 0;
+  }
+  .persea-unified-composer-dock .attachment-page__composer[data-content="guard"] .dictation-slot .attachment-page__composer-send::before {
+    content: "➤";
+    font-size: 1rem;
+  }
 }

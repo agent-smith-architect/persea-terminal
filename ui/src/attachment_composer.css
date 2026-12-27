@@ -502,24 +502,67 @@
   width: 100%;
 }
 
-/* Shared with the Notes editor. Keep the timer and level outside the live region. */
-.dictation-bar {
+/* Both layers occupy exactly the same track. Container queries measure the
+   actual pane, including when a workspace or drawer changes width. */
+.dictation-slot {
+  --action-height: 40px;
+  container: dictation / inline-size;
+  display: grid;
+  grid-template: var(--action-height) / minmax(0, 1fr);
+  min-width: 0;
+  position: relative;
+}
+@media (pointer: coarse) {
+  .dictation-slot { --action-height: 44px; }
+}
+.dictation-normal, .dictation-bar {
+  grid-area: 1 / 1;
   display: flex;
-  flex-wrap: wrap;
-  gap: .3rem;
+  gap: 4px;
+  min-width: 0;
   align-items: center;
+}
+.dictation-slot [hidden], .dictation-details[hidden], .dictation-details [hidden] { display: none; }
+.dictation-status {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
+.dictation-bar, .dictation-details {
   font: 500 .81rem/1.35 system-ui, sans-serif;
   color: var(--persea-chrome-fg, #e6edf3);
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
-.dictation-bar[hidden], .dictation-bar [hidden], .dictation-mic[hidden] { display: none; }
-.dictation-bar button, .dictation-mic {
+.dictation-details {
+  flex: none;
+  padding: .35rem;
   box-sizing: border-box;
-  min-width: 40px;
-  min-height: 40px;
-  padding: .2rem .4rem;
-  font: 600 .8rem/1.2 system-ui, sans-serif;
+  max-height: 7em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  user-select: text;
+}
+.dictation-details:has(.dictation-transcript:not([hidden])) .dictation-explanation {
+  color: color-mix(in srgb, currentColor 85%, transparent);
+}
+.dictation-transcript {
+  display: block;
+  white-space: pre-wrap;
+  border-inline-start: 2px solid var(--persea-accent, #8fc7ff);
+  margin-block-start: .25em;
+  padding-inline-start: .55em;
+}
+.dictation-countdown { display: block; }
+.dictation-bar button, .dictation-mic, .dictation-undo, .dictation-details button {
+  flex: none;
+  box-sizing: border-box;
+  min-width: var(--action-height, 44px);
+  height: var(--action-height, 44px);
+  padding: 0 .4rem;
+  font: 600 min(.8rem, 14px)/1.2 system-ui, sans-serif;
+  white-space: nowrap;
   touch-action: manipulation;
   border-radius: .4rem;
   border: 1px solid var(--persea-chrome-muted-fg, #8191a6);
@@ -527,29 +570,117 @@
   background: var(--persea-chrome-control-bg, #282d38);
   cursor: pointer;
 }
-.dictation-mic { display: inline-grid; place-items: center; }
-.dictation-mic svg { pointer-events: none; }
+.dictation-dismiss { margin-inline-start: .5em; }
+.dictation-details .dictation-discard { display: block; margin-bottom: .35em; }
+.dictation-details .dictation-discard[hidden] { display: none; }
+.dictation-normal .dictation-mic, .dictation-normal .dictation-undo {
+  border-color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, var(--persea-chrome-bg, #1b1e25));
+  width: var(--action-height, 44px);
+  padding: 0;
+  font-size: 1.25rem;
+}
+.dictation-mic { display: inline-grid; place-items: center; align-content: center; }
+.dictation-mic svg { width: 18px; height: 18px; }
+.dictation-slot button > * { pointer-events: none; }
+.dictation-badge {
+  color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, currentColor);
+  font: 800 10px/1.15 system-ui, sans-serif;
+  letter-spacing: .06em;
+}
+@media (hover: hover) {
+  :is(.dictation-bar button, .dictation-mic, .dictation-undo, .dictation-details button):enabled:hover {
+    background: color-mix(in srgb, var(--persea-chrome-control-bg, #282d38) 92%, currentColor);
+  }
+}
+:is(.dictation-bar button, .dictation-mic, .dictation-undo, .dictation-details button):enabled:active {
+  box-shadow: inset 0 0 0 2px currentColor;
+  transform: translateY(1px);
+}
 .dictation-bar button:disabled, .dictation-mic:disabled { opacity: .65; cursor: default; }
-.dictation-bar [aria-pressed="true"], .dictation-mic[aria-pressed="true"] {
+.dictation-bar [aria-pressed="true"] {
   border-color: var(--persea-accent, #8fc7ff);
   box-shadow: inset 0 0 0 1px var(--persea-accent, #8fc7ff);
+  text-decoration: underline;
+  text-underline-offset: .2em;
 }
-.dictation-bar button:focus-visible, .dictation-mic:focus-visible {
+.dictation-slot button:focus-visible, .dictation-details button:focus-visible {
   outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: -4px;
 }
-.dictation-time { font-variant-numeric: tabular-nums; }
-.dictation-bar meter { width: 3rem; }
-.dictation-transcript {
-  flex: 1 1 12rem;
-  min-width: 0;
-  max-height: 5em;
-  overflow: auto;
-  white-space: pre-wrap;
-  user-select: text;
+.dictation-bar .dictation-cancel, .dictation-bar .dictation-discard { margin-right: auto; }
+.dictation-progress { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dictation-mode { display: flex; flex: none; }
+.dictation-mode .dictation-single { width: 56px; padding: 0; border-radius: .4rem 0 0 .4rem; }
+.dictation-mode .dictation-live { width: 48px; padding: 0; border-radius: 0 .4rem .4rem 0; }
+.dictation-bar .dictation-cancel, .dictation-bar .dictation-stop { width: 64px; padding: 0; }
+.dictation-bar .dictation-stop {
+  border-color: color-mix(in srgb, #f44 65%, var(--persea-chrome-muted-fg, #8191a6));
 }
-@media (pointer: coarse) {
-  .dictation-bar button, .dictation-mic { min-width: 44px; min-height: 44px; }
+.dictation-stop::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  background: #fa5252;
+  border-radius: 2px;
+}
+.dictation-stop span { margin-inline-start: 4px; }
+.dictation-levels {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  position: relative;
+  height: var(--action-height);
+  font: 600 13px/1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.dictation-processing {
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--persea-accent, #8fc7ff);
+}
+@keyframes dictation-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-processing { animation: dictation-pulse 1.4s ease-in-out infinite; }
+}
+.dictation-time { width: 44px; text-align: center; }
+.dictation-levels meter { width: 24px; }
+@container dictation (width < 320px) {
+  .dictation-mode .dictation-single, .dictation-stop span, .dictation-levels meter { display: none; }
+  .dictation-mode .dictation-live { width: 56px; border-radius: .4rem; }
+  .dictation-bar .dictation-stop { width: 44px; }
+}
+@container dictation (width < 300px) {
+  .dictation-bar:not([data-recording]) button:not(.dictation-cancel) {
+    flex: 0 1 auto;
+    white-space: normal;
+    padding-inline: 1px;
+    font-size: 11px;
+  }
+}
+@container dictation (width < 240px) {
+  .dictation-cancel span { display: none; }
+  .dictation-bar .dictation-cancel { width: 44px; }
+  .dictation-cancel::before { content: "×"; font-size: 1.25rem; }
+}
+@container dictation (width < 200px) {
+  .dictation-levels { position: absolute; clip-path: inset(50%); }
+  .dictation-bar:not([data-recording]) button.dictation-discard {
+    font-weight: 500;
+    padding-inline: 0;
+    letter-spacing: -.025em;
+  }
+  .dictation-bar .dictation-cancel { margin-right: 0; }
+  .dictation-mode .dictation-live { width: 44px; }
+  .dictation-bar button { padding-inline: 1px; font-size: 12px; }
+  /* Leave the rightmost target free when the idle action returns. */
+  .dictation-bar .dictation-stop { order: 1; }
+  .dictation-bar .dictation-mode { order: 2; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dictation-bar meter { transition: none; }

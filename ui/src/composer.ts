@@ -158,6 +158,7 @@ export type ComposerOptions = Readonly<{
   hasControl?(): boolean;
   authorityGeneration?(): number;
   isDesignatedPane?(): boolean;
+  designatePane?: () => void;
   page: HTMLElement;
   dock: HTMLElement;
   storageScope?: string;
@@ -308,6 +309,11 @@ export function serializeComposerSegments(segments: readonly ComposerSegment[], 
 
 export class Composer {
   private readonly dictation?: DictationBar;
+  private holdDictationHeight = false;
+  private measuredEditorWidth = 0;
+  private closeOverflow?: () => void;
+  private layoutFooter?: () => void;
+  private moreButton?: HTMLButtonElement;
   readonly panel: HTMLDivElement;
   readonly textarea: HTMLTextAreaElement;
 
@@ -487,7 +493,7 @@ export class Composer {
     this.historyButton.hidden = true;
     this.activationCleanups.push(bindTapActivation(
       this.historyButton,
-      (event) => this.onHistoryToggle(event),
+      (event) => { this.closeOverflow?.(); this.onHistoryToggle(event); },
       () => undefined,
       () => !this.destroyed,
       this.options.interactionGeneration,
@@ -622,7 +628,7 @@ export class Composer {
     // guidance) — that is what actually makes the closed-to-open footprint a
     // one-liner.
     this.textarea.placeholder = this.symbolic
-      ? "Enter adds a line — nothing runs."
+      ? "Enter adds a line only."
       : "Write or dictate, then Insert. Enter makes a new line — it does not run anything. Drafts stay in this tab until inserted or cleared.";
     this.textarea.addEventListener("input", this.onInput);
     this.textarea.addEventListener("keydown", this.onTextareaKeydown);
@@ -708,7 +714,7 @@ export class Composer {
       this.attachButton.hidden = this.stageImage === undefined;
       this.activationCleanups.push(bindGenerationFencedClickActivation(
         this.attachButton,
-        (event) => this.onAttachClick(event),
+        (event) => { this.closeOverflow?.(); this.onAttachClick(event); },
         () => !this.destroyed,
         this.options.interactionGeneration,
       ));
@@ -720,6 +726,13 @@ export class Composer {
     if (options.speechToText?.enabled) {
       this.panel.dataset.dictation = "true";
       this.dictation = new DictationBar(this.textarea, options.speechToText, {
+        destination: "draft",
+        starting: () => {
+          // A new capture invalidates confirmation even if it ends in silence.
+          this.guardArmedAt = 0;
+          this.sendButtonArmedWhileHeld = false;
+          if (this.contentState === "guard") this.contentState = "draft";
+        },
         available: () => !this.destroyed && this.openState && this.presented && !this.pendingInsert
           && (this.options.canDictate?.() ?? true),
         scope: () => this.currentScope,
@@ -727,16 +740,19 @@ export class Composer {
         hasControl: options.hasControl,
         authorityGeneration: options.authorityGeneration,
         designated: options.isDesignatedPane,
+        designatePane: options.designatePane,
         fits: value => {
           if (!this.fitsDraft(value)) return { message: "Draft exceeds the 256 KiB paste limit. Trim it before inserting." };
           if (new TextEncoder().encode(this.serializeStoredDraft(value, Date.now())).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
-            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Insert here to continue without offline recovery.", allowOverride: true };
+            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Add to draft to continue without offline recovery.", allowOverride: true };
           }
         },
         changed: () => { if (!this.destroyed) this.render(); },
       });
       this.panel.addEventListener("keydown", event => {
-        if (event.key === "Escape" && !event.isComposing && this.dictation?.cancelActive()) {
+        if (event.isComposing || event.keyCode === 229) return;
+        if ((event.key === "Escape" && this.dictation?.consumeEscape())
+          || (this.dictation?.busy && event.key === "Enter" && (event.ctrlKey || event.metaKey))) {
           event.preventDefault();
           event.stopPropagation();
         }
@@ -745,6 +761,7 @@ export class Composer {
     const actions = document.createElement("div");
     actions.className = "attachment-page__composer-actions";
     actions.append(
+      ...(this.dictation ? [this.dictation.undoButton] : []),
       this.fixButton,
       this.newButton,
       this.restoreButton,
@@ -753,17 +770,20 @@ export class Composer {
       ...(this.attachButton ? [this.attachButton] : []),
       this.sendButton,
     );
-    footer.append(this.status, actions);
-    this.panel.append(
-      this.grip,
-      header,
-      ...(this.chipStrip ? [this.chipStrip] : []),
-      this.textarea,
-      guardActions,
-      ...(this.dictation ? [this.dictation.element] : []),
-      footer,
-      ...(this.fileInput ? [this.fileInput] : []),
-    );
+    const editor = [this.grip, ...(this.chipStrip ? [this.chipStrip] : []), this.textarea, guardActions];
+    if (this.dictation) {
+      const body = document.createElement("div");
+      body.className = "attachment-page__composer-body";
+      body.append(...editor, this.status, this.dictation.details);
+      footer.append(actions);
+      this.dictation.normal.append(header, footer);
+      this.installCompactActions(this.dictation, headerActions);
+      this.panel.append(body, this.dictation.slot);
+    } else {
+      footer.append(this.status, actions);
+      this.panel.append(this.grip, header, ...editor.slice(1), footer);
+    }
+    if (this.fileInput) this.panel.append(this.fileInput);
     options.dock.prepend(this.panel);
     this.panel.after(this.historyPopover);
 
@@ -1341,6 +1361,9 @@ export class Composer {
 
   remeasureInset(): void {
     if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
+    // The dock itself is observed. A detail reveal isn't a viewport change.
+    if (this.holdDictationHeight && this.textarea.clientWidth === this.measuredEditorWidth
+      && this.panel.style.getPropertyValue("--persea-composer-inset-budget") === `${Math.floor(this.options.insetBudget())}px`) return;
     this.scheduleAutoGrow();
   }
 
@@ -1372,12 +1395,134 @@ export class Composer {
     button.title = label;
     bindKeyboardPreservingActivation(
       button,
-      (event) => listener(event),
+      (event) => {
+        if (this.dictation?.blocksTap(event)) return;
+        this.closeOverflow?.();
+        listener(event);
+      },
       restoreFocus,
       () => !this.destroyed,
       this.options.interactionGeneration,
     );
     return button;
+  }
+
+  // Keep the original buttons and their activation fences in both layouts.
+  // Container width, including split-pane changes, determines what fits.
+  private installCompactActions(bar: DictationBar, header: HTMLElement): void {
+    const more = this.moreButton = document.createElement("button");
+    more.type = "button";
+    more.className = "attachment-page__button composer-more";
+    more.setAttribute("aria-label", more.title = "More composer actions");
+    more.textContent = "…";
+    more.hidden = true;
+    const menu = document.createElement("div");
+    menu.id = this.panel.id + "-more";
+    menu.className = "composer-overflow";
+    menu.setAttribute("role", "group");
+    menu.setAttribute("aria-label", "More composer actions");
+    more.setAttribute("aria-controls", menu.id);
+    header.append(more);
+    bar.normal.append(menu);
+    const native = Object.hasOwn(HTMLElement.prototype, "popover");
+    const isOpen = () => native ? menu.matches(":popover-open") : !menu.hidden;
+    const close = this.closeOverflow = () => {
+      if (!isOpen()) return;
+      if (native) menu.hidePopover();
+      else {
+        menu.hidden = true;
+        more.setAttribute("aria-expanded", "false");
+      }
+    };
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    if (native) {
+      menu.popover = "auto";
+      more.popoverTargetElement = menu;
+    } else {
+      menu.hidden = true;
+      more.setAttribute("aria-expanded", "false");
+      this.activationCleanups.push(bindTapActivation(more, () => {
+        if (isOpen()) return close();
+        menu.hidden = false;
+        more.setAttribute("aria-expanded", "true");
+      }, () => {}, () => !this.destroyed && !bar.busy, this.options.interactionGeneration));
+      document.addEventListener("pointerdown", event => {
+        if (event.target instanceof Node && !more.contains(event.target) && !menu.contains(event.target)) close();
+      }, { capture: true, signal });
+    }
+    this.panel.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || !isOpen()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      more.focus({ preventScroll: true });
+    }, { capture: true, signal });
+
+    const secondary = [this.fixButton, this.restoreButton, this.clearButton];
+    const controls = [this.closeButton, this.historyButton, bar.undoButton, ...secondary, this.newButton,
+      bar.mic, ...(this.attachButton ? [this.attachButton] : []), this.sendButton];
+    let last = "";
+    let layout = "full";
+    this.layoutFooter = () => {
+      if (bar.busy || !this.openState || !bar.slot.isConnected) return;
+      const width = bar.slot.getBoundingClientRect().width;
+      if (!width) return;
+      const receipt = this.contentState === "sent" && !this.panel.dataset.sentReopened;
+      const visible = controls.filter(button => !button.hidden);
+      const signature = [width, receipt, ...visible.map(b => b.className + b.textContent)].join("|");
+      if (last === signature) return;
+      last = signature;
+
+      // A closed popover has no rectangles. Measure the same buttons with
+      // their current labels in a single intrinsic, off-flow row. Never move
+      // the actual focused control just to find out whether it fits.
+      const probe = document.createElement("div");
+      probe.className = "composer-measure";
+      probe.inert = true;
+      const copies = new Map(visible.map(b => [b, b.cloneNode(true) as HTMLButtonElement]));
+      probe.append(...copies.values());
+      bar.normal.append(probe);
+      const full = probe.getBoundingClientRect().width;
+      const sendWidth = copies.get(this.sendButton)?.getBoundingClientRect().width ?? 0;
+      probe.remove();
+      bar.slot.style.setProperty("--insert-zone", Math.ceil(sendWidth) + "px");
+
+      // Keep Undo, Mic and Insert together. Move Close, then Attach, into
+      // More only if even the compact set of 44px targets won't fit.
+      const compact = !receipt && full > width;
+      let needed = sendWidth + 48 * (1 + [this.closeButton, bar.undoButton, bar.mic, this.attachButton]
+        .filter(b => b && !b.hidden).length);
+      const moveClose = compact && needed > width;
+      if (moveClose) needed -= 48;
+      const moveAttach = compact && needed > width;
+      const next = moveAttach ? "tiny" : moveClose ? "small" : compact ? "compact" : "full";
+      if (next === layout) return;
+      const focused = document.activeElement;
+      const owned = focused instanceof HTMLButtonElement && bar.normal.contains(focused);
+      layout = next;
+      close();
+      more.hidden = !compact;
+      if (compact) menu.append(this.historyButton, ...secondary);
+      else {
+        header.append(this.historyButton);
+        bar.undoButton.after(...secondary);
+      }
+      if (moveClose) menu.prepend(this.closeButton);
+      else header.prepend(this.closeButton);
+      if (this.attachButton) {
+        if (moveAttach) menu.append(this.attachButton);
+        else this.sendButton.before(this.attachButton);
+      }
+      if (owned && (focused !== document.activeElement || !focused.getClientRects().length)) {
+        const target = focused.getClientRects().length ? focused : compact ? more
+          : !this.historyButton.hidden ? this.historyButton : this.closeButton;
+        target.focus({ preventScroll: true });
+      }
+    };
+    const observer = new ResizeObserver(this.layoutFooter);
+    observer.observe(bar.slot);
+    this.activationCleanups.push(() => { observer.disconnect(); listeners.abort(); });
   }
 
   private text(): string {
@@ -1387,6 +1532,7 @@ export class Composer {
   private setText(value: string): void {
     if (this.textValue !== value) {
       this.volatileMutationSeq += 1;
+      this.holdDictationHeight = this.dictation?.inserting ?? false;
       this.dictation?.edited();
     }
     this.textValue = value;
@@ -1416,6 +1562,7 @@ export class Composer {
       saveComposerSessionOpen(this.currentScope, open);
     }
     this.openState = open;
+    if (!open) this.closeOverflow?.();
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
     if (!open) {
@@ -1440,7 +1587,7 @@ export class Composer {
   }
 
   private send(event: Event, refocusTerminal = true, flattenLines = false): void {
-    if (this.dictation?.busy) { event.preventDefault(); return; }
+    if (this.dictation?.busy || this.dictation?.blocksTap(event)) { event.preventDefault(); return; }
     if (!event.isTrusted || this.destroyed) return;
     event.preventDefault();
     // A held Insert changes nothing: the pending one still owns the
@@ -1679,12 +1826,17 @@ export class Composer {
     }
     const pendingHint = this.pendingInsert && this.contentState !== "sent" ? "Waiting for the last Insert to reach the terminal" : "";
     this.status.value = [this.deliveryNotice, stateStatus, pendingHint, uploadHint, failureHint, restoreHint, punctuationHint, storageHint].filter(Boolean).join(" \u00b7 ");
-    this.status.hidden = this.status.value === "";
+    // A phrase or its Undo can introduce or remove the sole punctuation
+    // hint. Keep its original footprint until the editor is remeasured.
+    if (!this.holdDictationHeight || this.status.value !== punctuationHint) {
+      this.status.hidden = this.status.value === "";
+    }
     this.fixButton.hidden = punctuationHint === "";
     const inGuard = this.contentState === "guard";
     this.guardActions.hidden = !inGuard || !availability.canInject;
     this.joinButton.hidden = !inGuard || !availability.canInject;
     if (this.dictation) {
+      if (this.dictation.busy) this.closeOverflow?.();
       this.dictation.mic.hidden = !!this.pendingInsert || (this.contentState === "sent" && !this.panel.dataset.sentReopened);
     }
     this.joinButton.disabled = this.dictation?.busy || !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
@@ -1721,7 +1873,7 @@ export class Composer {
       this.lastDraftPresence = hasContent;
       this.options.onDraftPresenceChange?.(hasContent);
     }
-    this.scheduleAutoGrow();
+    if (!this.dictation?.busy && !this.holdDictationHeight) this.scheduleAutoGrow();
   }
 
   private renderSendLabel(): void {
@@ -1736,6 +1888,7 @@ export class Composer {
       : (enter ? INSERT_ENTER_LABEL : INSERT_LABEL);
     this.sendButton.setAttribute("aria-label", label);
     this.sendButton.title = enter ? label : `${label}. ${SHIFT_HINT}`;
+    this.layoutFooter?.();
   }
 
   // Chip strip re-render, bounded by the 8-attachment cap. Height changes
@@ -2014,6 +2167,10 @@ export class Composer {
   }
 
   private scheduleAutoGrow(): void {
+    if (this.holdDictationHeight) {
+      this.holdDictationHeight = false;
+      this.status.hidden = this.status.value === "";
+    }
     if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
     // An inset-only frame shares this slot. Content changes must upgrade it
     // to a full measurement rather than lose the requested auto-grow.
@@ -2023,6 +2180,7 @@ export class Composer {
       if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
       const insetBudget = Math.max(0, Math.floor(this.options.insetBudget()));
       this.panel.style.setProperty("--persea-composer-inset-budget", `${insetBudget}px`);
+      this.measuredEditorWidth = this.textarea.clientWidth;
       // Hold the dock's outer height steady while probing textarea `height: auto`.
       // Without this pin, forcing layout at `auto` momentarily shrinks an in-flow
       // dock row on every keystroke in a multi-line draft, expanding the terminal
@@ -2627,7 +2785,8 @@ export class Composer {
         && countComposerHistory(this.currentScope).all > 0
         && this.pendingInsert === undefined
         && this.contentState !== "sent";
-      if (canFocusToggle) this.historyButton.focus({ preventScroll: true });
+      const trigger = this.historyButton.getClientRects().length ? this.historyButton : this.moreButton;
+      if (canFocusToggle && trigger?.getClientRects().length) trigger.focus({ preventScroll: true });
       else this.restoreTextareaFocus();
     }
   }

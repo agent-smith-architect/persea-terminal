@@ -5658,6 +5658,7 @@ export class WorkspacePage {
       claimFocusOnCommit: (context: CommitFocusContext) =>
         context.pointerRuleClaims && pane.cell.key === this.designated && !this.chromeOwnsFocus(),
       isDesignatedPane: () => pane.cell.key === this.designated,
+      designatePane: () => this.designateCell(pane.cell.element),
       observer: {
         openTransport: (generation: number) => {
           pane.transportGeneration = generation;
@@ -6230,7 +6231,10 @@ export class WorkspacePage {
     const target = event.target;
     if (!(target instanceof Element)) return;
     const cellElement = target.closest(".ws-cell");
-    if (!(cellElement instanceof HTMLElement)) return;
+    if (cellElement instanceof HTMLElement) this.designateCell(cellElement);
+  }
+
+  private designateCell(cellElement: HTMLElement): void {
     let changed = false;
     let paneKey: string | undefined;
     for (const pane of this.panes.values()) {

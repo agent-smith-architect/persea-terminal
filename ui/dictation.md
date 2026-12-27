@@ -8,20 +8,70 @@ out of the page. Only the operator's first activation requests microphone access
 A remote service requires confirmation before capture. The choice lasts for the
 browser tab's session, or just this recording if session storage is unavailable.
 
+Every transcription POST includes `X-Persea-Speech-Policy: local` or
+`X-Persea-Speech-Policy: remote`, including a CSRF retry. A 409
+`speech_policy_changed` response or a disabled route (HTTP 404 or 405)
+cancels capture, drops all queued audio and clears remote consent. The draft stays intact. The browser refreshes
+`GET /api/capabilities` with `cache: "no-store"` for all editors in the
+document. Activate Mic again and confirm if the service is now remote.
+A missing or failed capability refresh disables dictation until a successful
+refresh or reload. Prior audio is never resubmitted under the new policy.
+Local Undo remains available for an unchanged draft even when Mic is disabled.
+
+## Editor controls
+
+Composer and Notes swap their normal actions for a single Dictation toolbar
+in the same pinned footer. The terminal keybar stays independent. The row
+uses 44 px on touch screens and 40 px on fine pointers in Composer. Notes
+keeps 44 px inside its 51 px footer and continues updating the path and save
+status behind the recording controls. Its Mic sits under Stop. The path
+shortens first to make space for the save status and Undo. Composer places
+Undo before Fix, Restore and Clear. When the current commands and labels
+would crowd Insert, **More composer actions** holds secondary commands.
+During recording, a single Live toggle replaces the mode pair below 320 px.
+Cancel uses a × icon below 240 px. Below
+200 px the timer remains available to assistive technology. With the full
+layout the timer sits to the right of Stop. Recording and review actions
+stay clear of Insert, including the wider **Insert anyway** confirmation.
+Starting dictation disarms that confirmation. For 350 ms after a footer
+swap or the disappearance of Undo, the footer ignores pointer taps so a
+second tap cannot activate a replacement command. Keyboard actions still work.
+
+Use Left or Right to move through the toolbar, Home or End to jump to either
+end, and Tab to leave it. Pointer actions preserve editor focus. Activating
+Mic in another pane designates it and moves focus to a toolbar button,
+keeping keys away from the old pane without focusing the new textarea.
+The polite status announces completion. During Live recording a pulsing
+dot indicates processing without announcing each upload. It stays still
+when reduced motion is requested.
+Disclosure, review and failure details appear below the editor. Only the
+local editor body scrolls to reveal them, once on entry. During a Live
+review, **Stop** ends capture and exposes the pending placement controls.
+Reviewing the expanded transcript triggers a fresh local reveal. Long
+dictated text scrolls inside Composer across successive phrases and Undo
+until a manual edit, grip resize or viewport change allows it to grow again.
+
 ## Editing
 
 1. Place the caret or select text. Tap **Mic**. **Single** is the initial mode.
-2. Speak, then tap **Stop** or the microphone again. For several phrases, choose
+2. Speak, then tap **Stop**. For several phrases, choose
    **Live** while recording. Each natural pause submits a complete clip. You can
-   switch back to Single during capture. The idle Mic label tells you which
-   mode the next recording will use. Keyboard activation moves focus to
+   switch back to Single during capture. A **LIVE** badge on Mic shows when
+   the editor remembers Live mode. Keyboard activation moves focus to
    **Continue**, **Cancel** or **Stop** as each becomes available.
 3. Check the draft. Typing, pasting, composing or moving the selection during
-   transcription pauses automatic placement. Choose **Insert here** at the
-   current selection or **Discard** for each pending result. An empty result
-   leaves the selection intact.
-4. **Cancel** or Escape stops the mic, aborts requests and drops uncommitted
-   phrases. **Stop** lets the queue finish. Either way, accepted text remains.
+   transcription pauses automatic placement. Choose **Add to draft** or **Add to note**
+   to use the current selection, or **Discard** to skip one result. An empty result
+   leaves the selection intact. A reconciled or rejected Notes image counts
+   as an edit. Single matching sentence endings at either boundary are reused,
+   with the caret placed after a reused ending for the next phrase. A Markdown
+   image opener (`![`) always stays intact.
+4. **Stop** lets the queue finish. **Cancel** aborts the current operation.
+   Escape cancels disclosure, microphone access, capture and transcription.
+   A finished review or failure requires an explicit choice. With multiple
+   phrases waiting, **Cancel all** drops the entire queue without uploading
+   the next phrase. In Composer panes under 176 px wide, **Discard** moves
+   into the review details to keep the delivery target clear. Accepted text remains.
    Native Undo is available when the browser accepts an insertText edit.
    **Undo dictation** restores the latest edit while the draft is unchanged
    and the before/after pair fits the in-memory limit of 1,048,576 UTF-16 units.
@@ -35,7 +85,7 @@ server before the microphone stops.
 
 Placement checks the size of the prospective draft before editing. A Composer
 draft over 128 KiB after JSON serialization or a note over the 256 KiB local
-backup budget needs an explicit **Insert here** after a warning. Trim the draft
+backup budget needs **Add to draft** or **Add to note** after a warning. Trim the draft
 first to keep offline recovery. A terminal paste over 256 KiB including staged
 paths and framing, or a note over 1 MiB of UTF-8, requires trimming before the
 transcript can be inserted.
@@ -58,6 +108,18 @@ Thirty seconds without speech ends the session. Capture is capped at the
 smaller of the advertised duration and five minutes. Restarting a recorder
 during a forced cut can lose audio at the boundary.
 
+The browser requests Web Audio resume during activation. Until the context
+is running and its clock advances, silence and pause decisions are suspended.
+This also covers a suspended or interrupted iOS audio context, a stalled
+analyser and a muted microphone track. The recording clock and byte caps
+continue. Recovery requires 240 ms of sustained clock progress before the
+silence timer restarts. After about 1.5 seconds of intermittent or missing
+analysis, the recorder switches to manual Single mode with a
+notice. Press **Stop** to submit the clip even without detected energy.
+A persistently muted or ended track stops capture. A usable partial recording
+is transcribed for explicit review. Cancellation or loss of ownership always
+discards uncommitted audio.
+
 Each phrase uses a separate MediaRecorder on the same stream. A slot is
 reserved before finalization, so even out-of-order stop events preserve
 recording order. One upload runs at a time with at most two waiting clips.
@@ -66,14 +128,18 @@ recorder enforces the advertised byte limit per clip, bounding retained audio
 to three times that limit. Oversize or interrupted recordings surface an error.
 
 Audio goes only to the same-origin `POST /api/transcriptions` as a raw completed
-container, with the CSRF token and a 245-second request deadline. The front
-door handles the provider connection. A 403 triggers one CSRF refresh and
+container, with the CSRF token and a 290-second request deadline. This covers the front
+door's 75-second upload budget, 200-second transcription budget and
+280-second response deadline. A 403 triggers one CSRF refresh and
 resubmission. Permanent failures such as oversized audio discard the unusable
-clip immediately. Choose **Record again** or **Dismiss**. If more phrases are
-queued, dismissing the failed phrase continues the queue in order.
+clip immediately. Choose **Redo** to record again or **Dismiss** to finish.
+If more phrases are queued, Redo records one replacement in Single mode
+while later clips wait. **Discard** skips the failed phrase. Subsequent
+phrases require explicit review in either case.
 
-Temporary failures keep the clip in memory for an explicit **Retry**. The
-countdown shows both the wait and the time left before deletion. Retention
+Temporary failures, including HTTP 400 `audio_upload_incomplete`, keep the
+clip in memory for an explicit **Retry**. A malformed `invalid_audio_request`
+discards the clip. The countdown shows both the wait and the time left before deletion. Retention
 lasts 60 seconds or until 30 seconds after Retry-After ends, whichever is
 longer. A 60-second wait on HTTP 429 or 503 gives 90 seconds of retention.
 Retrying an ambiguous remote failure may incur another charge. The browser
@@ -93,8 +159,12 @@ autosave can assign a permanent filename without changing the editing owner.
 
 Run `npm run test:dictation` and `npm run test:dictation-browser` in `ui/`.
 The browser gate uses TLS, mocked media and a fixture endpoint in Chromium,
-Firefox and WebKit. It checks editor behavior, terminal input counters,
-cleanup, CSP and the console. Direct invocation with
+Firefox and WebKit. It samples editor position and height on every frame
+through recording, transcription and Undo, allowing at most 1 CSS px of
+movement. It checks focus, controls, terminal input and resize counters,
+cleanup, CSP and the console. It also checks consecutive multiline edits
+and Undo for zero movement, exercises 95 ms double taps at real button
+coordinates and verifies that switching panes routes physical keys correctly. Direct invocation with
 `node test/run_dictation_browser.cjs` defaults to Chromium. Set
 `PERSEA_DICTATION_ENGINE` to select an engine.
 

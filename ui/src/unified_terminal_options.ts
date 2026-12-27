@@ -75,6 +75,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
   composerStorageScope?: string;
   canDictate?(): boolean;
   isDesignatedPane?(): boolean;
+  designatePane?: () => void;
   // Image staging for the composer, present exactly when the dashboard's
   // inventory advertised the capability for this session's realm (the
   // display/UX-only image_realm fragment field). The server re-authorizes

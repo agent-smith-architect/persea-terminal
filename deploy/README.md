@@ -283,9 +283,27 @@ bytes and container signatures. The provider decodes the audio and enforces
 its own duration limit. Local gateways may use temporary files during decoding.
 
 The authenticated browser API accepts one raw utterance per
-`POST /api/transcriptions` with the usual Origin and CSRF checks. It returns
-only a JSON `text` string. The front keeps uploads in memory, forwards them
-only to the configured provider and never writes transcripts to a terminal.
+`POST /api/transcriptions` with the usual Origin and CSRF checks. Each request
+must include exactly one `X-Persea-Speech-Policy` header matching the transport
+shown to the user. The value is `local` for Unix and loopback transports or
+`remote` when `allow_remote` is true. A missing, repeated, invalid or stale
+value returns `409 speech_policy_changed` before the front admits the clip,
+reads audio or contacts the provider. Reload the page and review the current
+transport before recording again.
+
+The front allows 75 seconds for upload and 200 seconds for transcription.
+The response deadline is 280 seconds from the start of upload. An interrupted
+read or a body shorter than its declared length returns
+`400 audio_upload_incomplete`. An upload timeout returns
+`408 audio_upload_timeout`. In either case the browser can retain the recording
+for manual retry. A clean empty upload or malformed declaration returns
+`400 invalid_audio_request` and an oversized clip returns `413 audio_too_large`.
+The front never forwards an incomplete HTTP upload; container decoding and
+media completeness belong to the provider.
+
+On success the response contains only a JSON `text` string. The front keeps
+uploads in memory, forwards them only to the configured provider and never
+writes transcripts to a terminal.
 Only the Dashboard, Terminal and Workspace documents allow microphone use
 by their own origin. File preview and API responses keep microphone denial.
 

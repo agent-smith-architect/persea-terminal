@@ -682,6 +682,7 @@ export class NotesDrawer {
     this.statusEl = statusEl;
     if (options.speechToText?.enabled) {
       this.dictation = new DictationBar(editor, options.speechToText, {
+        destination: "note",
         available: () => !this.disposed && this.drawer.isOpen && this.mode === "edit" && this.viewMode === "note"
           && !!this.dictationTab && !this.dictationTab.locked && this.activeTab() === this.dictationTab,
         // A scratch note acquires its permanent key on the first autosave.
@@ -692,14 +693,15 @@ export class NotesDrawer {
           const bytes = utf8ByteLength(value);
           if (bytes > NOTE_MAX_BYTES) return { message: "Note exceeds the 1 MiB save limit. Trim it before inserting." };
           if (!this.fitsDraftBackup(this.dictationTab!.key, bytes)) {
-            return { message: "Note exceeds local backup storage (256 KiB). Trim it or choose Insert here to rely on server autosave.", allowOverride: true };
+            return { message: "Note exceeds local backup storage (256 KiB). Trim it or choose Add to note to rely on server autosave.", allowOverride: true };
           }
         },
       });
       this.dictation.mic.hidden = true;
-      footer.append(this.dictation.mic);
-    }
-    footer.append(pathEl, statusEl);
+      this.dictation.normal.append(pathEl, statusEl, this.dictation.undoButton, this.dictation.mic);
+      this.dictation.slot.classList.add("persea-notes__footer");
+      body.append(this.dictation.details);
+    } else footer.append(pathEl, statusEl);
 
     root.append(
       header,
@@ -711,8 +713,7 @@ export class NotesDrawer {
       sendPopover,
       overflowPopover,
       body,
-      ...(this.dictation ? [this.dictation.element] : []),
-      footer,
+      this.dictation?.slot ?? footer,
       imageInput,
     );
     this.drawer.content.append(root);
@@ -2455,6 +2456,7 @@ export class NotesDrawer {
     tab.displayTitle = tab.title || tab.derivedTitle;
     tab.dirty = tab.content !== tab.lastSavedContent;
     if (this.activeTab() === tab && this.mode === "edit" && !this.editorEl.hidden) {
+      if (this.editorEl.value !== updated) this.dictation?.edited();
       const prevStart = this.editorEl.selectionStart ?? updated.length;
       this.editorEl.value = updated;
       const clamped = Math.max(0, Math.min(prevStart, updated.length));
@@ -4628,7 +4630,7 @@ export class NotesDrawer {
   }
 
   private handleDrawerEscape(): boolean {
-    if (this.dictation?.cancelActive()) return true;
+    if (this.dictation?.consumeEscape()) return true;
     if (this.openPopover !== "none") {
       this.closePopovers(true);
       return true;

@@ -54,6 +54,7 @@ function installMedia(engine) {
   document.addEventListener("securitypolicyviolation", e => mock.violations.push(e.violatedDirective));
   Object.defineProperty(navigator, "mediaDevices", { value: {
     async getUserMedia(constraints) {
+      mock.resumedBeforePermission = !!mock.resumes;
       mock.constraints = constraints;
       if (mock.denied) throw new DOMException("denied", "NotAllowedError");
       if (mock.waitPermission) await new Promise(resolve => { mock.grant = resolve; });
@@ -64,8 +65,23 @@ function installMedia(engine) {
       return { getTracks: () => [track] };
     },
   } });
-  window.AudioContext = class {
-    constructor() { mock.contexts++; }
+  window.AudioContext = class extends EventTarget {
+    constructor() {
+      super();
+      mock.contexts++;
+      mock.context = this;
+      this.state = mock.initialState || "running";
+    }
+    get currentTime() { return this.state === "running" && !mock.frozen ? performance.now() / 1000 : 0; }
+    change(state) {
+      this.state = state;
+      this.dispatchEvent(new Event("statechange"));
+    }
+    async resume() {
+      mock.resumes = (mock.resumes || 0) + 1;
+      if (mock.hang) return new Promise(() => {});
+      if (this.state !== "running") this.change("running");
+    }
     createMediaStreamSource() { return { connect() {} }; }
     createAnalyser() {
       return { getFloatTimeDomainData(samples) { samples.fill(mock.loud ? 0.2 : 0); } };
@@ -82,8 +98,9 @@ function installMedia(engine) {
       this.stream = stream;
     }
     start() { this.state = "recording"; mock.started++; }
-    stop() {
+    async stop() {
       this.state = "inactive";
+      if (mock.waitFlush) await new Promise(resolve => { mock.flush = resolve; });
       setTimeout(() => {
         for (const chunk of ["complete ", "clip"]) this.ondataavailable?.({ data: new Blob([chunk]) });
         this.onstop?.();
@@ -95,7 +112,19 @@ function installMedia(engine) {
   // here so intentional non-2xx tests do not generate browser console noise.
   const realFetch = window.fetch.bind(window);
   window.fetch = async (url, init) => {
+    if (url === "/api/capabilities") {
+      mock.refreshes = (mock.refreshes || 0) + 1;
+      mock.cache = init.cache;
+      if (mock.refreshFailure) throw new TypeError("offline");
+    }
+    if (mock.image && String(url).startsWith("/api/notes/assets?") && init.method === "POST") {
+      await new Promise(resolve => { mock.image.release = resolve; });
+      const name = "a".repeat(32) + ".png";
+      return mock.image.failure ? new Response("", { status: 415 })
+        : new Response(JSON.stringify({ name, rel_path: "assets/" + name, path: "/notes/assets/" + name }), { status: 201 });
+    }
     if (url !== "/api/transcriptions") return realFetch(url, init);
+    (mock.policies ??= []).push(new Headers(init.headers).get("X-Persea-Speech-Policy"));
     mock.requests++;
     mock.concurrent = Math.max(mock.concurrent, ++mock.active);
     try {
@@ -121,7 +150,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
   const context = await browser.newContext({
     ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 900 },
     ...(mode === "phone" ? { screen: { width: 390, height: 844 } } : {}),
-    hasTouch: mode === "touch" || mode === "phone", reducedMotion: mode === "touch" ? "reduce" : "no-preference",
+    hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone"].includes(mode),
+    reducedMotion: mode === "touch" ? "reduce" : "no-preference",
   });
   const page = await context.newPage();
   const issues = [];
@@ -129,13 +159,73 @@ async function scenario(browser, engine, capability, mode = "terminal") {
   page.on("pageerror", e => issues.push(String(e)));
   page.setDefaultTimeout(7500);
   await page.addInitScript(mode === "codecs" ? installSyntheticSource : installMedia, engine);
+  if (mode === "more" || mode === "fallback") await page.addInitScript(fallback => {
+    if (fallback) delete HTMLElement.prototype.popover;
+    localStorage.setItem("persea-terminal.composer.history.v1", JSON.stringify([
+      { id: "1", scope: "alpha", text: "“smart”\nsecond", insertedAt: Date.now() },
+    ]));
+  }, mode === "fallback");
   const api = context.request;
   const snapshot = async () => (await api.get("/__fixture/control")).json();
   const composer = page.locator(".attachment-page__composer");
   const notes = page.locator(".persea-notes-drawer");
   const field = host => host.locator(".attachment-page__composer-textarea, .persea-notes__editor");
   const action = (host, name) => host.locator(".dictation-" + name);
-  const click = async (host, name) => action(host, name).click();
+  // Ordinary gestures wait out the swap guard. The delivery regressions
+  // below deliberately bypass this helper for the second physical tap.
+  await page.addInitScript(() => {
+    new MutationObserver(records => {
+      for (const { target, oldValue } of records) {
+        if ((target.matches(".dictation-normal") && (oldValue === null) === target.hidden)
+          || (target.matches(".dictation-undo") && oldValue === null && target.hidden)) {
+          const slot = target.closest(".dictation-slot");
+          if (slot) slot.lastSwap = performance.now();
+        }
+      }
+    }).observe(document, { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ["hidden"] });
+  });
+  const ready = async button => {
+    await button.waitFor();
+    await button.evaluate(async el => {
+      const t = el.closest(".dictation-slot")?.lastSwap;
+      if (t) await new Promise(resolve => setTimeout(resolve, Math.max(0, t + 365 - performance.now())));
+    });
+  };
+  const click = async (host, name) => {
+    const button = action(host, name);
+    await ready(button);
+    await button.click();
+  };
+  const controls = async (host, ...expected) => {
+    const visible = await action(host, "slot").locator("button:visible").evaluateAll(nodes =>
+      nodes.filter(b => b.className.startsWith("dictation-")).map(b => b.classList[0].slice(10)).sort());
+    assert.deepEqual(visible, expected.sort());
+    const idle = expected.includes("mic");
+    assert.equal(await action(host, "normal").isVisible(), idle);
+    assert.equal(await action(host, "bar").isVisible(), !idle);
+    if (!idle) {
+      const bad = await action(host, "bar").evaluate(bar => {
+        const bounds = bar.getBoundingClientRect();
+        const slot = bar.closest(".dictation-slot");
+        const composer = bar.closest(".attachment-page__composer");
+        const limit = bounds.right - (composer ? Math.max(44, parseFloat(slot.style.getPropertyValue("--insert-zone")) || 0) : 0);
+        const rects = [];
+        return Array.from(bar.querySelectorAll("button")).filter(b => b.getClientRects().length).flatMap(b => {
+          const box = b.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          const overlap = rects.some(r => r.right > box.left && r.left < box.right);
+          rects.push(box);
+          const min = matchMedia("(pointer: coarse)").matches ? 44 : 40;
+          const safe = !overlap && box.width >= min && box.height >= min && box.top >= bounds.top - .5
+            && box.bottom <= bounds.bottom + .5 && box.left >= bounds.left - .5 && box.right <= bounds.right + .5
+            && (b.closest(".dictation-mode") || box.right <= limit + .5)
+            && b.contains(hit) && b.scrollWidth <= b.clientWidth + 1;
+          return safe ? [] : [b.className + " " + JSON.stringify({ box, limit, hit: hit?.className })];
+        });
+      });
+      assert.deepEqual(bad, []);
+    }
+  };
   const focused = async locator => {
     await locator.waitFor();
     assert.ok(await locator.evaluate(el => document.activeElement === el), "focus should be on " + locator);
@@ -161,6 +251,147 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await page.locator(".persea-unified-notes").click();
     await page.locator(".persea-notes__new").click();
     await field(notes).waitFor();
+  };
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const noDelivery = async () => {
+    const attachments = (await snapshot()).attachments;
+    assert.deepEqual(attachments.flatMap(a => a.inputs), []);
+    assert.deepEqual(attachments.flatMap(a => a.frames.filter(f => /^(INPUT:|RESIZE_REQUEST|PASTE|DELIVERY)/.test(f))), []);
+    assert.ok(attachments.every(a => !a.resizes));
+  };
+  const geometry = async (host, label, multiline = false) => {
+    const editor = field(host);
+    await editor.focus();
+    await controls(host, "mic");
+    await page.evaluate(() => document.fonts.ready);
+    await settle();
+    const before = await editor.inputValue();
+    await editor.evaluate(area => {
+      const root = area.closest(".attachment-page__composer, .persea-notes");
+      const keybar = area.closest(".persea-unified-terminal")?.querySelector(".persea-unified-keybar");
+      const keyboard = () => keybar && JSON.stringify([keybar.hidden, keybar.getBoundingClientRect()]);
+      const keys = keyboard();
+      const base = area.getBoundingClientRect();
+      const stats = voice.stats = { maxTopDelta: 0, maxHeightDelta: 0, frames: 0, errors: [] };
+      const fail = msg => { if (!stats.errors.includes(msg)) stats.errors.push(msg); };
+      const sample = () => {
+        stats.frames++;
+        const r = area.getBoundingClientRect();
+        stats.maxTopDelta = Math.max(stats.maxTopDelta, Math.abs(r.top - base.top));
+        stats.maxHeightDelta = Math.max(stats.maxHeightDelta, Math.abs(r.height - base.height));
+        if (document.activeElement !== area || !area.isConnected) fail("editor blur");
+        if (keyboard() !== keys || window.scrollX || window.scrollY) fail("keybar or document moved");
+        const slot = root.querySelector(".dictation-slot");
+        if (!slot) fail("missing slot");
+        else {
+          const bounds = slot.getBoundingClientRect();
+          const min = matchMedia("(pointer: coarse)").matches ? 44 : 40;
+          if (root.matches(".persea-notes") && bounds.height !== 51) fail("Notes footer " + bounds.height);
+          const rects = [];
+          for (const b of slot.querySelectorAll("button")) {
+            if (!b.getClientRects().length) continue;
+            const box = b.getBoundingClientRect();
+            const x = box.left + box.width / 2, y = box.top + box.height / 2;
+            if (box.width < min || box.height < min || box.left < bounds.left - 0.5 || box.right > bounds.right + 0.5
+              || box.top < bounds.top - 0.5 || box.bottom > bounds.bottom + 0.5
+              || rects.some(other => Math.abs(other.top - box.top) > 1 || (other.right > box.left && other.left < box.right))
+              || (!b.disabled && !b.contains(document.elementFromPoint(x, y)))) fail(b.className + " " + JSON.stringify(box));
+            rects.push(box);
+            if (b.matches(".dictation-stop")) {
+              stats.stopRight = box.right;
+              if (root.matches(".persea-notes") && Math.abs(stats.mic - x) > 1) fail("Mic not under Stop");
+            }
+            if (b.matches(".dictation-mic")) stats.mic = x;
+            if (b.matches(".attachment-page__composer-send")) stats.insertLeft = box.left;
+          }
+          if (!rects.length) fail("empty slot");
+        }
+        voice.frame = requestAnimationFrame(sample);
+      };
+      voice.waitFlush = voice.waitPermission = true;
+      voice.grant = voice.flush = null;
+      sample();
+    });
+    const text = multiline ? "it’s a long phrase\n".repeat(16).trim() : "short";
+    await respond({ text, hold: true });
+    const press = async name => {
+      const button = action(host, name);
+      await ready(button);
+      if (engine !== "firefox" && await page.evaluate(() => matchMedia("(pointer: coarse)").matches)) await button.tap();
+      else await button.click();
+      await settle();
+    };
+    await press("mic");
+    await page.waitForFunction(() => !!voice.grant);
+    await controls(host, "cancel");
+    assert.match(await action(host, "status").textContent(), /Waiting/);
+    await page.evaluate(() => { voice.waitPermission = false; voice.grant(); });
+    await action(host, "stop").waitFor();
+    await settle();
+    const width = await action(host, "bar").evaluate(el => el.clientWidth);
+    const recording = ["cancel", ...(width >= 320 ? ["single"] : []), "live", "stop"];
+    await controls(host, ...recording);
+    assert.equal(await action(host, "cancel").locator("span").isVisible(), width >= 240);
+    await press("live");
+    await controls(host, ...recording);
+    if (!multiline) {
+      await press(await action(host, "single").isVisible() ? "single" : "live");
+      assert.equal(await action(host, "live").getAttribute("aria-pressed"), "false");
+      await press("stop");
+    } else {
+      await page.evaluate(() => { voice.loud = true; });
+      await page.waitForTimeout(300);
+      await page.evaluate(() => { voice.loud = false; });
+    }
+    await page.waitForFunction(() => !!voice.flush);
+    await controls(host, ...multiline ? recording : ["cancel"]);
+    if (multiline) {
+      assert.equal(await action(host, "status").textContent(), "Recording");
+      assert.ok(await action(host, "processing").isVisible());
+    } else assert.match(await action(host, "status").textContent(), /Finishing/);
+    await page.evaluate(() => { voice.waitFlush = voice.loud = false; voice.flush(); });
+    await page.waitForFunction(() => !!voice.release);
+    await settle();
+    await controls(host, ...multiline ? recording : ["cancel"]);
+    if (multiline) {
+      assert.equal(await action(host, "status").textContent(), "Recording");
+      assert.ok(await action(host, "processing").isVisible());
+    } else assert.match(await action(host, "status").textContent(), /Transcribing/);
+    await page.evaluate(() => voice.release());
+    if (multiline) {
+      await expectText(host, text);
+      assert.ok(await editor.evaluate(el => el.scrollHeight > el.clientHeight));
+      await settle();
+      await press("stop");
+    }
+    await action(host, "undo").waitFor();
+    await settle();
+    assert.ok((await editor.inputValue()).includes(text));
+    await controls(host, "mic", "undo");
+    assert.equal(await action(host, "status").textContent(), "Dictation added. Undo available.");
+    if (multiline) {
+      await respond({ text: "more\nlines" });
+      await press("mic");
+      await press(await action(host, "single").isVisible() ? "single" : "live");
+      await press("stop");
+      await action(host, "undo").waitFor();
+      assert.match(await editor.inputValue(), /more\nlines/);
+    }
+    if (host === notes) {
+      const status = host.locator(".persea-notes__status");
+      await status.filter({ hasText: /Saved/ }).waitFor();
+      assert.ok(await status.evaluate(el => el.clientWidth >= el.scrollWidth), "save status clipped");
+    }
+    await press("undo");
+    await controls(host, "mic");
+    assert.equal(await editor.inputValue(), multiline ? text : before);
+    const stats = await page.evaluate(() => { cancelAnimationFrame(voice.frame); return voice.stats; });
+    console.log(engine, label, JSON.stringify(stats));
+    assert.ok(stats.maxTopDelta <= 1 && stats.maxHeightDelta <= 1, label + " editor shift");
+    if (multiline) assert.equal(stats.maxTopDelta + stats.maxHeightDelta, 0);
+    assert.deepEqual(stats.errors, []);
+    if (host !== notes) assert.ok(stats.stopRight <= stats.insertLeft, "Stop overlaps Insert");
+    await noDelivery();
   };
   const late = async (host, leave) => {
     const before = await field(host).inputValue();
@@ -194,7 +425,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         } } },
       } : {}) } });
     if (mode === "workspace") {
-      const tree = { kind: "split", direction: "row", weights: [50, 50],
+      const tree = { kind: "split", direction: "row", weights: [19, 81],
         children: ["alpha", "beta"].map(name => ({
           kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer",
         })) };
@@ -221,11 +452,78 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       };
       await cancelOn(alpha, () => switchTo("Other"), () => switchTo("Dictate"));
       await open(beta);
+      // Hiding the previous keyboard-focused toolbar must not refocus its
+      // textarea, which would immediately designate the old pane again.
+      await action(beta, "stop").focus();
+      await page.evaluate(() => {
+        voice.focusedEditors = 0;
+        document.addEventListener("focusin", event => {
+          if (event.target.matches(".attachment-page__composer-textarea")) voice.focusedEditors++;
+        });
+      });
       await start(alpha);
+      assert.equal(await alpha.getAttribute("data-ws-designated"), "true");
+      assert.ok(!await field(alpha).evaluate(el => el === document.activeElement));
       assert.ok(await action(beta, "stop").isHidden());
       await start(beta);
       assert.ok(await action(alpha, "stop").isHidden());
       assert.equal(await beta.getAttribute("data-ws-designated"), "true");
+      assert.ok(!await field(beta).evaluate(el => el === document.activeElement));
+      assert.equal(await page.evaluate(() => voice.focusedEditors), 0);
+      await click(beta, "cancel");
+      await field(beta).fill("do not deliver");
+      await start(alpha);
+      await page.keyboard.press("Control+Enter");
+      await page.keyboard.press("Escape");
+      await settle();
+      await noDelivery();
+      assert.equal(await field(beta).inputValue(), "do not deliver");
+      assert.ok(await action(alpha, "stop").isHidden());
+      await beta.locator(".xterm-screen").click();
+      await start(alpha);
+      await page.keyboard.press("Escape");
+      await settle();
+      await noDelivery();
+      assert.ok(await action(alpha, "stop").isHidden());
+      // Same-pane terminal focus must also hand off on Mic activation so
+      // Escape and Ctrl+Enter cannot leak into the designated pane's terminal.
+      await alpha.locator(".xterm-screen").click();
+      await start(alpha);
+      await page.keyboard.press("Control+Enter");
+      await page.keyboard.press("Escape");
+      await settle();
+      await noDelivery();
+      assert.ok(await action(alpha, "stop").isHidden());
+      const width = await action(alpha, "slot").evaluate(el => el.clientWidth);
+      assert.ok(width >= 200 && width < 320, "narrow pane " + width);
+      await geometry(alpha, "Workspace narrow");
+      await page.setViewportSize({ width: 1024, height: 900 });
+      await settle();
+      const small = await action(alpha, "slot").evaluate(el => el.clientWidth);
+      assert.ok(small < 176, "compact pane " + small);
+      await geometry(alpha, "Workspace compact");
+      // Narrow-split physical double-tap (>350ms apart) on Add to draft must
+      // never overlap Insert on the right delivery edge.
+      await field(alpha).fill("narrow ");
+      await respond({ text: "split", hold: true });
+      await start(alpha);
+      await click(alpha, "stop");
+      await page.waitForFunction(() => !!voice.release);
+      await field(alpha).fill("edited A");
+      await page.evaluate(() => voice.release());
+      await action(alpha, "accept").waitFor();
+      const narrowAccept = await action(alpha, "accept").boundingBox();
+      await action(alpha, "accept").click();
+      await action(alpha, "mic").waitFor();
+      const narrowSend = await alpha.locator(".attachment-page__composer-send").boundingBox();
+      assert.ok(narrowAccept && narrowSend && narrowAccept.x + narrowAccept.width <= narrowSend.x,
+        `narrow Add to draft (${JSON.stringify(narrowAccept)}) overlaps Insert (${JSON.stringify(narrowSend)})`);
+      await page.waitForTimeout(380);
+      await page.mouse.click(narrowAccept.x + narrowAccept.width / 2, narrowAccept.y + narrowAccept.height / 2);
+      await settle();
+      await noDelivery();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await start(beta);
       await beta.locator(".persea-unified-tag").click();
       await beta.locator(".persea-unified-identity__sleep-btn").click();
       await clean();
@@ -235,6 +533,9 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       const quick = page.locator(".persea-quick-shell");
       await quick.locator(".xterm-rows").waitFor();
       await open(quick);
+      await click(quick, "cancel");
+      await geometry(quick, "Quick Shell");
+      await start(quick);
       assert.equal(await page.evaluate(() => voice.peak), 1);
       await page.locator(".ws-workspace-quick-shell").click();
       await clean();
@@ -256,6 +557,249 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       return;
     }
     await action(composer, "mic").waitFor();
+    if (mode === "more" || mode === "fallback") {
+      const area = field(composer);
+      const more = composer.locator(".composer-more");
+      const history = composer.locator(".attachment-page__composer-history-toggle");
+      const menu = composer.locator(".composer-overflow");
+      const resize = async width => { await page.setViewportSize({ width, height: 844 }); await settle(); };
+      await resize(300);
+      await area.fill("“existing”");
+      await more.waitFor();
+      const open = async () => {
+        await more.focus();
+        await page.keyboard.press("Enter");
+        await menu.waitFor();
+        await history.focus();
+      };
+      await open();
+      await page.keyboard.press("Escape");
+      await focused(more);
+      await open();
+      await area.click();
+      assert.ok(await menu.isHidden(), "outside activation closes overflow");
+      const prompts = async () => {
+        await open();
+        await page.keyboard.press("Enter");
+        await page.locator(".attachment-page__composer-history-load").first().waitFor();
+      };
+      await prompts();
+      await page.keyboard.press("Escape");
+      await focused(more);
+      await prompts();
+      await page.locator(".attachment-page__composer-history-load").first().click();
+      await expectText(composer, "“smart”\nsecond");
+      await resize(900);
+      await history.focus();
+      await resize(300);
+      await focused(more);
+      await open();
+      await resize(900);
+      await focused(history);
+      await resize(504);
+      await start(composer);
+      await click(composer, "stop");
+      await action(composer, "undo").waitFor();
+      await area.focus();
+      await page.keyboard.press("Control+Enter");
+      const send = composer.locator(".attachment-page__composer-send");
+      assert.equal(await send.textContent(), "Insert anyway");
+      for (const width of [504, 480, 900]) {
+        await resize(width);
+        const info = await action(composer, "normal").evaluate(row => {
+          const bounds = row.getBoundingClientRect();
+          const rects = [];
+          const errors = [];
+          const names = [];
+          for (const button of row.querySelectorAll("button:not([hidden])")) {
+            names.push(button.className);
+            if (!button.getClientRects().length) continue;
+            const r = button.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (r.width < 44 || r.height < bounds.height || r.left < bounds.left - .5 || r.right > bounds.right + .5
+              || rects.some(b => b.right > r.left && b.left < r.right) || !button.contains(hit)) errors.push(button.className);
+            rects.push(r);
+          }
+          return { errors, names: names.join(" ") };
+        });
+        assert.deepEqual(info.errors, []);
+        for (const name of ["history-toggle", "fix", "restore", "clear", "dictation-undo", "dictation-mic", "attach", "send"]) {
+          assert.ok(info.names.includes(name), name + " missing from " + info.names);
+        }
+      }
+      const clear = composer.locator(".attachment-page__composer-clear");
+      const undo = action(composer, "undo");
+      await ready(undo);
+      const u = await undo.boundingBox();
+      const c = await clear.boundingBox();
+      assert.ok(u.x + u.width <= c.x);
+      await undo.click();
+      await page.waitForTimeout(95);
+      await page.mouse.click(c.x + c.width / 2, c.y + c.height / 2);
+      await expectText(composer, "“smart”\nsecond");
+      await noDelivery();
+      return;
+    }
+    if (mode === "queue") {
+      const area = field(composer);
+      for (const [head, choice] of [[{ text: "A" }, "accept"],
+        [{ status: 400, code: "audio_upload_incomplete" }, "retry"],
+        [{ status: 413, code: "audio_too_large" }, "again"]]) {
+        const before = await page.evaluate(() => voice.requests);
+        await respond({ ...head, hold: true });
+        await start(composer);
+        if (await action(composer, "live").getAttribute("aria-pressed") !== "true") await click(composer, "live");
+        await page.evaluate(() => { voice.loud = true; });
+        await page.waitForTimeout(380);
+        await page.evaluate(() => { voice.loud = false; });
+        await page.waitForFunction(() => !!voice.release);
+        await page.evaluate(() => { voice.loud = true; });
+        await page.waitForTimeout(380);
+        await click(composer, "stop");
+        await clean();
+        await area.fill("preserve " + choice);
+        await page.evaluate(() => { voice.loud = false; voice.release(); });
+        await action(composer, choice).waitFor();
+        await controls(composer, "cancel-all", "discard", choice);
+        // Exercise the toolbar's actual container widths independently of
+        // the page viewport or workspace admission thresholds.
+        for (const width of [197, 188, 176, 167]) {
+          await action(composer, "slot").evaluate((slot, w) => { slot.style.width = w + "px"; }, width);
+          await settle();
+          await controls(composer, "cancel-all", ...width < 176 ? [choice] : ["discard", choice]);
+          assert.ok(await action(composer, "discard").isVisible());
+          if (width < 176) {
+            // Reparented Discard leaves the toolbar and must remain keyboard-tabbable.
+            const discardTab = await action(composer, "discard").evaluate(el => el.getAttribute("tabindex"));
+            assert.notEqual(discardTab, "-1", "reparented Discard must not keep tabindex=-1");
+          }
+        }
+        // Focus Discard before shrinking below 176px and verify focus survives reparenting.
+        await action(composer, "slot").evaluate(slot => { slot.style.width = "197px"; });
+        await settle();
+        await action(composer, "discard").focus();
+        await action(composer, "slot").evaluate(slot => { slot.style.width = "167px"; });
+        await settle();
+        await focused(action(composer, "discard"));
+        await action(composer, "slot").evaluate(slot => { slot.style.width = "197px"; });
+        await settle();
+        await focused(action(composer, "discard"));
+        await action(composer, "slot").evaluate(slot => { slot.style.width = ""; });
+        await settle();
+        await click(composer, "cancel-all");
+        await settle();
+        await controls(composer, "mic");
+        assert.equal(await page.evaluate(() => voice.requests), before + 1);
+        assert.equal(await area.inputValue(), "preserve " + choice);
+      }
+      await noDelivery();
+      return;
+    }
+    if (mode === "double" || mode === "guard") {
+      const guarded = mode === "guard";
+      await page.setViewportSize(guarded ? { width: 844, height: 390 } : { width: 390, height: 844 });
+      const area = field(composer);
+      const send = composer.locator(".attachment-page__composer-send");
+      await area.fill(guarded ? "one\ntwo" : "draft");
+      if (guarded) {
+        await send.click();
+        assert.equal(await send.textContent(), "Insert anyway");
+        await page.waitForTimeout(425);
+      } else await respond({ hold: true, text: "accepted" });
+      await settle();
+      const original = await send.boundingBox();
+      await start(composer);
+      if (guarded) await click(composer, "live");
+      else {
+        await click(composer, "stop");
+        await page.waitForFunction(() => !!voice.release);
+        await area.fill("revised");
+        await page.evaluate(() => voice.release());
+      }
+      const target = action(composer, guarded ? "stop" : "accept");
+      await ready(target);
+      await settle();
+      const box = await target.boundingBox();
+      // Tap the right edge, inside the old collision zone even when only
+      // part of Stop was over the wider multiline confirmation.
+      const x = box.x + box.width - 6, y = box.y + box.height / 2;
+      const tap = (x, y) => engine === "firefox" ? page.mouse.click(x, y) : page.touchscreen.tap(x, y);
+      await tap(x, y);
+      await page.waitForTimeout(95);
+      await tap(x, y);
+      await settle();
+      await noDelivery();
+      assert.ok(box.x + box.width <= original.x, mode + " overlaps original Insert");
+      assert.ok(box.x + box.width <= (await send.boundingBox()).x);
+      assert.equal(await send.textContent(), "➤");
+      assert.equal(await area.inputValue(), guarded ? "one\ntwo" : "revised accepted");
+      if (!guarded) assert.equal(await target.textContent(), "Add to draft");
+      // A second tap that strays onto the returned Insert must also be safe.
+      await tap(original.x + original.width - 12, y);
+      await settle();
+      await noDelivery();
+      assert.equal(await send.textContent(), "➤");
+      if (guarded) {
+        await page.waitForTimeout(360);
+        await send.click();
+        assert.equal(await send.textContent(), "Insert anyway", "old confirmation must be disarmed");
+        await noDelivery();
+      }
+      return;
+    }
+    if (mode === "geometry" || mode === "phone-geometry") {
+      const mobile = mode === "phone-geometry";
+      for (const [width, height] of mobile ? [[390, 844], [320, 568], [375, 812], [430, 932], [844, 390]] : [[1440, 900]]) {
+        await page.setViewportSize({ width, height });
+        await field(composer).focus();
+        await settle();
+        if (height === 390) {
+          await page.evaluate(() => {
+            Object.defineProperty(visualViewport, "height", { configurable: true, value: 255 });
+            visualViewport.dispatchEvent(new Event("resize"));
+          });
+          if (await page.evaluate(() => matchMedia("(pointer: coarse)").matches)) await page.locator(".persea-unified-keybar").waitFor();
+        }
+        await geometry(composer, "Composer " + width + "x" + height);
+      }
+      if (mobile) {
+        await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event("resize")); });
+        await page.setViewportSize({ width: 390, height: 844 });
+      }
+      await geometry(composer, "multiline", true);
+      // Replacing existing smart punctuation also holds the original status
+      // row height until a manual edit, even if the hint temporarily clears.
+      const area = field(composer);
+      await area.fill("“replace me”");
+      await select(composer, 0, (await area.inputValue()).length);
+      await settle();
+      const bounds = await area.boundingBox();
+      await respond({ text: "plain" });
+      await start(composer);
+      await click(composer, "stop");
+      await expectText(composer, "plain");
+      await settle();
+      assert.deepEqual(await area.boundingBox(), bounds);
+      await click(composer, "undo");
+      await settle();
+      assert.deepEqual(await area.boundingBox(), bounds);
+      if (mobile) {
+        await field(composer).fill("“more”");
+        await ready(action(composer, "mic"));
+        const more = composer.getByRole("button", { name: "More composer actions" });
+        if (await more.isVisible()) await more.click();
+        await composer.locator(".attachment-page__composer-fix").click();
+        await expectText(composer, '"more"');
+        assert.ok(await composer.locator(".composer-overflow").isHidden());
+      }
+      if (mobile) {
+        await page.locator(".persea-unified-quick-actions").click();
+        await page.locator(".persea-unified-sheet__notes").click();
+        await page.locator(".persea-notes__new").click();
+      } else await openNotes();
+      await geometry(notes, "Notes " + (mobile ? "390" : "desktop"));
+      return;
+    }
     if (mode === "phone") {
       const main = page.locator("#app .attachment-page__composer");
       await cancelOn(main, async () => {
@@ -274,6 +818,230 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           await page.locator(".persea-" + drawer + '-drawer[data-open="true"]').waitFor();
         }, () => page.locator(drawer === "notes" ? ".persea-notes__close" : ".persea-file-drawer__close").click());
       }
+      return;
+    }
+    if (mode === "details") {
+      const area = field(composer);
+      await page.setViewportSize({ width: 844, height: 390 });
+      await area.fill("existing draft\n".repeat(12));
+      await settle();
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, "height", { configurable: true, value: 255 });
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      await settle();
+      const reveal = async (control, pattern) => {
+        await action(composer, control).waitFor();
+        await settle();
+        const details = action(composer, "details");
+        assert.match(await details.textContent(), pattern);
+        const metrics = await details.evaluate(node => {
+          const body = node.parentElement;
+          const clip = body.getBoundingClientRect();
+          const rect = node.getBoundingClientRect();
+          return { visible: rect.top >= clip.top - 1 && rect.top < clip.bottom - 1
+              && Math.min(rect.height, clip.height) <= clip.bottom - rect.top + 1,
+            scrolled: body.scrollTop, page: window.scrollY, height: clip.height };
+        });
+        assert.ok(metrics.visible && !metrics.page && metrics.scrolled > 0, control + JSON.stringify(metrics));
+        await focused(area);
+      };
+      await click(composer, "mic");
+      await reveal("confirm", /remote transcription/);
+      await controls(composer, "cancel", "confirm");
+      await click(composer, "confirm");
+      await respond({ status: 429, code: "transcription_busy", wait: 5 });
+      await click(composer, "stop");
+      await reveal("retry", /Retry in/);
+      await controls(composer, "discard", "retry");
+      const body = composer.locator(".attachment-page__composer-body");
+      await body.evaluate(el => { el.scrollTop = 0; });
+      const countdown = action(composer, "countdown");
+      await page.waitForFunction(t => document.querySelector(".dictation-countdown").textContent !== t, await countdown.textContent());
+      assert.equal(await body.evaluate(el => el.scrollTop), 0, "countdown must not scroll");
+      await click(composer, "discard");
+      await respond({ hold: true, text: "pending text ".repeat(100) });
+      await start(composer);
+      await click(composer, "live");
+      await page.evaluate(() => { voice.loud = true; });
+      await page.waitForTimeout(380);
+      await page.evaluate(() => { voice.loud = false; });
+      await page.waitForFunction(() => !!voice.release);
+      await select(composer, 0);
+      await page.evaluate(() => voice.release());
+      await page.waitForFunction(() => document.querySelector(".dictation-details").textContent.includes("Review pending"));
+      assert.ok(await action(composer, "cancel").isVisible() && await action(composer, "stop").isVisible());
+      await settle();
+      await body.evaluate(el => { el.scrollTop = 0; });
+      await click(composer, "stop");
+      await reveal("accept", /pending text/);
+      await page.keyboard.press("Escape");
+      await controls(composer, "discard", "accept");
+      assert.equal(await action(composer, "accept").getAttribute("aria-describedby"),
+        await action(composer, "transcript").getAttribute("id"));
+      await click(composer, "discard");
+      await noDelivery();
+      return;
+    }
+    if (mode === "resilience") {
+      const area = field(composer);
+      await area.fill("draft");
+      await page.evaluate(() => { voice.initialState = "suspended"; voice.hang = true; });
+      await start(composer);
+      assert.ok(await page.evaluate(() => voice.resumedBeforePermission));
+      await click(composer, "live");
+      await page.waitForFunction(() => document.querySelector(".dictation-status").textContent.includes("Live detection unavailable"));
+      assert.equal(await action(composer, "single").getAttribute("aria-pressed"), "true");
+      assert.ok(await action(composer, "live").isDisabled());
+      await click(composer, "stop");
+      await expectText(composer, "draft spoken");
+      await clean();
+      await page.evaluate(() => { voice.initialState = "running"; });
+      await start(composer);
+      await click(composer, "live");
+      for (const interruption of ["interrupted", "mute", "frozen"]) {
+        await page.evaluate(kind => {
+          if (kind === "mute") voice.track.dispatchEvent(new Event("mute"));
+          else if (kind === "frozen") voice.frozen = true;
+          else voice.context.change(kind);
+        }, interruption);
+        await page.waitForTimeout(300);
+        await page.evaluate(() => {
+          voice.frozen = false;
+          voice.context.change("running");
+          voice.track.dispatchEvent(new Event("unmute"));
+          voice.loud = true;
+        });
+        await page.waitForFunction(() => document.querySelector(".dictation-bar meter").value > 0.6);
+        assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true");
+      }
+      await page.evaluate(() => { voice.loud = false; voice.track.dispatchEvent(new Event("mute")); });
+      await action(composer, "accept").waitFor();
+      await clean();
+      assert.match(await action(composer, "details").textContent(), /Microphone muted/);
+      assert.equal(await area.inputValue(), "draft spoken");
+      await click(composer, "discard");
+      await start(composer);
+      await page.evaluate(() => { voice.context.change("suspended"); });
+      await page.waitForFunction(() => document.querySelector(".dictation-live").disabled);
+      await click(composer, "stop");
+      await expectText(composer, "draft spoken spoken");
+
+      await respond({ status: 400, code: "audio_upload_incomplete" }, { text: "retried" });
+      await start(composer);
+      await click(composer, "stop");
+      await action(composer, "retry").waitFor();
+      assert.match(await action(composer, "details").textContent(), /Upload interrupted/);
+      await click(composer, "retry");
+      await expectText(composer, "draft spoken spoken retried");
+      await respond({ status: 400, code: "invalid_audio_request" });
+      await start(composer);
+      await click(composer, "stop");
+      await action(composer, "again").waitFor();
+      assert.ok(await action(composer, "retry").isHidden());
+      await click(composer, "discard");
+      await noDelivery();
+      return;
+    }
+    if (["policy-offline", "404", "405"].includes(mode)) {
+      await openNotes();
+      await field(composer).fill("preserve");
+      await start(composer);
+      await click(composer, "stop");
+      await expectText(composer, "preserve spoken");
+      await page.evaluate(() => {
+        sessionStorage.setItem("persea.dictation.remote.v1", "yes");
+        voice.refreshFailure = true;
+      });
+      await respond(mode === "policy-offline" ? { status: 409, code: "speech_policy_changed" } : { status: Number(mode) });
+      await start(composer);
+      await click(composer, "stop");
+      await page.waitForFunction(() => voice.refreshes === 1 && document.querySelectorAll(".dictation-mic:disabled").length === 2);
+      assert.match(await action(composer, "details").textContent(), /Reload/);
+      await click(composer, "dismiss");
+      assert.ok(await action(composer, "mic").isDisabled());
+      await controls(composer, "mic", "undo");
+      assert.deepEqual(await page.evaluate(() => [voice.requests, voice.cache, sessionStorage.getItem("persea.dictation.remote.v1")]),
+        [2, "no-store", null]);
+      await click(composer, "undo");
+      await expectText(composer, "preserve");
+      await noDelivery();
+      await clean();
+      return;
+    }
+    if (mode === "policy") {
+      await openNotes();
+      await field(composer).fill("preserve");
+      await page.evaluate(() => sessionStorage.setItem("persea.dictation.remote.v1", "yes"));
+      await api.post("/__fixture/control", { data: { speechToText: { ...speech, remote: true } } });
+      await respond({ status: 409, code: "speech_policy_changed" });
+      await start(composer);
+      await click(composer, "stop");
+      await action(composer, "dismiss").waitFor();
+      await page.waitForFunction(() => voice.refreshes === 1 && !document.querySelector(".dictation-mic:disabled"));
+      assert.deepEqual(await page.evaluate(() => [voice.requests, voice.cache, sessionStorage.getItem("persea.dictation.remote.v1")]),
+        [1, "no-store", null]);
+      assert.match(await action(composer, "details").textContent(), /policy changed/);
+      assert.equal(await field(composer).inputValue(), "preserve");
+      // Both previously mounted editors must consult the refreshed policy.
+      for (const host of [composer, notes]) {
+        await click(host, "mic");
+        await action(host, "confirm").waitFor();
+        assert.equal(await page.evaluate(() => voice.tracks), 0);
+        if (host === composer) await click(host, "cancel");
+      }
+      await respond({ status: 403 });
+      await click(notes, "confirm");
+      await click(notes, "stop");
+      await expectText(notes, "spoken");
+      assert.deepEqual(await page.evaluate(() => voice.policies), ["local", "remote", "remote"]);
+      assert.deepEqual((await snapshot()).speechPolicies, ["remote"]);
+      await api.post("/__fixture/control", { data: { speechToText: null } });
+      await respond({ status: 409, code: "speech_policy_changed" });
+      await start(notes);
+      await click(notes, "stop");
+      await page.waitForFunction(() => voice.refreshes === 2 && document.querySelectorAll(".dictation-mic:disabled").length === 2);
+      assert.equal(await page.evaluate(() => voice.requests), 4);
+      await clean();
+      await noDelivery();
+      return;
+    }
+    if (mode === "images") {
+      await openNotes();
+      const area = field(notes);
+      for (const fail of [false, true]) {
+        for (const pending of [false, true]) {
+          await area.fill("draft ");
+          await page.evaluate(failure => { voice.image = { failure }; }, fail);
+          await notes.locator(".persea-notes__file-input").setInputFiles({
+            name: "test.png", mimeType: "image/png",
+            buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+          });
+          await page.waitForFunction(() => !!voice.image.release);
+          assert.match(await area.inputValue(), /!\[image\]/);
+          await select(notes, 0);
+          await respond({ text: "added", hold: pending });
+          await start(notes);
+          await click(notes, "stop");
+          if (pending) await page.waitForFunction(() => !!voice.release);
+          else await action(notes, "undo").waitFor();
+          const caret = await area.evaluate(a => a.selectionStart);
+          await page.evaluate(() => voice.image.release());
+          await page.waitForFunction(rejected => {
+            const value = document.querySelector(".persea-notes__editor").value;
+            return rejected ? !value.includes("![image]") : value.includes("a".repeat(32) + ".png");
+          }, fail);
+          assert.equal(await area.evaluate(a => a.selectionStart), caret);
+          if (pending) {
+            await page.evaluate(() => voice.release());
+            await action(notes, "accept").waitFor();
+            assert.ok(!(await area.inputValue()).includes("added"));
+            await click(notes, "discard");
+          }
+          assert.ok(await action(notes, "undo").isHidden(), "image reconciliation must invalidate Undo");
+        }
+      }
+      await noDelivery();
       return;
     }
     if (mode === "ownership") {
@@ -350,7 +1118,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         await page.keyboard.press("Enter");
         await focused(action(host, "stop"));
         if (engine === "chromium") {
-          const lowContrast = await action(host, "single").evaluate(button => {
+          const contrastFailures = button => button.evaluate(button => {
             const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
             const luminance = color => {
               context.fillStyle = color;
@@ -361,6 +1129,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
               });
               return 0.2126 * r + 0.7152 * g + 0.0722 * b;
             };
+            const background = button.closest("button");
             const shell = button.closest(".persea-unified-terminal") ?? document.body;
             const key = shell === document.body ? "perseaTheme" : "theme";
             const initial = shell.dataset[key];
@@ -370,7 +1139,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
               shell.dataset[key] = theme;
               const style = getComputedStyle(button);
               const fg = luminance(style.color);
-              const bg = luminance(style.backgroundColor);
+              const bg = luminance(getComputedStyle(background).backgroundColor);
               const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
               if (ratio < 4.5) failures.push({ theme, ratio });
             }
@@ -378,10 +1147,57 @@ async function scenario(browser, engine, capability, mode = "terminal") {
             else shell.dataset[key] = initial;
             return failures;
           });
-          assert.deepEqual(lowContrast, [], "selected mode must meet WCAG AA");
+          assert.deepEqual(await contrastFailures(action(host, "single")), [], "selected mode must meet WCAG AA");
+          assert.deepEqual(await contrastFailures(action(host, "stop")), [], "Stop must meet WCAG AA");
+          await click(host, "live");
+          await click(host, "cancel");
+          assert.deepEqual(await contrastFailures(action(host, "badge")), [], "Live badge must meet WCAG AA");
+          await mic.focus();
+          await page.keyboard.press("Enter");
+          await focused(action(host, "stop"));
+          await click(host, "single");
         }
+        const toolbar = host.getByRole("toolbar", { name: "Dictation" });
+        assert.equal(await toolbar.getAttribute("focusgroup"), "toolbar wrap");
+        if (!await page.evaluate(() => "focusGroup" in HTMLElement.prototype)) {
+          assert.equal(await toolbar.locator('button[tabindex="0"]').count(), 1);
+        }
+        for (const [key, name] of [["ArrowRight", "cancel"], ["ArrowLeft", "stop"], ["Home", "cancel"],
+          ["ArrowRight", "single"], ["ArrowRight", "live"], ["End", "stop"]]) {
+          await page.keyboard.press(key);
+          await focused(action(host, name));
+        }
+        // Provide a next tab stop within the page. At the end of the
+        // document Firefox can hand focus to its own browser chrome.
+        await action(host, "slot").evaluate(el => {
+          const after = document.createElement("button");
+          after.className = "after-toolbar";
+          after.style.position = "absolute";
+          el.after(after);
+        });
+        if (host === composer) {
+          await action(host, "single").focus();
+          await page.setViewportSize({ width: 320, height: 700 });
+          await settle();
+          await focused(action(host, "live"));
+          if (!await page.evaluate(() => "focusGroup" in HTMLElement.prototype)) {
+            assert.equal(await toolbar.locator('button[tabindex="0"]:visible').count(), 1);
+          }
+          await page.keyboard.press("Tab");
+          assert.ok(!await toolbar.evaluate(el => el.contains(document.activeElement)));
+          await focused(host.locator(".after-toolbar"));
+          await page.keyboard.press("Shift+Tab");
+          await focused(action(host, "live"));
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await settle();
+          await action(host, "stop").focus();
+        }
+        await action(host, "stop").dispatchEvent("keydown", { key: "Escape", isComposing: true, bubbles: true });
+        assert.ok(await toolbar.isVisible(), "composing Escape");
         await page.keyboard.press("Tab");
-        await focused(action(host, "cancel"));
+        await focused(host.locator(".after-toolbar"));
+        await host.locator(".after-toolbar").evaluate(el => el.remove());
+        await action(host, "cancel").focus();
         await page.keyboard.press("Space");
         await focused(field(host));
         await clean();
@@ -402,7 +1218,9 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         await focused(action(host, "stop"));
         await page.keyboard.press("Space");
         await focused(action(host, "again"));
-        await page.keyboard.press("Tab");
+        await controls(host, "discard", "again");
+        assert.equal(await action(host, "again").textContent(), "Redo");
+        await page.keyboard.press("Home");
         await focused(action(host, "discard"));
         await page.keyboard.press("Enter");
         await focused(field(host));
@@ -443,6 +1261,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await expectText(composer, durable);
       await openNotes();
       await reviewSize(notes, "é".repeat(131072), /local backup storage/);
+      assert.equal(await action(notes, "accept").textContent(), "Add to note");
       await click(notes, "discard");
       await reviewSize(notes, "é".repeat(524289), /save limit/);
       await click(notes, "accept");
@@ -577,6 +1396,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await click(host, "stop");
       await clean();
       assert.equal(await page.evaluate(() => voice.concurrent), 1);
+      assert.ok(await action(host, "badge").isVisible());
+      assert.equal(await action(host, "badge").textContent(), "LIVE");
       assert.equal(await action(host, "mic").getAttribute("title"), "Dictate (Live)");
       assert.equal(await action(host, "mic").getAttribute("aria-label"), "Dictate (Live)");
       await start(host);
@@ -612,7 +1433,9 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await start(composer);
     await page.evaluate(() => voice.track.dispatchEvent(new Event("ended")));
     await clean();
+    await action(composer, "accept").waitFor();
     assert.match(await action(composer, "status").textContent(), /disconnected/);
+    await click(composer, "discard");
     await page.evaluate(() => { voice.denied = true; });
     await click(composer, "mic");
     await action(composer, "dismiss").waitFor();
@@ -657,6 +1480,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await click(composer, "stop");
     await expectText(composer, "manual retry refreshed");
     assert.equal((await snapshot()).counters.csrf, before + 1);
+    assert.deepEqual(await page.evaluate(() => voice.policies.slice(-2)), ["local", "local"]);
 
     const hide = () => page.evaluate(() => {
       Object.defineProperty(document, "hidden", { configurable: true, value: true });
@@ -668,10 +1492,10 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await clean();
     await late(composer, hide);
     await start(composer);
-    await composer.locator(".attachment-page__composer-close").click();
+    await page.getByRole("button", { name: "Hide composer", exact: true }).first().click();
     await clean();
     await page.getByRole("button", { name: "Open composer" }).first().click();
-    await late(composer, () => composer.locator(".attachment-page__composer-close").click());
+    await late(composer, () => page.getByRole("button", { name: "Hide composer", exact: true }).first().click());
     await page.getByRole("button", { name: "Open composer" }).first().click();
     await late(composer, async () => {
       await page.locator(".persea-unified-tag").click();
@@ -717,10 +1541,20 @@ async function main() {
         }
         continue;
       }
+      await scenario(browser, engine, speech, "phone-geometry");
+      await scenario(browser, engine, speech, "geometry");
       await scenario(browser, engine);
       await scenario(browser, engine, { ...speech, remote: true });
       await scenario(browser, engine, speech, "touch");
+      for (const mode of ["more", "fallback", "queue"]) await scenario(browser, engine, speech, mode);
+      await scenario(browser, engine, speech, "double");
+      await scenario(browser, engine, speech, "guard");
       await scenario(browser, engine, speech, "workspace");
+      await scenario(browser, engine, { ...speech, remote: true }, "details");
+      await scenario(browser, engine, speech, "resilience");
+      await scenario(browser, engine, speech, "policy");
+      for (const mode of ["policy-offline", "404", "405"]) await scenario(browser, engine, speech, mode);
+      await scenario(browser, engine, speech, "images");
       await scenario(browser, engine, speech, "ownership");
       await scenario(browser, engine, speech, "mobile");
       await scenario(browser, engine, speech, "phone");

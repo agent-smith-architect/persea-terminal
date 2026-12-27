@@ -245,6 +245,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   onSessionCommitted?(session: DashboardSession): void;
   claimFocusOnCommit?: CommitFocusPolicy;
   isDesignatedPane?: () => boolean;
+  designatePane?: () => void;
   watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
   siblingLiveScopes?: () => ReadonlySet<string>;
   focusSibling?: (session: DashboardSession) => void;
@@ -332,6 +333,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   onSessionCommitted?(session: DashboardSession): void;
   claimFocusOnCommit?: CommitFocusPolicy;
   isDesignatedPane?: () => boolean;
+  designatePane?: () => void;
   // The ONE document-global snippets/clips service (clipboard). The controller
   // owns the pane, so it is the only thing that hands the service to a page:
   // a snippet action taken in this pane's sheet reaches THIS pane's terminal
@@ -464,6 +466,7 @@ export class UnifiedPaneController {
       ...(options.onIdentityReplaced ? { onIdentityReplaced: options.onIdentityReplaced } : {}),
       ...(options.onSessionCommitted ? { onSessionCommitted: options.onSessionCommitted } : {}),
       ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
+      ...(options.designatePane ? { designatePane: options.designatePane } : {}),
       ...(options.isDesignatedPane ? { isDesignatedPane: options.isDesignatedPane } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
       ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
@@ -639,6 +642,7 @@ export class UnifiedPaneController {
       speechToText: options.speechToText,
       canDictate: () => !this.disposed && !this.switchPending,
       isDesignatedPane: () => this.host.isDesignatedPane?.() ?? true,
+      designatePane: () => this.host.designatePane?.(),
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
       ...(options.noteRealms && options.noteRealms.length > 0 ? { noteRealms: options.noteRealms } : {}),

@@ -22,8 +22,18 @@ function needsSeparator(left: string, right: string): boolean {
   return !unspaced.test(left.match(/.$/u)![0]) && !unspaced.test(right.match(/^./u)![0]);
 }
 
+// Only coalesce isolated sentence endings. Runs, mixed punctuation and
+// decimal points carry their own meaning on either side of the edit.
+function duplicateEnding(left: string, right: string): boolean {
+  const mark = right[0];
+  return !!mark && ".?!。！？".includes(mark) && left.endsWith(mark)
+    && !/[.?!。！？…,;:，；：]/.test(left.at(-2) ?? "")
+    && !/[.?!。！？…,;:，；：]/.test(right[1] ?? "")
+    && !(mark === "." && /\d/.test(right[1] ?? ""));
+}
+
 export function planDictationInsertion(existing: string, start: number, end: number, transcript: string) {
-  const text = normalizeComposedText(transcript).trim();
+  let text = normalizeComposedText(transcript).trim();
   if (!text || start < 0 || end < start || end > existing.length) return;
   const left = existing.slice(0, start);
   const right = existing.slice(end);
@@ -32,7 +42,13 @@ export function planDictationInsertion(existing: string, start: number, end: num
   if (["**", "__", "~~", "*", "_", "`"].some(mark => left.endsWith(mark) && right.startsWith(mark))) {
     return { replacement: text, next: left + text + right, caret: start + text.length };
   }
+  if (duplicateEnding(left, text)) text = text.slice(1);
+  // The exclamation mark belongs to the image, including on the next
+  // phrase. Keep the caret before the separating space.
+  const image = right.startsWith("![");
+  const reuse = !image && duplicateEnding(text, right);
+  if (reuse) text = text.slice(0, -1);
   const phrase = (needsSeparator(left, text) ? " " : "") + text;
-  const replacement = phrase + (needsSeparator(text, right) ? " " : "");
-  return { replacement, next: left + replacement + right, caret: start + phrase.length };
+  const replacement = phrase + (image || needsSeparator(text, right) ? " " : "");
+  return { replacement, next: left + replacement + right, caret: start + phrase.length + (reuse ? 1 : 0) };
 }

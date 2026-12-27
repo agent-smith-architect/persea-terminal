@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"persea-terminal/internal/config"
@@ -31,8 +32,35 @@ func speechTestServer(t *testing.T, stt *config.SpeechToText) *Server {
 func testSpeechConfig() *config.SpeechToText {
 	return &config.SpeechToText{Enabled: true, Provider: "openai", UnixSocket: "/run/private.sock", SocketGroup: "private", Path: "/v1/audio/transcriptions", Prompt: "hidden", MaxBytes: 64, MaxDurationSeconds: 300}
 }
+
+func remoteSpeechConfig(t *testing.T) *config.SpeechToText {
+	return &config.SpeechToText{Enabled: true, Provider: "openai", EndpointURL: "https://voice.example.org", Path: "/custom", AllowRemote: true, BearerTokenFile: writeTestToken(t), MaxBytes: 64, MaxDurationSeconds: 300}
+}
+
+func speechRequest(t *testing.T, s *Server, media string, body io.Reader, mutate func(*http.Request)) *httptest.ResponseRecorder {
+	t.Helper()
+	return ergoRequest(t, s, "POST", speechRoute, media, body, func(r *http.Request) {
+		policy := "local"
+		if s.cfg.SpeechToText.AllowRemote {
+			policy = "remote"
+		}
+		r.Header.Set("X-Persea-Speech-Policy", policy)
+		if mutate != nil {
+			mutate(r)
+		}
+	})
+}
+
+func assertSpeechFailure(t *testing.T, rr *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	assertBoundedRefusal(t, code, rr, status, "OggS")
+	if rr.Header().Get("Content-Type") != "application/json" || strings.TrimSpace(rr.Body.String()) != `{"code":"`+code+`"}` {
+		t.Errorf("want JSON error %q, got %q %q", code, rr.Header().Get("Content-Type"), rr.Body.String())
+	}
+}
+
 func TestTranscriptionCapabilities(t *testing.T) {
-	for _, stt := range []*config.SpeechToText{nil, testSpeechConfig(), {Enabled: true, Provider: "openai", EndpointURL: "https://voice.example.org", Path: "/custom", AllowRemote: true, BearerTokenFile: writeTestToken(t), MaxBytes: 64, MaxDurationSeconds: 300}} {
+	for _, stt := range []*config.SpeechToText{nil, testSpeechConfig(), remoteSpeechConfig(t)} {
 		s := speechTestServer(t, stt)
 		get := func(path string) *httptest.ResponseRecorder { return ergoRequest(t, s, "GET", path, "", nil, nil) }
 		api := get("/api/capabilities")
@@ -129,6 +157,55 @@ func (f transcribeFunc) Transcribe(ctx context.Context, c AudioClip) (Transcript
 	return f(ctx, c)
 }
 
+func TestTranscriptionSpeechPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		policy, stale string
+		cfg           *config.SpeechToText
+	}{
+		{"local", "remote", testSpeechConfig()},
+		{"remote", "local", remoteSpeechConfig(t)},
+	} {
+		t.Run(tc.policy, func(t *testing.T) {
+			s := speechTestServer(t, tc.cfg)
+			s.transcriptionLimiter.now = func() time.Time { return time.Unix(5, 0) }
+			calls := 0
+			s.transcriber = transcribeFunc(func(context.Context, AudioClip) (Transcript, error) {
+				calls++
+				return Transcript{"ok"}, nil
+			})
+			for name, values := range map[string][]string{
+				"missing": nil, "empty": {""}, "duplicate": {tc.policy, tc.policy},
+				"conflicting": {tc.policy, tc.stale}, "joined": {tc.policy + ", " + tc.stale},
+				"invalid": {"unknown"}, "case": {strings.ToUpper(tc.policy)}, "space": {tc.policy + " "},
+				"mismatch": {tc.stale},
+			} {
+				t.Run(name, func(t *testing.T) {
+					body := strings.NewReader("OggS")
+					rr := ergoRequest(t, s, "POST", speechRoute, "audio/ogg", body, func(r *http.Request) {
+						for _, value := range values {
+							r.Header.Add("X-Persea-Speech-Policy", value)
+						}
+					})
+					if body.Len() != len("OggS") || calls != 0 {
+						t.Errorf("policy refusal read audio or reached the provider (%d calls)", calls)
+					}
+					assertSpeechFailure(t, rr, 409, "speech_policy_changed")
+				})
+			}
+			// With the clock frozen, the entire initial burst must still be available.
+			for range 4 {
+				rr := speechRequest(t, s, "audio/ogg", strings.NewReader("OggS"), nil)
+				if rr.Code != 200 {
+					t.Fatalf("matching policy refused with %d", rr.Code)
+				}
+			}
+			if calls != 4 {
+				t.Errorf("got %d provider calls, want 4", calls)
+			}
+		})
+	}
+}
+
 func TestTranscriptionAudio(t *testing.T) {
 	s := speechTestServer(t, testSpeechConfig())
 	var sent AudioClip
@@ -162,7 +239,7 @@ func TestTranscriptionAudio(t *testing.T) {
 	} {
 		sent = AudioClip{}
 		s.transcriptionLimiter.at = time.Time{}
-		rr := ergoRequest(t, s, "POST", speechRoute, tc.media, strings.NewReader(tc.data), tc.mutate)
+		rr := speechRequest(t, s, tc.media, strings.NewReader(tc.data), tc.mutate)
 		if rr.Code != tc.status || rr.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("%s %d expected %d", tc.media, rr.Code, tc.status)
 		}
@@ -188,7 +265,7 @@ func TestTranscriptionAdmission(t *testing.T) {
 		return Transcript{}, nil
 	})
 	post := func() *httptest.ResponseRecorder {
-		return ergoRequest(t, s, "POST", speechRoute, "audio/ogg", strings.NewReader("OggS"), nil)
+		return speechRequest(t, s, "audio/ogg", strings.NewReader("OggS"), nil)
 	}
 	done := make(chan int, 2)
 	for range 2 {
@@ -275,6 +352,7 @@ func TestTranscriptionDeadlineAndCancellation(t *testing.T) {
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			req.Header.Set("Cookie", csrfCookie+"="+ergoCSRF)
 			req.Header.Set("X-Persea-CSRF", ergoCSRF)
+			req.Header.Set("X-Persea-Speech-Policy", "local")
 			req.Header.Set("Content-Type", "audio/ogg")
 			done := make(chan int, 1)
 			go func() {
@@ -333,6 +411,7 @@ func TestTranscriptionDeadlineValues(t *testing.T) {
 		return Transcript{}, context.DeadlineExceeded
 	})
 	r := httptest.NewRequest("POST", speechRoute, strings.NewReader("OggS"))
+	r.Header.Set("X-Persea-Speech-Policy", "local")
 	r.Header.Set("Content-Type", "audio/ogg")
 	id := ingressIdentity{uid: s.cfg.Ingress.PeerUID, operator: s.cfg.Ingress.OperatorLogin, origin: externalOrigin(s.cfg.Ingress)}
 	r = r.WithContext(context.WithValue(r.Context(), ingressKey{}, id))
@@ -340,7 +419,7 @@ func TestTranscriptionDeadlineValues(t *testing.T) {
 	before := time.Now()
 	s.transcribeAudio(w, r)
 	after := time.Now()
-	for span, at := range map[time.Duration]time.Time{30 * time.Second: w.read, 235 * time.Second: w.write, 200 * time.Second: deadline} {
+	for span, at := range map[time.Duration]time.Time{75 * time.Second: w.read, 280 * time.Second: w.write, 200 * time.Second: deadline} {
 		if at.Before(before.Add(span)) || at.After(after.Add(span)) {
 			t.Errorf("incorrect deadline for %s", span)
 		}
@@ -351,12 +430,92 @@ func TestTranscriptionDeadlineValues(t *testing.T) {
 	}
 }
 
-type truncatedClip struct{}
+type truncatedClip struct{ cancel context.CancelFunc }
 
-func (truncatedClip) Read(p []byte) (int, error) { return copy(p, "OggS"), io.ErrUnexpectedEOF }
+func (c truncatedClip) Read(p []byte) (int, error) {
+	// net/http cancels the request context on a socket read error, even
+	// when the client only closed its write side and can read the reply.
+	c.cancel()
+	return copy(p, "OggS"), io.ErrUnexpectedEOF
+}
 
-func TestTranscriptionTruncatedChunk(t *testing.T) {
+func TestTranscriptionUploadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   io.Reader
+		length int64
+		status int
+		code   string
+	}{
+		{"truncated chunk", io.MultiReader(strings.NewReader("OggS"), iotest.ErrReader(io.ErrUnexpectedEOF)), -1, 400, "audio_upload_incomplete"},
+		{"before first byte", iotest.ErrReader(io.ErrUnexpectedEOF), -1, 400, "audio_upload_incomplete"},
+		{"midstream", io.MultiReader(strings.NewReader("OggS"), iotest.ErrReader(io.ErrClosedPipe)), -1, 400, "audio_upload_incomplete"},
+		{"short", strings.NewReader("OggS"), 8, 400, "audio_upload_incomplete"},
+		{"missing bytes", strings.NewReader(""), 8, 400, "audio_upload_incomplete"},
+		{"empty chunked", strings.NewReader(""), -1, 400, "invalid_audio_request"},
+		{"empty declared", strings.NewReader(""), 0, 400, "invalid_audio_request"},
+		{"invalid length", strings.NewReader("OggS"), -2, 400, "invalid_audio_request"},
+		{"oversize", strings.NewReader(strings.Repeat("x", 65)), -1, 413, "audio_too_large"},
+		{"timeout", io.MultiReader(strings.NewReader("OggS"), iotest.ErrReader(os.ErrDeadlineExceeded)), 8, 408, "audio_upload_timeout"},
+		{"deadline", iotest.ErrReader(context.DeadlineExceeded), -1, 408, "audio_upload_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := speechTestServer(t, testSpeechConfig())
+			s.transcriber = transcribeFunc(func(context.Context, AudioClip) (Transcript, error) {
+				t.Fatal("failed upload reached provider")
+				return Transcript{}, nil
+			})
+			rr := speechRequest(t, s, "audio/ogg", tc.body, func(r *http.Request) {
+				r.ContentLength = tc.length
+			})
+			assertSpeechFailure(t, rr, tc.status, tc.code)
+			if len(s.transcriptionSlots) != 0 || s.uploadInFlightCount != 0 || s.uploadInFlightBytes != 0 {
+				t.Error("upload admission was not released")
+			}
+		})
+	}
+}
+
+func TestTranscriptionInvalidDeclarations(t *testing.T) {
 	s := speechTestServer(t, testSpeechConfig())
-	rr := ergoRequest(t, s, "POST", speechRoute, "audio/ogg", truncatedClip{}, nil)
-	assertBoundedRefusal(t, "truncated", rr, 400, "OggS")
+	s.transcriber = transcribeFunc(func(context.Context, AudioClip) (Transcript, error) {
+		t.Error("malformed request reached provider")
+		return Transcript{}, nil
+	})
+	for _, tc := range []struct{ header, value string }{
+		{"Content-Type", ""},
+		{"Content-Type", "bad type"},
+		{"Content-Length", "-1"},
+		{"Content-Length", "bad"},
+	} {
+		rr := speechRequest(t, s, "audio/ogg", strings.NewReader("OggS"), func(r *http.Request) {
+			r.Header.Set(tc.header, tc.value)
+		})
+		assertSpeechFailure(t, rr, 400, "invalid_audio_request")
+	}
+}
+
+func TestTranscriptionCanceledUpload(t *testing.T) {
+	s := speechTestServer(t, testSpeechConfig())
+	s.transcriber = transcribeFunc(func(context.Context, AudioClip) (Transcript, error) {
+		t.Error("canceled upload reached provider")
+		return Transcript{}, nil
+	})
+	speechRequest(t, s, "audio/ogg", strings.NewReader("OggS"), func(r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		*r = *r.WithContext(ctx)
+		cancel()
+	})
+	rr := speechRequest(t, s, "audio/ogg", nil, func(r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		*r = *r.WithContext(ctx)
+		r.Body = io.NopCloser(truncatedClip{cancel})
+		r.ContentLength = 8
+	})
+	assertSpeechFailure(t, rr, 400, "audio_upload_incomplete")
+	shutdown, stop := context.WithCancel(t.Context())
+	s.transcriptionShutdown = shutdown
+	stop()
+	rr = speechRequest(t, s, "audio/ogg", strings.NewReader("OggS"), nil)
+	assertSpeechFailure(t, rr, 503, "transcription_unavailable")
 }
