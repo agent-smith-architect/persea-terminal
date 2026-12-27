@@ -237,6 +237,16 @@ persea_load_manifest_records() {
   PERSEA_RELEASE_UNITS=("${PERSEA_UNITS[@]}" "$PERSEA_SIDECAR_UNIT")
 }
 
+persea_verify_speech() {
+  # Read only the manifest whose digest the selected renderer validated.
+  # Rollback selects the target release before reaching this point.
+  if [[ $PERSEA_HERMETIC == 1 ]]; then
+    persea_require_hermetic_mocks getent systemd-analyze
+    if [[ ${1:-} == active ]]; then persea_require_hermetic_mocks persea-sandbox-metadata; fi
+  fi
+  python3 "$SCRIPT_DIR/speech-to-text.py" "$PERSEA_HOST_MANIFEST_PATH" "$PERSEA_HOST_MANIFEST_SHA256" "$PERSEA_ROOT_PREFIX" "$@"
+}
+
 persea_verify_host_accounts() {
   local group_row group_gid user actual_uid expected_uid index
   group_row=$(getent group "$PERSEA_GROUP" || true)

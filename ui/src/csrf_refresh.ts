@@ -87,6 +87,16 @@ export async function refreshCSRFToken(
   cookieReader: () => string = defaultCookieReader,
 ): Promise<string> {
   try { return parseCSRFCookie(cookieReader()); } catch { /* absent or expired: mint one */ }
+  return mintCSRFToken(signal, fetcher, cookieReader);
+}
+
+// A 403 can reject a syntactically valid cookie. Skip the cookie fast
+// path but share the same in-flight mint with all other callers.
+export async function mintCSRFToken(
+  signal?: AbortSignal,
+  fetcher: CSRFFetch = boundedFetch,
+  cookieReader: () => string = defaultCookieReader,
+): Promise<string> {
   if (signal?.aborted) throw abortError(signal);
 
   let entry = inFlightByFetcher.get(fetcher);

@@ -3386,6 +3386,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer = new Composer({
       page: shell,
       dock: composerDock,
+      speechToText: options.capabilityMode === "control" ? options.speechToText : undefined,
+      canDictate: () => !this.closed && this.presented && (options.canDictate?.() ?? true),
+      hasControl: () => this.committed && this.controlGranted && !this.inputs.retired && this.inputs.generation === this.generation,
+      authorityGeneration: () => this.generation,
+      isDesignatedPane: options.isDesignatedPane,
       symbolicChrome: true,
       interactionGeneration: () => this.keyInteractionGeneration,
       ...(options.composerStorageScope ? { storageScope: options.composerStorageScope } : {}),
@@ -5834,7 +5839,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map(), userOrdinals: new Set() };
     this.prepared = undefined;
     this.committed = false;
-    this.controlGranted = false;
+    this.setControlGranted(false);
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -5954,7 +5959,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // The control grant. Input is sealed until CONTROL is granted and sealed
         // again if it is ever revoked to OBSERVE.
         if (this.controlGranted !== (frame.mode === "CONTROL")) this.resetKeyInteractionAuthorityForLifecycle();
-        this.controlGranted = frame.mode === "CONTROL";
+        this.setControlGranted(frame.mode === "CONTROL");
         if (!this.controlGranted) this.pendingProtocolReplies.length = 0;
         const firstMode = !this.modeReceived;
         if (firstMode) {
@@ -6101,7 +6106,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
     this.resumeInFlightQueue.length = 0;
-    this.controlGranted = false;
+    this.setControlGranted(false);
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
     this.settleVerticalFitSeal();
@@ -6452,6 +6457,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const inputs = this.inputs;
     if (inputs.retired) return;
     inputs.retired = true;
+    this.composer?.syncDictationControl?.();
     inputs.settled = inputs.sent;
     const waiting = [...inputs.waiting.values()];
     let unansweredUserOutsideComposer = 0;
@@ -6926,7 +6932,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.rescope(value.composerStorageScope, value.stageImage, this.fontScope());
     this.prepared = undefined;
     this.committed = false;
-    this.controlGranted = false;
+    this.setControlGranted(false);
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -7258,7 +7264,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	}
     this.prepared = frame;
     this.committed = false;
-    this.controlGranted = false;
+    this.setControlGranted(false);
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -8587,7 +8593,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	    // geometry interval.
 		this.settlePendingRefit(attempt.operation);
 	    this.committed = false;
-	    this.controlGranted = false;
+	    this.setControlGranted(false);
 	  } else if (result.disposition === "uncertain") {
 	    // Keep input sealed while the outcome is unknown, with a bounded
 	    // deadline so typing can never stay permanently disabled if the HTTP
@@ -8604,7 +8610,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	      if (this.generation !== preGen) return;
 	      const settled = this.settlePendingRefit(opId, true);
 	      this.committed = false;
-	      this.controlGranted = false;
+	      this.setControlGranted(false);
 	      this.updateGeometryControl();
 	      if (settled && settled.droppedBytes > 0) {
 	        this.showStickyNotice(`${settled.droppedBytes} input bytes were not sent while verifying width refit — reconnecting`);
@@ -9481,6 +9487,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const restored = this.parkedAnchor;
       this.syncNativeScroll(restored.following, restored);
     }
+  }
+
+  private setControlGranted(granted: boolean): void {
+    this.controlGranted = granted;
+    this.composer?.syncDictationControl?.();
+  }
+
+  cancelDictation(): void {
+    this.composer?.cancelDictation();
   }
 
   // Suspends DOM/layout/rAF projection and auto-claim eligibility while a pane

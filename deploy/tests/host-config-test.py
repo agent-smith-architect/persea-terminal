@@ -5,11 +5,15 @@ import copy
 import hashlib
 import json
 import os
+import runpy
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 DEPLOY = Path(__file__).resolve().parents[1]
@@ -89,6 +93,109 @@ class HostConfigTest(unittest.TestCase):
         value = fixture()
         mutate(value)
         self.run_helper("validate", self.write(value), success=False)
+
+    def test_speech_socket_access(self) -> None:
+        # Use real inode modes and a synthetic service identity distinct from
+        # the test runner. No privileged account or group changes are needed.
+        preflight = runpy.run_path(str(DEPLOY / "speech-to-text.py"))["preflight"]
+        self.root.chmod(0o755)
+        gateway = self.root / "gateway"
+        gateway.mkdir()
+        address = gateway / "api.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(address))
+            gateway_gid = gateway.stat().st_gid
+            front = fixture()["front"]
+            front.update(uid=os.getuid() + 1, gid=gateway_gid + 1)
+            cfg = {"enabled": True, "provider": "openai", "unix_socket": "/gateway/api.sock"}
+            front["speech_to_text"] = cfg
+
+            def check(error=None, *, extra_groups=()):
+                with mock.patch("subprocess.check_output", return_value="systemd 249"), \
+                        mock.patch("subprocess.run", return_value=mock.Mock(stdout=f"fixture-voice:x:{gateway_gid}:")), \
+                        mock.patch("os.getgrouplist", return_value=[front["gid"], *extra_groups]):
+                    if error:
+                        with self.assertRaisesRegex(SystemExit, error):
+                            preflight(self.root, front)
+                    else:
+                        preflight(self.root, front)
+
+            gateway.chmod(0o750)
+            address.chmod(0o660)
+            with self.subTest("unrelated group"):
+                check("cannot traverse")
+            with self.subTest("existing supplementary group"):
+                check(extra_groups=[gateway_gid])
+            if gateway_gid != 0:
+                cfg["socket_group"] = "fixture-voice"
+            else:
+                front["gid"] = gateway_gid
+            with self.subTest("matching group"):
+                check()
+            gateway.chmod(0o700)
+            with self.subTest("owner-only directory"):
+                check("cannot traverse")
+            gateway.chmod(0o750)
+            address.chmod(0o640)
+            with self.subTest("read-only group"):
+                check("cannot write")
+            address.unlink()
+            with self.subTest("offline"):
+                check()
+            gateway.chmod(0o700)
+            with self.subTest("offline with inaccessible directory"):
+                check("cannot traverse")
+
+            # A named user takes precedence over group permissions, subject
+            # to the ACL mask. The mode alone cannot distinguish these cases.
+            with mock.patch("os.getxattr") as read_acl:
+                gateway.chmod(0o750)
+                cfg.pop("socket_group", None)
+                front["gid"] = gateway_gid + 1
+                for permission in (1, 0):
+                    acl = [(1, 7, 0xffffffff), (2, permission, front["uid"]),
+                           (4, 5, 0xffffffff), (16, 5, 0xffffffff), (32, 0, 0xffffffff)]
+                    read_acl.return_value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in acl)
+                    with self.subTest(named_acl=permission):
+                        check(None if permission else "cannot traverse", extra_groups=() if permission else (gateway_gid,))
+
+    def test_speech_to_text(self) -> None:
+        cases = json.loads((DEPLOY.parent / "internal/config/testdata/speech_to_text.json").read_text())
+        base = {"enabled": True, "provider": "openai"}
+        for bad in cases["invalid"] + [
+            {"unix_socket": "/run/persea-terminal-desk-a7/broker.sock"},
+            {"unix_socket": "/run/a", "bearer_token_credential": "speech_to_text_token"},
+        ]:
+            with self.subTest(bad=bad):
+                self.assert_invalid(lambda m: m["front"].update(speech_to_text=base | bad))
+        for index, valid in enumerate([None] + cases["valid"]):
+            manifest = fixture()
+            if valid:
+                manifest["front"]["speech_to_text"] = base | valid
+            out = self.root / str(index)
+            self.run_helper("render", self.write(manifest), out)
+            actual = json.loads((out / "config/front.json").read_text()).get("speech_to_text")
+            unix = ["RestrictAddressFamilies=AF_UNIX", "IPAddressDeny=any"]
+            expected = unix.copy()
+            if valid:
+                cfg = {"path": "/v1/audio/transcriptions", "max_bytes": 8388608, "max_duration_seconds": 300} | base | valid
+                if "endpoint_url" in valid:
+                    expected = ["RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"]
+                    expected += ["SocketBindDeny=any"] if valid.get("allow_remote") else ["IPAddressDeny=any", "IPAddressAllow=localhost"]
+                if "socket_group" in valid:
+                    expected.append("SupplementaryGroups=" + valid["socket_group"])
+                if "bearer_token_file" in valid:
+                    expected.append("LoadCredential=speech_to_text_token:" + cfg.pop("bearer_token_file"))
+                    cfg["bearer_token_credential"] = "speech_to_text_token"
+                self.assertEqual(actual, cfg)
+            else:
+                self.assertIsNone(actual)
+            for unit in (out / "units").glob("*.service"):
+                if "tailscaled" in unit.name:
+                    continue
+                lines = [line for line in unit.read_text().splitlines() if line.startswith(
+                    ("RestrictAddressFamilies=", "IPAddress", "SocketBind", "SupplementaryGroups=", "LoadCredential"))]
+                self.assertCountEqual(lines, expected if "front" in unit.name else unix)
 
     def test_render_is_complete_deterministic_and_host_bound(self) -> None:
         manifest = self.write(fixture())

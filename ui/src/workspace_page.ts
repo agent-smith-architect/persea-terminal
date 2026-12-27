@@ -1127,6 +1127,7 @@ export class WorkspacePage {
   private presentationTimer?: number;
   private presentationHooksInstalled = false;
   private readonly preferences: OperatorPreferencesService;
+  private speechToText?: import("./capabilities").SpeechCapability;
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private reviewRealms: readonly string[] = Object.freeze([]);
@@ -1252,6 +1253,7 @@ export class WorkspacePage {
     this.stopWatchingPreferences = this.preferences.watchExternalChanges({ refetchOnForeground: true });
     this.disposeTap = installTapFeedback(document);
     const caps = readDocumentCapabilities(options.win.document);
+    this.speechToText = caps.speechToText;
     this.filePreviewUrl = caps.filePreviewUrl;
     this.fileBrowserRealms = caps.fileBrowserRealms;
     this.reviewRealms = caps.reviewRealms;
@@ -5834,6 +5836,7 @@ export class WorkspacePage {
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
+      speechToText: this.speechToText,
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
       ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
       paneRealm: session.realm,
@@ -6254,7 +6257,10 @@ export class WorkspacePage {
   private applyFocusMarks(): void {
     for (const pane of this.panes.values()) {
       if (pane.cell.key === this.designated) pane.cell.element.dataset.wsDesignated = "true";
-      else delete pane.cell.element.dataset.wsDesignated;
+      else {
+        pane.controller?.cancelDictation?.();
+        delete pane.cell.element.dataset.wsDesignated;
+      }
     }
     this.applyAgentPreviewMark();
   }
@@ -8487,6 +8493,7 @@ export class WorkspacePage {
           });
         },
         getPromotedFontContext: (split) => (split ? this.currentFontScopeContext() : undefined),
+        speechToText: this.speechToText,
         ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
         ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
@@ -8832,6 +8839,7 @@ export class WorkspacePage {
     if (this.torndown || this.noteRealms.length === 0) return undefined;
     if (!this.notesDrawer) {
       this.notesDrawer = new NotesDrawer({
+        speechToText: this.speechToText,
         realms: this.noteRealms,
         imageMaxBytes: this.noteImageMaxBytes,
         win: this.win,

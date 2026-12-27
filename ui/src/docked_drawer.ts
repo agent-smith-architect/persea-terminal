@@ -1,4 +1,7 @@
 import "./docked_drawer.css";
+import { coordinatorFor } from "./dictation_controller";
+import { FULL_SCREEN_DRAWER } from "./docked_drawer_layout";
+export { FULL_SCREEN_DRAWER };
 
 export type DrawerSide = "left" | "right";
 export const DRAWER_WIDTH_PRESETS = Object.freeze([45, 50, 70] as const);
@@ -305,6 +308,7 @@ export class DockedDrawer {
       this.element.hidden = false;
     }
     if (!wasOpen) {
+      if (this.win.matchMedia?.(FULL_SCREEN_DRAWER).matches) coordinatorFor(this.win.document).cancel();
       this.options.onOpenChange?.(true);
     }
     return true;

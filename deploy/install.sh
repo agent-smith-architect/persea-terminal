@@ -46,6 +46,7 @@ fi
 [[ -z $clean ]] || persea_die 'source worktree is dirty or uncommitted'
 
 persea_verify_host_accounts
+persea_verify_speech preflight
 build_gid=$(id -g "$PERSEA_FRONT_USER")
 
 validate_build_tool() {

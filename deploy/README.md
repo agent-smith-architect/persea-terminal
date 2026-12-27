@@ -217,6 +217,78 @@ expose it to trusted local host accounts over an `AF_UNIX` socket with
 `/var/lib/persea-terminal-agent` to the front unit's `ReadWritePaths`. See
 [Agent API and CLI](../docs/agent-api.md) for details.
 
+### Optional speech-to-text dictation
+
+Omit `front.speech_to_text` to disable dictation. The default example leaves
+the microphone disabled, omits the capability and exposes no transcription
+route. [host.stt.example.json](host.stt.example.json) shows a complete example
+for an OpenAI-compatible gateway on a local Unix socket. Replace the synthetic
+host identities, group and token source before use. The gateway runs separately.
+
+The block requires `"enabled": true`, `"provider": "openai"` and exactly one
+transport. Paths and origins are separate. The optional HTTP `path` defaults to
+`/v1/audio/transcriptions`. Use a clean absolute path with no URL escapes,
+query, fragment or credentials. The origin has no trailing slash.
+
+| Transport | Manifest settings | Front service network policy |
+|---|---|---|
+| Disabled or Unix | Omit the block or set `unix_socket`, optionally with `socket_group` | `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any` |
+| Loopback | Set `endpoint_url` to `http://127.0.0.1:8190`, `http://[::1]:8190` or equivalent HTTPS, with an explicit port. Hostnames are refused. | `AF_UNIX AF_INET AF_INET6`, `IPAddressDeny=any`, `IPAddressAllow=localhost` |
+| Remote | Set an HTTPS origin such as `https://speech.example.org`, `allow_remote: true` and `bearer_token_file` | `AF_UNIX AF_INET AF_INET6`, `SocketBindDeny=any` |
+
+**Remote transcription sends audio off the host.** Opting in removes
+`IPAddressDeny=any` from the entire front service. Go enforces the HTTPS
+destination on the transcription client. It validates every DNS answer before
+dialing a numeric address, refuses private and special-purpose networks, and
+verifies TLS against the original host. It follows no redirects and uses no
+ambient HTTP proxies or cookies. This is an application-level restriction.
+There is no custom host egress firewall requirement. The front continues to
+listen only on Unix sockets. The remote profile also denies explicit IP binds
+through [systemd socket bind restrictions](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html).
+Every broker retains its Unix-only sandbox.
+
+Set `bearer_token_file` to an absolute path on the host. It is optional for
+local providers that accept unauthenticated requests. The example local gateway
+requires a token. Use a single ordinary file with mode 0400 or 0600, no symlinks
+or hardlinks, and parent directories owned by root or the file owner without
+group or world write access. The file contains just the Bearer token, at most
+8 KiB including an optional final LF. Never put the token in the manifest.
+The installer checks the source, and systemd supplies it with
+`LoadCredential=speech_to_text_token:<source>`. Generated `front.json` contains
+only `bearer_token_credential: "speech_to_text_token"` for authentication.
+Direct development configurations may use `bearer_token_file` instead.
+Restart the front service after rotating the source. Keep credentials and
+groups referenced by retained releases available for rollback.
+
+For Unix transport use a private socket directory and ensure the service can
+traverse every parent directory and write to the socket. An optional non-root
+`socket_group` becomes a supplementary group. Install and rollback check the
+group, credential source and access to the socket before changing services.
+An offline gateway is allowed. Existing directories must still be traversable.
+Active verification uses `busctl` to check the effective systemd properties,
+rejects unit overrides and verifies process group membership. Token loading
+requires systemd 247 or newer. The remote profile requires systemd 249 or newer.
+Offline security scoring runs when supported by `systemd-analyze`.
+Rollback restores the target's transport, including microphone denial and
+removal of the credential directive for disabled targets.
+
+The optional `model`, `language` and `prompt` fields are forwarded only when
+present. Omit `language` and `prompt` for strict gateways that require automatic
+language detection and reject prompts. Prompts are limited to
+4,096 UTF-8 bytes and appear in readable release snapshots. Keep secrets
+and terminal context out of prompts. The optional `max_bytes` defaults to
+8,388,608 (range 1–26,214,400) and `max_duration_seconds` defaults to 300
+(range 1–1,200). Duration is a browser recording limit. The front validates
+bytes and container signatures. The provider decodes the audio and enforces
+its own duration limit. Local gateways may use temporary files during decoding.
+
+The authenticated browser API accepts one raw utterance per
+`POST /api/transcriptions` with the usual Origin and CSRF checks. It returns
+only a JSON `text` string. The front keeps uploads in memory, forwards them
+only to the configured provider and never writes transcripts to a terminal.
+Only the Dashboard, Terminal and Workspace documents allow microphone use
+by their own origin. File preview and API responses keep microphone denial.
+
 ### Build toolchain
 
 Use the latest stable Go, Node and npm releases; `go.mod` and `ui/package.json`

@@ -172,6 +172,11 @@ SH
 cat >"$MOCK_BIN/getent" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $* == 'group fixture-voice' ]]; then
+  [[ ${FAKE_MISSING_SPEECH_GROUP:-0} == 0 ]] || exit 2
+  printf 'fixture-voice:x:42004:\n'
+  exit
+fi
 if [[ ${1:-} == group && ${2:-} == "$PT_FIXTURE_GROUP" ]]; then
   printf '%s:x:%s:%s,%s\n' "$PT_FIXTURE_GROUP" "${PT_GROUP_GID_OVERRIDE:-$PT_FIXTURE_GROUP_GID}" "$PT_FIXTURE_FRONT_USER" "$PT_FIXTURE_REALM_USER"
 else
@@ -180,8 +185,35 @@ fi
 SH
 cat >"$MOCK_BIN/systemd-analyze" <<'SH'
 #!/usr/bin/env bash
+if [[ $1 == --version ]]; then echo 'systemd 255'; fi
 exit 0
 SH
+cat >"$MOCK_BIN/persea-sandbox-metadata" <<'PY'
+#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["PERSEA_DEPLOY_ROOT"])
+unit = sys.argv[1]
+lines = (root / "etc/systemd/system" / unit).read_text().splitlines()
+fields = dict(line.split("=", 1) for line in lines if "=" in line)
+props = {
+    "RestrictAddressFamilies": [True, fields["RestrictAddressFamilies"].split()],
+    "IPAddressDeny": [[2,[0]*4,0],[10,[0]*16,0]] if "IPAddressDeny" in fields else [],
+    "IPAddressAllow": [[2,[127,0,0,0],8],[10,[0]*15+[1],128]] if "IPAddressAllow" in fields else [],
+    "SocketBindDeny": [[0,0,0,0]] if "SocketBindDeny" in fields else [],
+    "SocketBindAllow": [], "DropInPaths": [], "NeedDaemonReload": False,
+    "LoadCredential": [], "LoadCredentialEncrypted": [],
+    "SupplementaryGroups": fields.get("SupplementaryGroups", "").split(),
+    "Groups": [42003,42004] if "SupplementaryGroups" in fields else [42003],
+}
+if "LoadCredential" in fields:
+    key, path = fields["LoadCredential"].split(":")
+    assert (root / "run/credentials" / unit / key).read_bytes() == (root / path.lstrip("/")).read_bytes()
+    props["LoadCredential"] = [[key, path]]
+if unit == "persea-terminal-front.service" and os.environ.get("FAKE_SANDBOX_DRIFT"):
+    props[os.environ["FAKE_SANDBOX_DRIFT"]] = []
+print(json.dumps(props))
+PY
 cat >"$MOCK_BIN/systemctl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -666,7 +698,6 @@ pass 'peer probe accepts exact zero-byte EOF/reset and rejects zero-byte-as-fail
 
 rootless_marker="$TMP/rootless-marker"
 if "$DEPLOY_DIR/install.sh" >"$rootless_marker" 2>&1; then fail 'production rootless execution was accepted'; fi
-[[ ! -e /opt/persea-terminal/current ]] || true
 pass 'production invocation refuses rootless execution before writes'
 
 expect_preflight_failure() {
@@ -1143,6 +1174,75 @@ pass 'failed activated install restores current and exact prior inactive/enabled
 env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
 env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
 pass 'explicit local activation starts all three units with exact runtime readback'
+
+speech_host="$ROOT/etc/persea-terminal/host.json"
+speech_token="$ROOT/etc/persea-terminal/speech.token"
+speech_unit="$ROOT/etc/systemd/system/persea-terminal-front.service"
+speech_env=("${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT")
+speech_targets=("$current_before")
+for profile in unix loopback remote; do
+  python3 - "$speech_host" "$profile" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+cfg = dict(enabled=True, provider="openai", bearer_token_file="/etc/persea-terminal/speech.token")
+if sys.argv[2] == "unix":
+    cfg.update(unix_socket="/run/fixture-voice/api.sock", socket_group="fixture-voice")
+elif sys.argv[2] == "loopback":
+    cfg.update(endpoint_url="http://127.0.0.1:8190")
+else:
+    cfg.update(endpoint_url="https://speech.example.org", allow_remote=True)
+manifest["front"]["speech_to_text"] = cfg
+path.write_text(json.dumps(manifest))
+PY
+  if [[ $profile == unix ]]; then
+    for reason in missing unsafe unknown-group; do
+      if env "${speech_env[@]}" FAKE_MISSING_SPEECH_GROUP=1 "$DEPLOY_DIR/install.sh" --activate-local >"$TMP/speech-failure" 2>&1; then
+        fail "speech preflight accepted $reason"
+      fi
+      case $reason in
+        missing)
+          grep -q 'missing speech credential' "$TMP/speech-failure" || fail 'missing credential witness'
+          printf 'mock-token-never-in-releases\n' >"$speech_token"
+          chmod 0644 "$speech_token" ;;
+        unsafe)
+          grep -q 'unsafe speech credential' "$TMP/speech-failure" || fail 'unsafe credential witness'
+          chmod 0600 "$speech_token" ;;
+        unknown-group) grep -q 'sandbox check failed' "$TMP/speech-failure" || fail 'unknown group witness' ;;
+      esac
+    done
+    mkdir -p "$ROOT/run/credentials/persea-terminal-front.service"
+    install -m 0400 "$speech_token" "$ROOT/run/credentials/persea-terminal-front.service/speech_to_text_token"
+  fi
+  env "${speech_env[@]}" "$DEPLOY_DIR/install.sh" --activate-local --no-prune >/dev/null
+  speech_targets+=("$(readlink "$ROOT/opt/persea-terminal/current")")
+  env "${speech_env[@]}" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
+  if grep -rFq 'mock-token-never-in-releases' "$ROOT/opt/persea-terminal/releases"; then fail 'credential leaked to release'; fi
+done
+for property in SocketBindDeny LoadCredential RestrictAddressFamilies; do
+  if env "${speech_env[@]}" "FAKE_SANDBOX_DRIFT=$property" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null 2>&1; then
+    fail "active speech policy accepted $property drift"
+  fi
+done
+cp "$speech_unit" "$TMP/speech-original"
+chmod u+w "$speech_unit"
+printf '\nLoadCredential=unexpected:/run/unexpected\n' >>"$speech_unit"
+if env "${speech_env[@]}" "$DEPLOY_DIR/verify.sh" >/dev/null 2>&1; then fail 'extra credential directive accepted'; fi
+install -m 0444 "$TMP/speech-original" "$speech_unit"
+: >"$FAKE_STATE/systemctl.log"
+chmod 0644 "$speech_token"
+if env "${speech_env[@]}" "$DEPLOY_DIR/rollback.sh" --to-release "${speech_targets[2]}" --activate-local >/dev/null 2>&1; then
+  fail 'rollback accepted an unsafe speech credential'
+fi
+! grep -q '^stop ' "$FAKE_STATE/systemctl.log" || fail 'rollback stopped services before checking credential'
+chmod 0600 "$speech_token"
+for index in 2 1 0; do
+  env "${speech_env[@]}" "$DEPLOY_DIR/rollback.sh" --to-release "${speech_targets[index]}" --activate-local --no-prune >/dev/null
+  env "${speech_env[@]}" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
+done
+! grep -q '^LoadCredential=' "$speech_unit" || fail 'disabled rollback retained credential'
+pass 'speech profiles validate source credentials, active sandbox and rollback to disabled'
 
 active_current_before=$(readlink -- "$ROOT/opt/persea-terminal/current")
 active_desk_exe_before=$(stat -Lc '%d:%i' "$FAKE_STATE/proc/1101/exe")

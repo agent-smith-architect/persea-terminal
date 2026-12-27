@@ -88,7 +88,7 @@ const CSS_OR_URL_SVG_ATTRS = new Set<string>([
 
 /**
  * Main-thread structural SVG defense-in-depth validator using `DOMParser`
- * (`image/svg+xml`, which produces an inert XML document without executing
+ * (`application/xml`, which produces a detached XML document without executing
  * scripts or fetching resources). Inspects only element names/namespaces,
  * decoded URL/CSS/handler attributes, and `<style>` text — never rejecting
  * ordinary diagram labels like `A[Metadata: v2]` or `data-label="GET data: json"`,
@@ -104,9 +104,15 @@ export function isSafeRenderedMermaidSvg(rawSvg: string, parser?: DOMParser): bo
   // Use `application/xml` rather than `image/svg+xml` so we get identical strict
   // XML+namespace+entity parsing without instantiating CSSOM `style` attributes
   // (which triggers WebKit `style-src-attr:inline` CSP reports on detached docs).
+  // Chromium applies the page's style policy even to detached SVG style
+  // elements. Rename those tags only in the validation copy. Reserve the
+  // alias so it cannot make malformed XML or a foreign tag pass validation.
+  let inertStyle = "persea-inert-style";
+  for (let suffix = 1; trimmed.includes(inertStyle); suffix++) inertStyle = "persea-inert-style-" + suffix;
+  const xml = trimmed.replace(/(<\/?(?:[\w.-]+:)?)style(?=[\s/>])/g, "$1" + inertStyle);
   let doc: Document;
   try {
-    doc = domParser.parseFromString(trimmed, "application/xml");
+    doc = domParser.parseFromString(xml, "application/xml");
   } catch {
     return false;
   }
@@ -117,7 +123,8 @@ export function isSafeRenderedMermaidSvg(rawSvg: string, parser?: DOMParser): bo
   const stack: Element[] = [root];
   while (stack.length > 0) {
     const el = stack.pop()!;
-    if (el.namespaceURI !== SVG_NS || !ALLOWED_SVG_ELEMENTS.has(el.localName)) {
+    const name = el.localName === inertStyle ? "style" : el.localName;
+    if (el.namespaceURI !== SVG_NS || !ALLOWED_SVG_ELEMENTS.has(name)) {
       return false;
     }
     for (let i = 0; i < el.attributes.length; i++) {
@@ -132,7 +139,7 @@ export function isSafeRenderedMermaidSvg(rawSvg: string, parser?: DOMParser): bo
         if (val && hasUnsafeCssUrlOrEscape(val)) return false;
       }
     }
-    if (el.localName === "style") {
+    if (name === "style") {
       const cssText = el.textContent ?? "";
       if (hasUnsafeCssUrlOrEscape(cssText)) return false;
     }

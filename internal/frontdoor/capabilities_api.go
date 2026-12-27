@@ -12,10 +12,11 @@ import (
 // capabilities so default deployments stay silent.
 
 type capabilitiesResponse struct {
-	FilePreviewURL    string   `json:"file_preview_url,omitempty"`
-	FileBrowserRealms []string `json:"file_browser_realms,omitempty"`
-	ReviewRealms      []string `json:"review_realms,omitempty"`
-	UsageGauge        bool     `json:"usage_gauge,omitempty"`
+	SpeechToText      *speechCapability `json:"speech_to_text,omitempty"`
+	FilePreviewURL    string            `json:"file_preview_url,omitempty"`
+	FileBrowserRealms []string          `json:"file_browser_realms,omitempty"`
+	ReviewRealms      []string          `json:"review_realms,omitempty"`
+	UsageGauge        bool              `json:"usage_gauge,omitempty"`
 }
 
 func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +38,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(capabilitiesResponse{
+		SpeechToText:      s.speechCapability(),
 		FilePreviewURL:    s.cfg.FilePreviewURL,
 		FileBrowserRealms: fbRealms,
 		ReviewRealms:      revRealms,

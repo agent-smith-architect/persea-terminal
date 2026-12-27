@@ -1,3 +1,4 @@
+import { DictationBar } from "./dictation_bar";
 import "./notes_drawer.css";
 import { boundedFetch } from "./bounded_fetch";
 import {
@@ -122,6 +123,7 @@ interface TabState {
 }
 
 export type NotesDrawerOptions = Readonly<{
+  speechToText?: import("./capabilities").SpeechCapability;
   realms: readonly string[];
   /** Max image upload size in bytes (0 disables image paste/attach; existing images still render in Preview). */
   imageMaxBytes?: number;
@@ -194,6 +196,8 @@ function formatRelativeTime(ms: number): string {
  * paste, and realm-checked Send to Terminal Composer.
  */
 export class NotesDrawer {
+  private readonly dictation?: DictationBar;
+  private dictationTab?: TabState;
   readonly element: HTMLElement;
 
   private readonly win: Window;
@@ -340,6 +344,7 @@ export class NotesDrawer {
       ...(options.topAnchor ? { topAnchor: options.topAnchor } : {}),
       onOpenChange: (open) => {
         if (!open) {
+          this.dictation?.reset();
           this.hydrationGen += 1;
           this.hydrating = false;
           this.closePopovers();
@@ -573,6 +578,7 @@ export class NotesDrawer {
       this.hydrationGen += 1;
       this.hydrating = false;
       this.userInteractionSeq += 1;
+      this.dictation?.reset();
       this.activeRealm = allRealmSelect.value;
       this.syncAllButtonLabel();
       this.renderAllList();
@@ -674,6 +680,25 @@ export class NotesDrawer {
     statusEl.setAttribute("aria-live", "polite");
     statusEl.textContent = "Saved";
     this.statusEl = statusEl;
+    if (options.speechToText?.enabled) {
+      this.dictation = new DictationBar(editor, options.speechToText, {
+        available: () => !this.disposed && this.drawer.isOpen && this.mode === "edit" && this.viewMode === "note"
+          && !!this.dictationTab && !this.dictationTab.locked && this.activeTab() === this.dictationTab,
+        // A scratch note acquires its permanent key on the first autosave.
+        // Object identity keeps the same editor valid across that rename.
+        scope: () => this.currentScope,
+        generation: () => this.hydrationGen,
+        fits: value => {
+          const bytes = utf8ByteLength(value);
+          if (bytes > NOTE_MAX_BYTES) return { message: "Note exceeds the 1 MiB save limit. Trim it before inserting." };
+          if (!this.fitsDraftBackup(this.dictationTab!.key, bytes)) {
+            return { message: "Note exceeds local backup storage (256 KiB). Trim it or choose Insert here to rely on server autosave.", allowOverride: true };
+          }
+        },
+      });
+      this.dictation.mic.hidden = true;
+      footer.append(this.dictation.mic);
+    }
     footer.append(pathEl, statusEl);
 
     root.append(
@@ -686,6 +711,7 @@ export class NotesDrawer {
       sendPopover,
       overflowPopover,
       body,
+      ...(this.dictation ? [this.dictation.element] : []),
       footer,
       imageInput,
     );
@@ -822,6 +848,7 @@ export class NotesDrawer {
     if (this.disposed || this.options.realms.length === 0) return false;
     const wasOpen = this.drawer.isOpen;
     if (opts?.realm && this.options.realms.includes(opts.realm)) {
+      if (opts.realm !== this.activeRealm) this.dictation?.reset();
       this.activeRealm = opts.realm;
       this.allRealmSelect.value = opts.realm;
     }
@@ -890,6 +917,7 @@ export class NotesDrawer {
   setWorkspaceScope(scope: string | undefined): void {
     const normalized = scope || "standalone";
     if (normalized === this.currentScope) return;
+    this.dictation?.reset();
     this.flushPendingDraftBackup();
     const leavingScope = this.currentScope;
     const leavingTabs = [...this.tabs];
@@ -1514,6 +1542,7 @@ export class NotesDrawer {
 
   dispose(): void {
     if (this.disposed) return;
+    this.dictation?.destroy();
     this.flushPendingDraftBackup();
     this.flushKeepaliveOnUnload();
     this.clearSaveTimers();
@@ -1826,6 +1855,7 @@ export class NotesDrawer {
   }
 
   private createNewTab(realmOverride?: string): void {
+    this.dictation?.reset();
     const realm = realmOverride
       || (this.viewMode === "library" ? this.activeRealm : this.activeTab()?.realm)
       || this.activeRealm
@@ -1892,6 +1922,7 @@ export class NotesDrawer {
   }
 
   private async selectTab(key: string): Promise<void> {
+    this.dictation?.reset();
     const interactionAtStart = ++this.userInteractionSeq;
     if (key === this.activeTabKey) {
       // Invalidate any in-flight openExistingNote / hydration so a slow GET can
@@ -1945,6 +1976,7 @@ export class NotesDrawer {
   }
 
   private async openExistingNote(realm: string, name: string): Promise<void> {
+    this.dictation?.reset();
     const interactionAtStart = ++this.userInteractionSeq;
     const key = tabKey(realm, name);
     const existing = this.tabs.find((t) => t.key === key);
@@ -2154,6 +2186,7 @@ export class NotesDrawer {
   private syncEditorReadOnly(): void {
     const tab = this.activeTab();
     this.editorEl.readOnly = Boolean(tab?.locked);
+    this.dictation?.syncAvailability();
   }
 
   private syncEditorValuePreservingCaret(nextValue: string): void {
@@ -2162,6 +2195,7 @@ export class NotesDrawer {
     const prevStart = this.editorEl.selectionStart ?? prevValue.length;
     const prevEnd = this.editorEl.selectionEnd ?? prevStart;
     const wasAtEnd = prevStart === prevEnd && prevEnd === prevValue.length;
+    this.dictation?.edited();
     this.editorEl.value = nextValue;
     if (wasAtEnd) {
       this.editorEl.selectionStart = this.editorEl.selectionEnd = nextValue.length;
@@ -2181,6 +2215,7 @@ export class NotesDrawer {
       return;
     }
     this.userInteractionSeq += 1;
+    this.dictation?.edited();
     tab.content = this.editorEl.value;
     tab.editRev += 1;
     tab.lastLocalEditAt = Math.max(tab.lastLocalEditAt, overrideEditAt ?? ++this.editClock);
@@ -3521,6 +3556,7 @@ export class NotesDrawer {
   }
 
   private async refreshActiveFromDisk(): Promise<void> {
+    this.dictation?.reset();
     const tab = this.activeTab();
     // NEVER overwrite or auto-merge an unresolved conflict or deleted-elsewhere prompt!
     if (!tab || !tab.persisted || tab.saving || tab.locked || tab.conflictRemote || tab.deletedRemotely) return;
@@ -3783,6 +3819,7 @@ export class NotesDrawer {
   }
 
   private resolveConflictReloadDisk(): void {
+    this.dictation?.reset();
     const tab = this.activeTab();
     if (!tab || !tab.conflictRemote || tab.locked) return;
     const remote = tab.conflictRemote;
@@ -3974,6 +4011,7 @@ export class NotesDrawer {
   }
 
   private async discardDeletedTab(): Promise<void> {
+    this.dictation?.reset();
     const tab = this.activeTab();
     if (!tab || !tab.deletedRemotely || tab.locked) return;
     const snapshot = Object.freeze({
@@ -4082,6 +4120,7 @@ export class NotesDrawer {
   }
 
   private async deleteActiveNote(): Promise<void> {
+    this.dictation?.reset();
     if (this.viewMode !== "note") return;
     const tab = this.activeTab();
     if (!tab || tab.locked) return;
@@ -4209,6 +4248,7 @@ export class NotesDrawer {
   }
 
   private async undoLastDelete(): Promise<void> {
+    this.dictation?.reset();
     if (this.undoDiscardedTab) {
       const snap = this.undoDiscardedTab;
       // Suspend Undo expiration IMMEDIATELY upon acceptance so an async
@@ -4588,6 +4628,7 @@ export class NotesDrawer {
   }
 
   private handleDrawerEscape(): boolean {
+    if (this.dictation?.cancelActive()) return true;
     if (this.openPopover !== "none") {
       this.closePopovers(true);
       return true;
@@ -5150,6 +5191,12 @@ export class NotesDrawer {
   private renderActiveTab(): void {
     const tab = this.activeTab();
     const showLibrary = !this.hydrating && (this.viewMode === "library" || !tab);
+    if (this.dictation) {
+      const editable = !showLibrary && !this.hydrating && this.mode === "edit" ? tab : undefined;
+      if (this.dictationTab !== editable) this.dictation.reset();
+      this.dictationTab = editable;
+      this.dictation.mic.hidden = !editable;
+    }
     this.rootEl.dataset.viewMode = showLibrary ? "library" : "note";
     this.previewBtn.disabled = showLibrary || !tab;
     this.sendBtn.disabled = showLibrary || !tab;
@@ -5477,11 +5524,14 @@ export class NotesDrawer {
     return ok;
   }
 
+  private fitsDraftBackup(key: string, bytes: number): boolean {
+    return bytes + key.length + 128 <= MAX_DRAFTS_STORAGE_BYTES;
+  }
+
   private writeDraftBackup(key: string, content: string, baseSha: string): boolean {
     // Check storage ceiling BEFORE cancelling any queued backup timer so a
     // rejected >256 KiB write can never clear a valid smaller pending backup.
-    const entrySize = utf8ByteLength(content) + key.length + 128;
-    if (entrySize > MAX_DRAFTS_STORAGE_BYTES) {
+    if (!this.fitsDraftBackup(key, utf8ByteLength(content))) {
       return false;
     }
     // Supersede any queued debounced backup for this key so a stale 250ms timer

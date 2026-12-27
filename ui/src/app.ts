@@ -489,6 +489,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
 
   notesDrawer = capabilities.noteRealms.length > 0
     ? new NotesDrawer({
+      speechToText: capabilities.speechToText,
       realms: capabilities.noteRealms,
       imageMaxBytes: capabilities.noteImageMaxBytes,
       win: window,
@@ -556,6 +557,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
                 : undefined
         ),
         phoneFullScreen: phoneQuickShellTakeover,
+        speechToText: capabilities.speechToText,
         ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
         ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
         topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
@@ -784,6 +786,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     snippets,
     ...(initialIdentity ? { initialIdentity } : {}),
     preferences,
+    speechToText: capabilities.speechToText,
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
     ...(capabilities.noteRealms.length > 0 ? { noteRealms: capabilities.noteRealms } : {}),
