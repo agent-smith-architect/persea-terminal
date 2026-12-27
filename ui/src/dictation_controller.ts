@@ -34,6 +34,8 @@ export class DictationCoordinator {
 
   cancel(): void { this.owner?.cancel(); }
 
+  recheck(): void { this.owner?.recheck(); }
+
   claim(next: DictationController): void {
     if (this.owner !== next) this.owner?.cancel();
     this.owner = next;
@@ -53,8 +55,10 @@ export function coordinatorFor(doc: Document): DictationCoordinator {
   return owner;
 }
 
-const manualNotice = "Live detection unavailable. Recording continues until you press Stop.";
+export const manualNotice = "Live detection unavailable. Recording continues until you press Stop.";
 const emptyNotice = "No speech detected";
+const silenceNotice = "Stopped after 30 s of silence";
+const replacementNotice = "Record the replacement phrase, then press Stop. Later phrases are held for review.";
 const consentKey = "persea.dictation.remote.v1";
 function disclosed(): boolean {
   try { return sessionStorage.getItem(consentKey) === "yes"; }
@@ -75,6 +79,12 @@ export class DictationController {
   review = "";
   private issue?: InsertionIssue;
   get error(): string { return this.issue?.message ?? ""; }
+  get allowOverride(): boolean { return !!this.issue?.allowOverride; }
+  get noticeDuration(): number {
+    if (this.notice === emptyNotice) return 4000;
+    if (this.notice === manualNotice || this.notice === silenceNotice) return 8000;
+    return 0;
+  }
   retryAt = 0;
   expiresAt = 0;
   private generation = 0;
@@ -84,14 +94,20 @@ export class DictationController {
   private queue: Segment[] = [];
   private retention?: ReturnType<typeof setTimeout>;
   private segmentStart = 0;
+  private clipElapsed = 0;
   private submitted = false;
+  private hadTranscript = false;
+  private sawEmpty = false;
+  private discardedFailure = false;
+  private silenceStopped = false;
   private vad = new DictationVAD();
   private suspended = false;
   private lastMeter = -Infinity;
   private unreliableSince?: number;
-  private zeroSince?: number;
+  private lastProgress = 0;
   private stableSince?: number;
   private uncertainClip = false;
+  private restoreLive = false;
   manualOnly = false;
 
   constructor(
@@ -106,6 +122,7 @@ export class DictationController {
 
   get busy(): boolean { return !!this.operation; }
   get hasQueuedPhrases(): boolean { return this.queue.length > 1; }
+  get replacing(): boolean { return !!this.queue[0]?.replacing; }
   get canRecordAgain(): boolean {
     return this.processing === "failed" && !this.canRetry;
   }
@@ -125,7 +142,7 @@ export class DictationController {
     this.processing = "idle";
     this.live = false;
     this.suspended = true;
-    this.notice = "Record the replacement phrase, then press Stop. Later phrases are held for review.";
+    this.notice = replacementNotice;
     if (this.cap.remote && !disclosed()) {
       this.capture = "disclosure";
       this.editor.changed();
@@ -138,6 +155,7 @@ export class DictationController {
     this.operation = new AbortController();
     this.target = this.editor.snapshot();
     this.suspended = false;
+    this.submitted = this.hadTranscript = this.sawEmpty = this.discardedFailure = this.silenceStopped = false;
     this.notice = "";
     this.generation++;
     if (this.cap.remote && !disclosed()) {
@@ -176,17 +194,16 @@ export class DictationController {
       this.recording = recording;
       this.capture = "recording";
       this.vad = new DictationVAD();
-      this.segmentStart = 0;
-      this.submitted = false;
+      this.segmentStart = this.clipElapsed = this.lastProgress = 0;
       this.lastMeter = -Infinity;
-      this.unreliableSince = this.stableSince = this.zeroSince = undefined;
-      this.manualOnly = !!this.queue[0]?.replacing;
+      this.unreliableSince = this.stableSince = undefined;
+      this.manualOnly = this.restoreLive = false;
       this.uncertainClip = false;
       this.editor.changed();
     } catch (error) {
       if (!this.current(generation)) return;
       this.interrupt(error instanceof TranscriptionError ? error.message
-        : error instanceof Error && error.name === "NotAllowedError" ? "Microphone permission denied."
+        : error instanceof Error && error.name === "NotAllowedError" ? "Microphone blocked. Allow it in browser or system settings."
         : "Microphone unavailable.");
     }
   }
@@ -204,8 +221,13 @@ export class DictationController {
   }
 
   setLive(live: boolean): void {
-    if (live && this.manualOnly) return;
-    this.live = live;
+    if (this.replacing) return;
+    if (live) this.recording?.resume?.();
+    if (this.manualOnly && this.capture === "recording") {
+      this.restoreLive = live;
+      if (live) this.notice = manualNotice;
+      else if (this.notice === manualNotice) this.notice = "";
+    } else this.live = live;
     this.editor.changed();
   }
 
@@ -220,60 +242,74 @@ export class DictationController {
 
   edited(): void {
     if (this.busy) this.suspended = true;
+    this.clearNotice();
+  }
+
+  recheck(): void {
+    if (this.busy) this.current();
+  }
+
+  clearNotice(): void {
+    if (!this.notice) return;
+    this.notice = "";
+    this.editor.changed();
+  }
+
+  expireNotice(): void {
+    this.notice = "";
   }
 
   private sample(db: AudioLevel, elapsed: number, allZero = false): void {
-    if (db !== "duplicate") {
-      if (allZero) this.zeroSince ??= elapsed;
-      else if (typeof db === "number") this.zeroSince = undefined;
-      // A dead input can still have a running clock. Count the zero run
-      // toward the same fallback deadline as missing measurements.
-      if (this.zeroSince !== undefined && elapsed - this.zeroSince >= 1500) {
-        this.unreliableSince = this.unreliableSince === undefined
-          ? this.zeroSince : Math.min(this.unreliableSince, this.zeroSince);
-        db = undefined;
-      }
-      if (elapsed - this.lastMeter >= 80) {
-        this.lastMeter = elapsed;
-        this.editor.meter(db, elapsed);
-      }
+    this.clipElapsed = elapsed - this.segmentStart;
+    if (db !== "duplicate" && elapsed - this.lastMeter >= 80) {
+      this.lastMeter = elapsed;
+      this.editor.meter(db, elapsed);
     }
     if (db === undefined) {
       this.uncertainClip = true;
-      this.unreliableSince ??= elapsed;
+      this.unreliableSince ??= this.lastProgress;
       this.stableSince = undefined;
-      if (!this.manualOnly && elapsed - this.unreliableSince >= 1500) {
+      if (!this.manualOnly && elapsed - this.lastProgress >= 3000) {
         this.manualOnly = true;
+        this.restoreLive = this.live;
+        if (this.live) this.notice = manualNotice;
         this.live = false;
-        this.notice = manualNotice;
         this.editor.changed();
       }
-    }
+    } else if (typeof db === "number") this.lastProgress = elapsed;
     if (elapsed >= Math.min(300, this.cap.max_duration_seconds) * 1000) {
-      this.notice = "Time limit reached.";
+      this.notice = "Recording stopped at the time limit";
       this.stop();
       return;
     }
-    const clipElapsed = elapsed - this.segmentStart;
     // Enforce the physical 45 s Live clip ceiling even during a clock stall
     // or recovery run so confirmed speech rotates on time.
-    if (this.live && !this.manualOnly && clipElapsed >= 45_000) {
+    if (this.live && this.clipElapsed >= 45_000) {
       this.segmentStart = elapsed;
       this.flush(true);
       return;
     }
-    if (typeof db !== "number" || this.manualOnly) return;
-    if (this.unreliableSince !== undefined) {
-      // A single advancing frame can alternate with stalls indefinitely.
-      // Require a continuous run of good samples before clearing the fault.
-      this.stableSince ??= elapsed;
-      if (elapsed - this.stableSince < 240) return;
-      this.vad.recover(clipElapsed);
-      this.unreliableSince = undefined;
+    if (typeof db !== "number") return;
+    // Keep short words spoken immediately after a stall. Only automatic
+    // decisions need to wait for a continuous run of advancing samples.
+    if (this.unreliableSince !== undefined && this.stableSince === undefined) {
+      this.vad.recover(this.clipElapsed);
+      this.stableSince = elapsed;
     }
-    const decision = this.vad.sample(db, clipElapsed);
+    const decision = this.vad.sample(db, this.clipElapsed, allZero);
+    if (this.unreliableSince !== undefined) {
+      if (elapsed - this.stableSince! < 240) return;
+      this.unreliableSince = this.stableSince = undefined;
+      if (this.manualOnly) {
+        this.manualOnly = false;
+        this.live = this.restoreLive;
+        if (this.notice === manualNotice) this.notice = "";
+        this.editor.changed();
+      }
+    }
     if (this.live && decision === "idle") {
-      this.notice = "Stopped after 30 seconds without speech.";
+      this.silenceStopped = true;
+      this.notice = silenceNotice;
       this.flush(false);
     } else if (this.live && decision === "rotate") {
       this.segmentStart = elapsed;
@@ -300,22 +336,25 @@ export class DictationController {
     this.selectionChanged();
     if (!this.recording) return;
     if (this.notice === manualNotice) this.notice = "";
-    if (this.live && !this.uncertainClip && !this.vad.voiced && !(explicit && this.vad.hasEnergy)) {
-      this.interrupt(this.notice || (this.submitted ? "" : emptyNotice));
+    const briefTail = this.submitted && this.clipElapsed < 400;
+    const keepShortWord = explicit && !briefTail && (this.vad.hasEnergy || this.vad.allZeroOnly);
+    if (this.live && !this.uncertainClip && !this.vad.voiced && !keepShortWord) {
+      this.sawEmpty = true;
+      this.interrupt(this.notice);
       return;
     }
     // Reserve the slot BEFORE requesting final data. onstop callbacks may
     // arrive out of order. Each slot (including capture) costs at most
     // max_bytes, so even a stalled upload retains at most 3 * max_bytes.
-    const segment: Segment = {};
-    if (this.queue[0]?.replacing) {
-      this.queue[0] = segment;
-      this.notice = "";
+    const segment: Segment = this.replacing ? this.queue[0] : {};
+    if (segment.replacing) {
+      if (this.notice === replacementNotice) this.notice = "";
     } else this.queue.push(segment);
     this.submitted = true;
+    this.clipElapsed = 0;
     this.uncertainClip = false;
     if (rotate && this.queue.length === 3) {
-      this.notice = "Queue full. Recording stopped. Finishing saved phrases.";
+      this.notice = "Recording stopped: too many phrases waiting";
       rotate = false;
     }
     const generation = this.generation;
@@ -340,10 +379,11 @@ export class DictationController {
       return;
     }
     const segment = this.queue[0];
-    if (segment?.replacing) return;
+    if (segment?.replacing && this.capture !== "idle") return;
     if (!segment) {
       this.processing = "idle";
       if (this.capture === "idle") {
+        if (this.sawEmpty && !this.hadTranscript && !this.discardedFailure && !this.silenceStopped) this.notice ||= emptyNotice;
         this.operation = undefined;
         this.coordinator.release(this);
       }
@@ -381,11 +421,15 @@ export class DictationController {
     this.selectionChanged();
     this.queue[0].audio = undefined;
     if (!text) {
-      this.notice ||= emptyNotice;
+      if (this.replacing) {
+        this.fail("No speech detected. Record a replacement or discard.");
+        return;
+      }
+      this.sawEmpty = true;
       this.advance();
       return;
     }
-    if (this.notice === emptyNotice) this.notice = "";
+    this.hadTranscript = true;
     const result = this.suspended ? undefined : this.editor.insert(text);
     if (result !== true) {
       this.issue = result;
@@ -413,9 +457,10 @@ export class DictationController {
   }
 
   private expire(): void {
+    if (!this.canRetry || !this.current()) return;
     this.notice = "Failed recording expired.";
     this.suspended = true;
-    this.discard();
+    this.advance();
   }
 
   retry(): void {
@@ -429,6 +474,7 @@ export class DictationController {
 
   accept(): void {
     if (this.processing !== "review" || !this.current()) return;
+    this.notice = "";
     const result = this.editor.insert(this.review, this.issue?.allowOverride);
     if (result !== true) {
       this.issue = result;
@@ -441,7 +487,11 @@ export class DictationController {
 
   discard(): void {
     if ((this.processing !== "review" && this.processing !== "failed") || !this.current()) return;
-    if (this.processing === "failed" && this.queue.length > 1) this.suspended = true;
+    this.notice = "";
+    if (this.processing === "failed") {
+      this.discardedFailure = true;
+      if (this.queue.length > 1) this.suspended = true;
+    }
     this.advance();
   }
 

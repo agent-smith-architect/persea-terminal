@@ -693,14 +693,14 @@ export class NotesDrawer {
           const bytes = utf8ByteLength(value);
           if (bytes > NOTE_MAX_BYTES) return { message: "Note exceeds the 1 MiB save limit. Trim it before inserting." };
           if (!this.fitsDraftBackup(this.dictationTab!.key, bytes)) {
-            return { message: "Note exceeds local backup storage (256 KiB). Trim it or choose Add to note to rely on server autosave.", allowOverride: true };
+            return { message: "Note exceeds local backup storage (256 KiB). Trim it or choose Add anyway to rely on server autosave.", allowOverride: true };
           }
         },
       });
       this.dictation.mic.hidden = true;
       this.dictation.normal.append(pathEl, statusEl, this.dictation.undoButton, this.dictation.mic);
       this.dictation.slot.classList.add("persea-notes__footer");
-      body.append(this.dictation.details);
+      body.append(this.dictation.details, this.dictation.pill);
     } else footer.append(pathEl, statusEl);
 
     root.append(
@@ -4589,6 +4589,7 @@ export class NotesDrawer {
     this.closePopovers();
     this.openPopover = which;
     if (which === "send") {
+      this.dictation?.clearNotice();
       this.activeSendTargetId = undefined;
       this.renderSendMenu();
       this.sendPopover.hidden = false;

@@ -84,7 +84,10 @@ function installMedia(engine) {
     }
     createMediaStreamSource() { return { connect() {} }; }
     createAnalyser() {
-      return { getFloatTimeDomainData(samples) { samples.fill(mock.zero ? 0 : mock.loud ? 0.2 : 0.000316); } };
+      return { getFloatTimeDomainData(samples) {
+        samples.fill(mock.zero ? 0 : mock.loud || mock.spike ? 0.2 : 0.000316);
+        mock.spike = false;
+      } };
     }
     async close() { --mock.contexts; }
   };
@@ -437,8 +440,10 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         children: ["alpha", "beta"].map(name => ({
           kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer",
         })) };
+      const equalTree = { ...tree, weights: [50, 50] };
       await api.post("/__fixture/control", { data: { workspace: { name: "Dictate", tree }, canCreateEphemeral: true } });
       await api.post("/__fixture/control", { data: { workspace: { name: "Other", tree } } });
+      await api.post("/__fixture/control", { data: { workspace: { name: "Equal", tree: equalTree } } });
       await page.goto("/workspace?engine=unified-dev#name=Dictate");
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
@@ -449,6 +454,28 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         await start(root);
       };
       await alpha.getByRole("button", { name: "Open composer" }).first().click();
+      await start(alpha);
+      await page.locator(".ws-workspace-notes").click();
+      await notes.waitFor();
+      await settle();
+      const assertReachable = async (pane, names) => {
+        for (const name of names) {
+          assert.ok(await action(pane, name).evaluate(el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 40 && r.height >= 40 && [r.left + 1, r.right - 1].every(x =>
+              el.contains(document.elementFromPoint(x, r.top + r.height / 2)));
+          }), name + " remains accessible in the uncovered split pane");
+        }
+      };
+      await assertReachable(alpha, ["cancel", "stop", "live"]);
+      // Flipping a desktop drawer onto a narrow split pane leaves no room
+      // for recording controls, so dictation must cancel instead of stranding
+      // an active microphone behind the drawer.
+      await notes.locator(".persea-notes__flip").click();
+      await settle();
+      await clean();
+      await action(alpha, "mic").waitFor();
+      await notes.locator(".persea-notes__close").click();
       const dashboard = page.locator("a.ws-workspace-dashboard");
       await cancelOn(alpha, () => dashboard.click(), () => dashboard.click());
       const originalId = (await snapshot()).attachments.find(a => a.session === "alpha").id;
@@ -460,6 +487,15 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       };
       await cancelOn(alpha, () => switchTo("Other"), () => switchTo("Dictate"));
       await open(beta);
+      // A wider split pane (81%) still fits beside the flipped 45% drawer.
+      await page.locator(".ws-workspace-notes").click();
+      await notes.waitFor();
+      await settle();
+      await assertReachable(beta, ["cancel", "stop", "live"]);
+      await notes.locator(".persea-notes__flip").click();
+      await settle();
+      await assertReachable(beta, ["cancel", "stop", "live"]);
+      await notes.locator(".persea-notes__close").click();
       // Hiding the previous keyboard-focused toolbar must not refocus its
       // textarea, which would immediately designate the old pane again.
       await action(beta, "stop").focus();
@@ -547,6 +583,45 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       assert.equal(await page.evaluate(() => voice.peak), 1);
       await page.locator(".ws-workspace-quick-shell").click();
       await clean();
+      // 50/50 split at 1440x900: flipping a 45% drawer onto either recording
+      // pane leaves only ~72px, so active capture must cancel cleanly.
+      await switchTo("Equal");
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await start(alpha);
+      await page.locator(".ws-workspace-notes").click();
+      await notes.waitFor();
+      await settle();
+      await assertReachable(alpha, ["cancel", "stop", "live"]);
+      await notes.locator(".persea-notes__flip").click();
+      await settle();
+      await clean();
+      await action(alpha, "mic").waitFor();
+      await start(beta);
+      await assertReachable(beta, ["cancel", "stop", "live"]);
+      await notes.locator(".persea-notes__flip").click();
+      await settle();
+      await clean();
+      await action(beta, "mic").waitFor();
+      // Animated flip with a held transcription right at the 156px boundary
+      // (1550px viewport, 50/50 split = 775px pane, 40% drawer = 620px -> 155px
+      // exposed) must abort the pending request despite the 12px entrance slide.
+      await page.setViewportSize({ width: 1550, height: 850 });
+      await settle();
+      const notesResize = notes.locator(".persea-docked-drawer__resize");
+      await notesResize.press("ArrowRight"); // 45% -> 40% on right side
+      await settle();
+      await field(alpha).fill("keep old text");
+      await respond({ text: "late result", hold: true });
+      await start(alpha);
+      await click(alpha, "stop");
+      await page.waitForFunction(() => !!voice.release);
+      await notes.locator(".persea-notes__flip").click();
+      await notes.locator(".persea-notes__close").click();
+      await clean();
+      assert.ok(await page.evaluate(() => { voice.release(); return voice.signal.aborted; }),
+        "animated drawer flip onto boundary pane must abort pending transcription");
+      await page.waitForFunction(() => voice.active === 0);
+      assert.equal(await field(alpha).inputValue(), "keep old text");
       assert.deepEqual((await snapshot()).attachments.flatMap(a => a.inputs), []);
       return;
     }
@@ -565,6 +640,295 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       return;
     }
     await action(composer, "mic").waitFor();
+    if (mode === "drawers") {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await start(composer);
+      await openNotes();
+      const handle = notes.locator(".persea-docked-drawer__resize");
+      for (const wide of [false, true]) {
+        if (wide) {
+          const direction = await notes.getAttribute("data-side") === "left" ? "ArrowRight" : "ArrowLeft";
+          for (let i = 0; i < 8; ++i) await handle.press(direction);
+          assert.ok((await notes.boundingBox()).width >= 1087);
+        }
+        for (let i = 0; i < 2; ++i) {
+          await notes.locator(".persea-notes__flip").click();
+          for (const width of [1280, 1024, 800, 720]) {
+            await page.setViewportSize({ width, height: 800 });
+            await settle();
+            for (const button of ["cancel", "stop", "live"]) {
+              const { reachable, rect, dock } = await action(composer, button).evaluate(el => {
+                const r = el.getBoundingClientRect();
+                const reachable = r.width >= 40 && r.height >= 40 && [r.left + 1, r.right - 1].every(x =>
+                  el.contains(document.elementFromPoint(x, r.top + r.height / 2)));
+                return { reachable, rect: r.toJSON(), dock: el.closest(".persea-unified-composer-dock").getBoundingClientRect().toJSON() };
+              });
+              assert.ok(reachable, [button, await notes.getAttribute("data-side"), wide, width, JSON.stringify({ rect, dock })].join(" "));
+            }
+          }
+          await page.setViewportSize({ width: 1280, height: 800 });
+        }
+      }
+      await respond({ text: "" });
+      await click(composer, "stop");
+      const pill = action(composer, "pill");
+      await pill.waitFor();
+      for (let i = 0; i < 2; ++i) {
+        await notes.locator(".persea-notes__flip").click();
+        await settle();
+        const [p, d] = await Promise.all([pill.boundingBox(), notes.boundingBox()]);
+        assert.ok(p.x >= 0 && p.x + p.width <= 1280 && (p.x >= d.x + d.width || p.x + p.width <= d.x));
+      }
+      await noDelivery();
+      return;
+    }
+    if (mode === "timers") {
+      // Install after navigation so the page can read its navigation entry.
+      await page.clock.install();
+      const pill = action(composer, "pill");
+      await respond({ text: "" });
+      await start(composer);
+      await page.clock.fastForward(268000);
+      assert.equal(await action(composer, "time").getAttribute("data-warning"), null);
+      await page.clock.fastForward(2500);
+      assert.ok(await action(composer, "time").evaluate(t => t.hasAttribute("data-warning")));
+      await page.clock.fastForward(30000);
+      await action(composer, "mic").waitFor();
+      assert.match(await pill.innerText(), /Recording stopped at the time limit/);
+      await page.clock.fastForward(10000);
+      assert.ok(await action(composer, "dismiss").isVisible());
+      await start(composer);
+      assert.ok(await pill.isHidden());
+      await click(composer, "live");
+      await page.clock.fastForward(31000);
+      await pill.waitFor();
+      assert.equal(await pill.innerText(), "Stopped after 30 s of silence");
+      await page.clock.fastForward(7300);
+      assert.ok(await pill.isVisible());
+      await page.clock.fastForward(800);
+      assert.ok(await pill.isHidden());
+      // Silence timeout starts counting immediately even while an earlier
+      // Live transcription is still in flight, preserves its deadline when
+      // that request finishes, and never resurrects No speech detected.
+      await respond({ text: "", hold: true });
+      await start(composer);
+      await page.evaluate(() => { voice.loud = true; });
+      await page.clock.runFor(320);
+      await page.evaluate(() => { voice.loud = false; });
+      await page.clock.runFor(960);
+      await page.clock.fastForward(50);
+      await page.waitForFunction(() => !!voice.release);
+      await page.clock.fastForward(30200);
+      await pill.waitFor();
+      assert.equal(await pill.innerText(), "Stopped after 30 s of silence");
+      await page.clock.fastForward(7300);
+      assert.ok(await pill.isVisible());
+      await page.clock.fastForward(800);
+      assert.ok(await pill.isHidden(), "silence timer must not wait for in-flight transcription");
+      await page.evaluate(() => voice.release());
+      await action(composer, "mic").waitFor();
+      await page.clock.fastForward(200);
+      assert.ok(await pill.isHidden(), "delayed empty response must not resurrect No speech detected");
+      await respond({ text: "late text", hold: true });
+      await start(composer);
+      await page.evaluate(() => { voice.loud = true; });
+      await page.clock.runFor(320);
+      await page.evaluate(() => { voice.loud = false; });
+      await page.clock.runFor(960);
+      await page.clock.fastForward(50);
+      await page.waitForFunction(() => !!voice.release);
+      await page.clock.fastForward(30200);
+      await pill.waitFor();
+      await page.clock.fastForward(5000);
+      await page.evaluate(() => voice.release());
+      await expectText(composer, "late text");
+      await page.clock.fastForward(2500);
+      assert.ok(await pill.isVisible(), "silence deadline preserved across queue completion");
+      await page.clock.fastForward(700);
+      assert.ok(await pill.isHidden(), "silence pill expired at original 8s deadline");
+      await respond({ text: "", hold: true });
+      await start(composer);
+      await page.evaluate(() => { voice.loud = true; });
+      await page.clock.runFor(320);
+      await page.evaluate(() => { voice.loud = false; });
+      await page.clock.runFor(960);
+      await page.clock.fastForward(50);
+      await page.waitForFunction(() => !!voice.release);
+      await page.clock.fastForward(30200);
+      await pill.waitFor();
+      await page.clock.fastForward(3600);
+      await field(composer).fill("edited before silence expiry");
+      assert.ok(await pill.isHidden(), "editing clears silence pill");
+      await page.clock.fastForward(6000);
+      await page.evaluate(() => voice.release());
+      await action(composer, "mic").waitFor();
+      await page.clock.fastForward(200);
+      assert.ok(await pill.isHidden(), "delayed empty response after edit must not resurrect No speech detected");
+      await respond({ text: "" });
+      await start(composer);
+      await page.evaluate(() => { voice.frozen = true; });
+      await page.clock.fastForward(3100);
+      await pill.waitFor();
+      await page.clock.fastForward(4500);
+      await click(composer, "live");
+      await page.clock.fastForward(3700);
+      assert.ok(await pill.isHidden(), "re-render did not restart 8s fallback notice");
+      assert.match(await action(composer, "live").getAttribute("title"), /Live detection unavailable/);
+      await click(composer, "cancel");
+      await page.evaluate(() => { voice.frozen = false; });
+      await openNotes();
+      for (const host of [composer, notes]) {
+        await settle();
+        const bounds = await field(host).boundingBox();
+        await start(host);
+        await click(host, "live");
+        await click(host, "stop");
+        const empty = action(host, "pill");
+        await empty.waitFor();
+        assert.equal(await empty.innerText(), "No speech detected");
+        assert.ok(await action(host, "dismiss").isHidden());
+        assert.deepEqual(await field(host).boundingBox(), bounds);
+        await page.clock.fastForward(4100);
+        assert.ok(await empty.isHidden());
+        assert.deepEqual(await field(host).boundingBox(), bounds);
+      }
+      await noDelivery();
+      return;
+    }
+    if (mode === "notices") {
+      const area = field(composer);
+      const pill = action(composer, "pill");
+      await area.fill("draft");
+      await settle();
+      const bounds = await area.boundingBox();
+      await start(composer);
+      await click(composer, "live");
+      await page.evaluate(() => { voice.zero = true; });
+      await page.waitForTimeout(2520);
+      assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true");
+      assert.ok(await pill.isHidden());
+      await page.evaluate(() => { voice.zero = false; });
+      const words = ["one", "two", "three", "four", "five."];
+      let draft = "draft";
+      for (const text of words) {
+        await respond({ text });
+        await phrase();
+        draft += " " + text;
+        await expectText(composer, draft);
+      }
+      await page.waitForTimeout(450);
+      await respond({ text: "" });
+      await page.evaluate(() => { voice.spike = true; });
+      await page.waitForFunction(() => !voice.spike);
+      await click(composer, "stop");
+      await action(composer, "mic").waitFor();
+      await settle();
+      assert.equal(await page.evaluate(() => voice.requests), 6);
+      assert.doesNotMatch(await action(composer, "status").textContent(), /No speech/);
+      assert.ok(await pill.isHidden());
+      assert.deepEqual(await area.boundingBox(), bounds);
+      await area.evaluate(t => {
+        voice.inputs = 0;
+        t.addEventListener("input", () => voice.inputs++);
+      });
+      await respond({ text: "." });
+      await start(composer);
+      await click(composer, "single");
+      await click(composer, "stop");
+      await action(composer, "undo").waitFor();
+      assert.equal(await page.evaluate(() => voice.inputs), 0);
+      assert.equal(await area.inputValue(), draft);
+      await click(composer, "undo");
+      await expectText(composer, "draft one two three four");
+
+      await start(composer);
+      await click(composer, "live");
+      await click(composer, "stop");
+      await pill.waitFor();
+      assert.equal(await page.evaluate(() => voice.requests), 7, "silent Live skips upload");
+      assert.deepEqual(await area.boundingBox(), bounds);
+      await area.fill("edited");
+      assert.ok(await pill.isHidden());
+      await start(composer);
+      await page.evaluate(() => { voice.frozen = true; });
+      await pill.waitFor();
+      assert.match(await pill.innerText(), /Live detection unavailable/);
+      assert.ok(await action(composer, "dismiss").isHidden());
+      assert.deepEqual(await area.boundingBox(), bounds);
+      await page.evaluate(() => { voice.frozen = false; });
+      await pill.waitFor({ state: "hidden" });
+      assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true");
+      await click(composer, "cancel");
+      await respond({ text: "undo target" });
+      await start(composer);
+      await click(composer, "single");
+      await click(composer, "stop");
+      await action(composer, "undo").waitFor();
+      await page.evaluate(() => { voice.denied = true; });
+      await click(composer, "mic");
+      await pill.waitFor();
+      const dismiss = action(composer, "dismiss");
+      assert.equal(await dismiss.getAttribute("aria-label"), "Dismiss");
+      assert.equal((await dismiss.boundingBox()).width, 24);
+      assert.deepEqual(await area.boundingBox(), bounds);
+      // Warning text stays click-through; only the dismiss button intercepts pointers.
+      const hitTest = await pill.evaluate(el => {
+        const span = el.querySelector("span").getBoundingClientRect();
+        const btn = el.querySelector(".dictation-dismiss").getBoundingClientRect();
+        const textHit = document.elementFromPoint(span.left + span.width / 2, span.top + span.height / 2);
+        const btnHit = document.elementFromPoint(btn.left + btn.width / 2, btn.top + btn.height / 2);
+        return { textPassesThrough: !el.contains(textHit), dismissHit: el.querySelector(".dictation-dismiss").contains(btnHit) };
+      });
+      assert.deepEqual(hitTest, { textPassesThrough: true, dismissHit: true });
+      // Undo restores the previous draft and clears any stale warning pill.
+      await click(composer, "undo");
+      await expectText(composer, "edited");
+      assert.ok(await pill.isHidden(), "Undo must clear stale warning pill");
+      await click(composer, "mic");
+      await pill.waitFor();
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, "offsetLeft", { configurable: true, value: 1100 });
+        Object.defineProperty(visualViewport, "width", { configurable: true, value: 320 });
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      await settle();
+      const zoomed = await pill.boundingBox();
+      assert.ok(zoomed.x >= 1100 && zoomed.x + zoomed.width <= 1420, JSON.stringify(zoomed));
+      await page.evaluate(() => {
+        delete visualViewport.offsetLeft;
+        delete visualViewport.width;
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      await dismiss.click();
+      assert.ok(await pill.isHidden());
+      assert.deepEqual(await area.boundingBox(), bounds);
+      // Also verify Notes warning pill click-through and Undo clearing.
+      await openNotes();
+      await page.evaluate(() => { voice.denied = false; });
+      await respond({ text: "note undo" });
+      await field(notes).fill("note base");
+      await start(notes);
+      await click(notes, "stop");
+      await action(notes, "undo").waitFor();
+      await page.evaluate(() => { voice.denied = true; });
+      await click(notes, "mic");
+      await action(notes, "pill").waitFor();
+      const notesHit = await action(notes, "pill").evaluate(el => {
+        const span = el.querySelector("span").getBoundingClientRect();
+        const btn = el.querySelector(".dictation-dismiss").getBoundingClientRect();
+        const textHit = document.elementFromPoint(span.left + span.width / 2, span.top + span.height / 2);
+        const btnHit = document.elementFromPoint(btn.left + btn.width / 2, btn.top + btn.height / 2);
+        return { textPassesThrough: !el.contains(textHit), dismissHit: el.querySelector(".dictation-dismiss").contains(btnHit) };
+      });
+      assert.deepEqual(notesHit, { textPassesThrough: true, dismissHit: true });
+      await click(notes, "undo");
+      await expectText(notes, "note base");
+      assert.ok(await action(notes, "pill").isHidden(), "Notes Undo must clear stale warning pill");
+      await page.evaluate(() => { voice.denied = false; });
+      await clean();
+      await noDelivery();
+      return;
+    }
     if (mode === "more" || mode === "fallback") {
       const area = field(composer);
       const more = composer.locator(".composer-more");
@@ -694,10 +1058,22 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         await focused(action(composer, "discard"));
         await action(composer, "slot").evaluate(slot => { slot.style.width = ""; });
         await settle();
-        await click(composer, "cancel-all");
+        if (choice === "again") {
+          await respond({ text: "" }, { text: "B" });
+          await click(composer, "again");
+          await click(composer, "stop");
+          await action(composer, "again").waitFor();
+          await controls(composer, "cancel-all", "discard", "again");
+          assert.match(await action(composer, "details").innerText(), /No speech detected. Record a replacement or discard/);
+          assert.equal(await page.evaluate(() => voice.requests), before + 2, "B remains queued");
+          await click(composer, "discard");
+          await action(composer, "accept").waitFor();
+          assert.equal(await action(composer, "transcript").textContent(), "B");
+          await click(composer, "discard");
+        } else await click(composer, "cancel-all");
         await settle();
         await controls(composer, "mic");
-        assert.equal(await page.evaluate(() => voice.requests), before + 1);
+        assert.equal(await page.evaluate(() => voice.requests), before + (choice === "again" ? 3 : 1));
         assert.equal(await area.inputValue(), "preserve " + choice);
       }
       await noDelivery();
@@ -783,13 +1159,16 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         await phrase();
         await page.waitForFunction(() => !!voice.release);
         await select(host, 0, 11);
+        const bounds = await field(host).boundingBox();
         await page.evaluate(() => voice.release());
-        const cue = action(host, "explanation").filter({ hasText: /Review pending.*Stop/ });
+        const cue = action(host, "pill").filter({ hasText: /Review pending.*Stop/ });
         await cue.waitFor();
         await settle();
+        assert.deepEqual(await field(host).boundingBox(), bounds);
         assert.ok(await cue.evaluate(el => {
           const r = el.getClientRects()[0];
-          return el.contains(document.elementFromPoint(r.left + 2, r.top + r.height / 2));
+          return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth
+            && getComputedStyle(el).pointerEvents === "none" && el.tabIndex === -1;
         }), "review pending cue is visible");
         const box = await action(host, "stop").boundingBox();
         const x = box.x + box.width - 10, y = box.y + box.height / 2;
@@ -820,10 +1199,13 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         let draft = "";
         for (const word of ["first", "empty", "second", "third", "fourth"]) {
           if (word === "empty") {
+            const before = await page.evaluate(() => voice.requests);
             await respond({ text: "" });
             await phrase();
-            await page.waitForFunction(() => document.querySelector(".dictation-details")?.textContent?.includes("No speech detected"));
+            await page.waitForFunction(n => voice.requests > n && !voice.active, before);
             await settle();
+            assert.ok(await action(composer, "pill").isHidden());
+            assert.doesNotMatch(await action(composer, "status").textContent(), /No speech/);
             assert.deepEqual(await area.boundingBox(), bounds, "empty Live response must not shift textarea");
             continue;
           }
@@ -873,8 +1255,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
             const state = await composer.evaluate(panel => {
               const bounds = panel.getBoundingClientRect();
               const slot = panel.querySelector(".dictation-slot").getBoundingClientRect();
-              const details = panel.querySelector(".dictation-details");
-              const explanation = details.querySelector(".dictation-explanation");
+              const details = panel.querySelector(".dictation-details:not([hidden]), .dictation-pill:not([hidden])");
+              const explanation = details.querySelector(".dictation-explanation, .dictation-pill > span");
               const line = explanation.getClientRects()[0];
               const covered = [...panel.querySelectorAll(".dictation-bar button")].filter(b => {
                 if (!b.getClientRects().length) return false;
@@ -885,7 +1267,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
                 pinned: slot.height === 44 && slot.top >= bounds.top && slot.bottom <= bounds.bottom + .5,
                 rows: getComputedStyle(panel).gridTemplateRows.split(" ").length, height: bounds.height,
                 readable: line?.height > 0 && line.bottom <= slot.top && line.top >= 0
-                  && details.contains(document.elementFromPoint(line.left + 2, line.top + line.height / 2)),
+                  && (getComputedStyle(details).pointerEvents === "none"
+                    || details.contains(document.elementFromPoint(line.left + 2, line.top + line.height / 2))),
                 text: explanation.textContent, covered, scroll: window.scrollY,
               };
             });
@@ -898,9 +1281,9 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await click(composer, "mic");
       await sweep("confirm", /remote transcription/);
       await click(composer, "confirm");
-      await page.evaluate(() => { voice.zero = true; });
+      await page.evaluate(() => { voice.frozen = true; });
       await click(composer, "live");
-      await page.waitForFunction(() => document.querySelector(".dictation-live").disabled);
+      await action(composer, "pill").waitFor();
       await sweep("stop", /Live detection unavailable/);
       await respond({ hold: true, text: "pending text ".repeat(100) });
       await click(composer, "stop");
@@ -1052,16 +1435,19 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await page.waitForFunction(() => !!voice.release);
       await select(composer, 0);
       await page.evaluate(() => voice.release());
-      await page.waitForFunction(() => document.querySelector(".dictation-details").textContent.includes("Review pending"));
+      await action(composer, "pill").waitFor();
+      assert.match(await action(composer, "pill").textContent(), /Review pending — press Stop/);
+      assert.ok(await action(composer, "details").isHidden());
       assert.ok(await action(composer, "cancel").isVisible() && await action(composer, "stop").isVisible());
       await settle();
       await body.evaluate(el => { el.scrollTop = 0; });
       await click(composer, "stop");
       await reveal("accept", /pending text/);
+      assert.ok(await action(composer, "pill").isHidden());
       await page.keyboard.press("Escape");
       await controls(composer, "discard", "accept");
-      assert.equal(await action(composer, "accept").getAttribute("aria-describedby"),
-        await action(composer, "transcript").getAttribute("id"));
+      assert.deepEqual((await action(composer, "accept").getAttribute("aria-describedby")).split(" "),
+        [await action(composer, "explanation").getAttribute("id"), await action(composer, "transcript").getAttribute("id")]);
       await click(composer, "discard");
       await noDelivery();
       return;
@@ -1075,11 +1461,16 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await click(composer, "live");
       await page.waitForFunction(() => document.querySelector(".dictation-status").textContent.includes("Live detection unavailable"));
       assert.equal(await action(composer, "single").getAttribute("aria-pressed"), "true");
-      assert.ok(await action(composer, "live").isDisabled());
+      assert.ok(await action(composer, "live").isEnabled());
+      assert.match(await action(composer, "live").getAttribute("title"), /Live detection unavailable/);
+      const resumes = await page.evaluate(() => { voice.hang = false; return voice.resumes; });
+      await click(composer, "live");
+      await page.waitForFunction(n => voice.resumes > n && document.querySelector('.dictation-live[aria-pressed="true"]'), resumes);
+      assert.ok(await action(composer, "pill").isHidden());
       await click(composer, "stop");
       await expectText(composer, "draft spoken");
       await clean();
-      await page.evaluate(() => { voice.initialState = "running"; });
+      await page.evaluate(() => { voice.initialState = "running"; voice.hang = true; });
       await start(composer);
       await click(composer, "live");
       for (const interruption of ["interrupted", "mute", "frozen"]) {
@@ -1104,9 +1495,15 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       assert.match(await action(composer, "details").textContent(), /Microphone muted/);
       assert.equal(await area.inputValue(), "draft spoken");
       await click(composer, "discard");
+      assert.ok(await action(composer, "pill").isHidden());
       await start(composer);
+      await click(composer, "single");
       await page.evaluate(() => { voice.context.change("suspended"); });
-      await page.waitForFunction(() => document.querySelector(".dictation-live").disabled);
+      await page.waitForFunction(() => document.querySelector(".dictation-live[data-unavailable]"));
+      assert.ok(await action(composer, "pill").isHidden());
+      assert.doesNotMatch(await action(composer, "status").textContent(), /Live detection unavailable/);
+      await click(composer, "live");
+      await action(composer, "pill").waitFor();
       await click(composer, "stop");
       await expectText(composer, "draft spoken spoken");
 
@@ -1140,7 +1537,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await start(composer);
       await click(composer, "stop");
       await page.waitForFunction(() => voice.refreshes === 1 && document.querySelectorAll(".dictation-mic:disabled").length === 2);
-      assert.match(await action(composer, "details").textContent(), /Reload/);
+      assert.match(await action(composer, "pill").textContent(), /Reload/);
       await click(composer, "dismiss");
       assert.ok(await action(composer, "mic").isDisabled());
       await controls(composer, "mic", "undo");
@@ -1164,7 +1561,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await page.waitForFunction(() => voice.refreshes === 1 && !document.querySelector(".dictation-mic:disabled"));
       assert.deepEqual(await page.evaluate(() => [voice.requests, voice.cache, sessionStorage.getItem("persea.dictation.remote.v1")]),
         [1, "no-store", null]);
-      assert.match(await action(composer, "details").textContent(), /policy changed/);
+      assert.match(await action(composer, "pill").textContent(), /policy changed/);
       assert.equal(await field(composer).inputValue(), "preserve");
       // Both previously mounted editors must consult the refreshed policy.
       for (const host of [composer, notes]) {
@@ -1438,10 +1835,24 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await select(composer, 0, 4);
       await page.evaluate(() => voice.release());
       await action(composer, "accept").waitFor();
+      const details = action(composer, "details");
+      await settle();
+      assert.equal(await details.getAttribute("tabindex"), "0");
+      assert.equal(await details.getAttribute("role"), "region");
+      assert.equal(await details.getAttribute("aria-label"), "Dictation details");
+      await details.focus();
+      await page.keyboard.press("PageDown");
+      await page.waitForFunction(() => document.querySelector(".dictation-details").scrollTop > 0);
+      await details.evaluate(el => { el.scrollTop = el.scrollHeight; });
       await page.waitForTimeout(380);
       const acceptBox = await action(composer, "accept").boundingBox();
       await page.mouse.click(acceptBox.x + acceptBox.width / 2, acceptBox.y + acceptBox.height / 2);
       await page.waitForFunction(() => /offline reload storage/.test(document.querySelector(".dictation-status")?.textContent || ""));
+      assert.equal(await action(composer, "accept").textContent(), "Add anyway");
+      assert.ok(await details.evaluate(el => el.scrollTop === 0 && el.querySelector(".dictation-explanation")
+        .getBoundingClientRect().top >= el.getBoundingClientRect().top));
+      assert.ok((await action(composer, "accept").getAttribute("aria-describedby")).includes(
+        await action(composer, "explanation").getAttribute("id")));
       await page.waitForTimeout(150);
       await page.mouse.click(acceptBox.x + acceptBox.width / 2, acceptBox.y + acceptBox.height / 2);
       await settle();
@@ -1467,7 +1878,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await expectText(composer, durable);
       await openNotes();
       await reviewSize(notes, "é".repeat(131072), /local backup storage/);
-      assert.equal(await action(notes, "accept").textContent(), "Add to note");
+      assert.equal(await action(notes, "accept").textContent(), "Add anyway");
       await click(notes, "discard");
       await reviewSize(notes, "é".repeat(524289), /save limit/);
       await click(notes, "accept");
@@ -1501,10 +1912,22 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         });
         assert.deepEqual(violations, [], engine + " " + width + " " + JSON.stringify(violations));
       }
-      assert.equal(await composer.locator("meter").evaluate(m => m.value), 0.5);
+      for (const [zero, loud, value] of [[true, false, 0], [false, true, 1], [false, false, 0.5]]) {
+        await page.evaluate(([zero, loud]) => Object.assign(voice, { zero, loud }), [zero, loud]);
+        await page.waitForFunction(v => document.querySelector(".dictation-bar meter").value === v, value);
+      }
       await page.evaluate(() => { voice.frozen = true; });
       await page.waitForFunction(() => document.querySelector(".dictation-bar meter").value === 0);
       await click(composer, "cancel");
+      await page.evaluate(() => { voice.denied = true; });
+      await click(composer, "mic");
+      const dismiss = action(composer, "dismiss");
+      await dismiss.waitFor();
+      if (await page.evaluate(() => matchMedia("(pointer: coarse)").matches)) {
+        const { width, height } = await dismiss.boundingBox();
+        assert.deepEqual([width, height], [44, 44]);
+      }
+      await click(composer, "dismiss");
       return;
     }
 
@@ -1556,12 +1979,24 @@ async function scenario(browser, engine, capability, mode = "terminal") {
 
       await select(host, 4, 7);
       await respond({ text: "" });
+      await settle();
+      const before = await field(host).boundingBox();
       await start(host);
       await click(host, "stop");
-      await action(host, "dismiss").waitFor();
+      const pill = action(host, "pill");
+      await pill.waitFor();
+      await settle();
+      assert.deepEqual(await field(host).boundingBox(), before, "silent Single did not shift editor");
+      assert.ok(await pill.evaluate(el => el.innerText.trim() === "No speech detected"
+        && el.tabIndex === -1 && getComputedStyle(el).pointerEvents === "none"));
+      assert.ok(await action(host, "dismiss").isHidden() && await action(host, "details").isHidden());
       assert.equal(await field(host).inputValue(), "One old three");
       assert.deepEqual(await field(host).evaluate(t => [t.selectionStart, t.selectionEnd]), [4, 7]);
-      await click(host, "dismiss");
+      const started = Date.now();
+      await pill.waitFor({ state: "hidden", timeout: 5000 });
+      assert.ok(Date.now() - started > 3500, "4s notice");
+      assert.deepEqual(await field(host).boundingBox(), before, "dismissal did not shift editor");
+      assert.equal(await action(host, "status").textContent(), "No speech detected");
 
       await respond({ text: "dictated", hold: true });
       await start(host);
@@ -1647,7 +2082,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await page.evaluate(() => { voice.denied = true; });
     await click(composer, "mic");
     await action(composer, "dismiss").waitFor();
-    assert.match(await action(composer, "status").textContent(), /permission denied/);
+    assert.match(await action(composer, "status").textContent(), /Microphone blocked/);
     await clean();
     await page.evaluate(() => { voice.denied = false; voice.waitPermission = true; });
     await click(composer, "mic");
@@ -1749,7 +2184,7 @@ async function main() {
         }
         continue;
       }
-      for (const mode of ["rapid", "pending", "append"]) await scenario(browser, engine, speech, mode);
+      for (const mode of ["drawers", "timers", "notices", "rapid", "pending", "append"]) await scenario(browser, engine, speech, mode);
       await scenario(browser, engine, { ...speech, remote: true }, "budgets");
       await scenario(browser, engine, speech, "phone-geometry");
       await scenario(browser, engine, speech, "geometry");

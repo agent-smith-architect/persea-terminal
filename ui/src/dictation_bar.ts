@@ -1,5 +1,5 @@
 import { currentSpeech, refreshSpeech, watchSpeech, type SpeechCapability } from "./capabilities";
-import { coordinatorFor, DictationController, type InsertionIssue } from "./dictation_controller";
+import { coordinatorFor, DictationController, manualNotice, type InsertionIssue } from "./dictation_controller";
 import { planDictationInsertion } from "./dictation_insertion";
 import { FULL_SCREEN_DRAWER } from "./docked_drawer_layout";
 import { canRecord } from "./dictation_recorder";
@@ -71,6 +71,7 @@ export class DictationBar {
   readonly slot: HTMLDivElement;
   readonly normal: HTMLDivElement;
   readonly details: HTMLDivElement;
+  readonly pill: HTMLDivElement;
   readonly undoButton: HTMLButtonElement;
   private reveal?: number;
   private readonly controller: DictationController;
@@ -95,6 +96,12 @@ export class DictationBar {
     normal.className = "dictation-normal";
     const details = this.details = doc.createElement("div");
     details.className = "dictation-details";
+    details.setAttribute("role", "region");
+    details.setAttribute("aria-label", "Dictation details");
+    const pill = this.pill = doc.createElement("div");
+    pill.className = "dictation-pill";
+    const noticeText = doc.createElement("span");
+    noticeText.setAttribute("aria-hidden", "true");
     const bar = doc.createElement("div");
     bar.setAttribute("role", "toolbar");
     bar.setAttribute("aria-label", "Dictation");
@@ -122,8 +129,27 @@ export class DictationBar {
       if (doc.querySelector('.ws-dashboard-overlay[data-open="true"]')) return false;
       const shell = doc.querySelector('.persea-quick-shell[data-open="true"][data-phone="true"]');
       if (shell && !shell.contains(area)) return false;
-      const drawer = fullScreen.matches && doc.querySelector('.persea-docked-drawer[data-open="true"]');
-      return !drawer || drawer.contains(area);
+      const drawers = doc.querySelectorAll<HTMLElement>('.persea-docked-drawer[data-open="true"]');
+      if (!drawers.length) return true;
+      if (Array.from(drawers).some(d => d.contains(area))) return true;
+      if (fullScreen.matches) return false;
+      const container = slot.closest<HTMLElement>(".persea-unified-composer-dock")?.parentElement;
+      if (!container) return true;
+      const pane = container.getBoundingClientRect();
+      if (!(pane.width > 0)) return true;
+      let left = pane.left;
+      let right = pane.right;
+      for (const drawer of drawers) {
+        // Measure layout dimensions rather than getBoundingClientRect() so
+        // an entrance translateX animation cannot overestimate exposed width.
+        const width = drawer.offsetWidth;
+        const top = drawer.offsetTop;
+        const bottom = top + drawer.offsetHeight;
+        if (!(width > 0) || bottom <= pane.top || top >= pane.bottom) continue;
+        if (drawer.dataset.side === "left") left = Math.max(left, width);
+        else right = Math.min(right, win.innerWidth - width);
+      }
+      return (left <= pane.left && right >= pane.right) || right - left >= 156;
     };
     const editable = () => !area.readOnly && host.hasControl?.() !== false && host.available() && accessible();
     const eligible = () => supported && editable();
@@ -141,7 +167,9 @@ export class DictationBar {
         const seconds = Math.floor(elapsed / 1000);
         const clock = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
         if (timer.textContent !== clock) timer.textContent = clock;
-        meter.value = db === undefined ? 0 : reduced.matches ? 0.5 : Math.max(0, Math.min(1, (db + 65) / 55));
+        timer.toggleAttribute("data-warning", seconds >= Math.min(300, (capability ?? cap).max_duration_seconds) - 30);
+        meter.value = db === undefined || db <= -100 ? 0
+          : reduced.matches ? (db >= -35 ? 1 : 0.5) : Math.max(0, Math.min(1, (db + 65) / 55));
       },
     });
 
@@ -202,7 +230,6 @@ export class DictationBar {
       // Below 320px Live is the sole toggle, otherwise a segmented pair.
       ctrl.setLive(single.getClientRects().length ? true : !ctrl.live);
     });
-    live.title = "Insert each phrase after a pause";
     mode.append(single, live);
     const stop = button("stop", "", () => ctrl.stop());
     stop.setAttribute("aria-label", stop.title = "Stop dictation");
@@ -223,15 +250,16 @@ export class DictationBar {
     const again = button("again", "Redo", () => ctrl.recordAgain());
     again.setAttribute("aria-label", again.title = "Record again");
     const accept = button("accept", "Add to " + host.destination, () => ctrl.accept());
-    accept.setAttribute("aria-describedby", transcript.id);
     const discard = button("discard", "Discard", () => ctrl.discard());
     const consent = button("confirm", "Continue", () => ctrl.confirmRemote());
-    const dismiss = button("dismiss", "Dismiss", () => ctrl.cancel());
+    const dismiss = button("dismiss", "×", () => ctrl.clearNotice());
+    dismiss.setAttribute("aria-label", "Dismiss");
+    pill.append(noticeText, dismiss);
     const explanation = doc.createElement("span");
     explanation.className = "dictation-explanation";
     explanation.id = transcript.id + "-explanation";
     consent.setAttribute("aria-describedby", explanation.id);
-    details.append(explanation, transcript, countdown, dismiss);
+    details.append(explanation, transcript, countdown);
     bar.append(cancel, cancelAll, discard, progress, mode, stop, levels, consent, accept, retry, again);
     const { signal } = this.listeners;
     // Block a second physical tap on the replacement layer, including
@@ -280,7 +308,44 @@ export class DictationBar {
       const available = Math.max(24, Math.floor(dock.getBoundingClientRect().top - topLimit - 8));
       details.style.setProperty("--dictation-float-max", available + "px");
     };
-    let currentDetail = "";
+    const clampPill = () => {
+      if (pill.hidden || host.destination !== "draft") return;
+      const dock = slot.closest(".persea-unified-composer-dock");
+      const viewport = win.visualViewport;
+      if (!dock || !viewport) return;
+      const bounds = dock.getBoundingClientRect();
+      const right = Math.max(0, bounds.right - viewport.offsetLeft - viewport.width);
+      const left = Math.max(0, viewport.offsetLeft - bounds.left);
+      pill.style.setProperty("--pill-right", right + "px");
+      pill.style.setProperty("--pill-left", left + "px");
+      const bottom = Math.min(bounds.top, viewport.offsetTop + viewport.height) - 6;
+      const top = Math.max(viewport.offsetTop, bottom - pill.offsetHeight);
+      pill.style.bottom = `calc(100% + ${bounds.top - top - pill.offsetHeight}px)`;
+    };
+    let noticeTimer: number | undefined;
+    let previousPill = "";
+    const showPill = (text: string, pending: boolean) => {
+      const duration = !pending && text === ctrl.notice ? ctrl.noticeDuration : 0;
+      const key = text ? `${pending ? "p:" : duration ? `t:${duration}:` : "w:"}${text}` : "";
+      if (previousPill === key) return;
+      previousPill = key;
+      win.clearTimeout(noticeTimer);
+      noticeTimer = undefined;
+      pill.hidden = !text;
+      noticeText.textContent = text;
+      dismiss.hidden = !text || pending || !!duration;
+      pill.toggleAttribute("data-warning", !dismiss.hidden);
+      clampPill();
+      if (duration) noticeTimer = win.setTimeout(() => {
+        // A visual timeout must not interrupt the polite announcement.
+        noticeTimer = undefined;
+        ctrl.expireNotice();
+        pill.hidden = true;
+        previousPill = "";
+      }, duration);
+    };
+    pill.hidden = dismiss.hidden = true;
+    this.cleanups.push(() => win.clearTimeout(noticeTimer));
     const revealDetails = () => {
       if (this.reveal !== undefined) win.cancelAnimationFrame(this.reveal);
       this.reveal = win.requestAnimationFrame(() => {
@@ -288,23 +353,22 @@ export class DictationBar {
         const body = details.parentElement;
         if (!body || details.hidden) return;
         const bounds = body.getBoundingClientRect();
-        const floatNotice = host.destination === "draft" && currentDetail === "notice" && ctrl.capture === "recording";
-        const floating = host.destination === "draft" && (bounds.height < 40 || floatNotice);
+        const floating = host.destination === "draft" && bounds.height < 40;
         details.toggleAttribute("data-floating", floating);
-        if (floating) {
-          clampFloating();
-          details.tabIndex = 0;
-          return;
-        }
-        details.style.removeProperty("--dictation-float-max");
-        details.removeAttribute("tabindex");
+        if (floating) clampFloating();
+        else details.style.removeProperty("--dictation-float-max");
+        if (floating || details.scrollHeight > details.clientHeight) details.tabIndex = 0;
+        else details.removeAttribute("tabindex");
+        if (floating) return;
         const rect = details.getBoundingClientRect();
         const delta = Math.min(rect.top - bounds.top, Math.max(0, rect.bottom - bounds.bottom));
         if (delta) body.scrollTop += delta;
       });
     };
     const resize = new ResizeObserver(entries => {
-      if (!details.hidden && entries.some(entry => entry.target === details.parentElement)) revealDetails();
+      cancelInaccessible();
+      clampPill();
+      if (!details.hidden && entries.some(entry => entry.target === details.parentElement || entry.target === details)) revealDetails();
       if (bar.hidden) return;
       if ((!cancelAll.hidden || details.contains(discard)) && !resizeFrame) resizeFrame = win.requestAnimationFrame(() => {
         resizeFrame = 0;
@@ -320,6 +384,8 @@ export class DictationBar {
       } else rove(bar.querySelector('[tabindex="0"]'));
     });
     resize.observe(slot);
+    resize.observe(details);
+    resize.observe(pill);
     this.cleanups.push(() => {
       resize.disconnect();
       win.cancelAnimationFrame(resizeFrame);
@@ -338,7 +404,8 @@ export class DictationBar {
       // and an ordinary review accept can escalate to a storage override.
       const primary = recording ? stop : disclosure ? consent : review ? accept
         : failed ? (ctrl.canRetry ? retry : again) : busy ? cancel : mic;
-      const actionKey: HTMLButtonElement | string = primary === accept && ctrl.error ? "override" : primary;
+      const override = review && ctrl.allowOverride;
+      const actionKey: HTMLButtonElement | string = primary === accept && override ? "override" : primary;
       if (actionKey !== previousAction) this.settleUntil = performance.now() + 350;
       previousAction = actionKey;
       if (watching !== busy) {
@@ -357,14 +424,15 @@ export class DictationBar {
         } else observer.disconnect();
       }
 
-      const detail = currentDetail = disclosure ? "disclosure" : review ? (recording ? "live-review" : "review") : failed ? "failed"
-        : ctrl.notice ? "notice" : "";
-      const description = [
+      const pending = recording && review;
+      const detail = disclosure ? "disclosure" : review && !recording ? (override ? "review-override" : "review")
+        : failed ? "failed" : "";
+      const notice = !capability && ctrl.notice ? "Speech policy changed. Dictation is unavailable. Reload to check again." : ctrl.notice;
+      const description = pending ? "Review pending — press Stop." : [
         disclosure ? "Audio will be sent to a remote transcription service. Continue for this browser session?" : "",
-        review ? (recording ? "Review pending — tap Stop."
-          : `Review the transcript before adding it to your ${host.destination} at the current selection.`) : "",
-        !capability && ctrl.notice ? "Speech policy changed. Dictation is unavailable. Reload to check again." : ctrl.notice,
+        review && !override ? `Review the transcript before adding it to your ${host.destination} at the current selection.` : "",
         ctrl.error,
+        notice,
         failed && ctrl.canRetry && capability?.remote ? "Retry may incur another charge." : "",
       ].filter(Boolean).join(" ");
       const phase = ctrl.capture === "requesting" ? "Waiting for microphone…"
@@ -373,8 +441,8 @@ export class DictationBar {
       const completion = !busy && this.added ? (this.undo ? "Dictation added. Undo available." : "Dictation added.") : "";
       const message = [recording ? "Recording" : phase, description, completion].filter(Boolean).join(" ");
       if (status.textContent !== message) status.textContent = message;
-      if (explanation.textContent !== description) explanation.textContent = description;
-      details.toggleAttribute("data-pending", recording && review);
+      if (detail && explanation.textContent !== description) explanation.textContent = description;
+      showPill(detail ? "" : description, pending);
       progress.hidden = recording || !phase;
       progress.textContent = phase;
       processing.hidden = !recording || !phase;
@@ -387,9 +455,12 @@ export class DictationBar {
       badge.hidden = !ctrl.live;
       single.setAttribute("aria-pressed", String(!ctrl.live));
       live.setAttribute("aria-pressed", String(ctrl.live));
-      live.disabled = recording && ctrl.manualOnly;
+      live.disabled = recording && ctrl.replacing;
+      live.toggleAttribute("data-unavailable", recording && ctrl.manualOnly);
+      live.title = live.disabled ? "Record one replacement phrase" : ctrl.manualOnly ? manualNotice : "Insert each phrase after a pause";
       if (stop.hidden && recording) {
         timer.textContent = "00:00";
+        timer.toggleAttribute("data-warning", (capability ?? cap).max_duration_seconds <= 30);
         meter.value = 0;
       }
       levels.hidden = mode.hidden = stop.hidden = !recording;
@@ -399,6 +470,8 @@ export class DictationBar {
       again.hidden = !ctrl.canRecordAgain;
       discard.textContent = failed && !ctrl.canRetry && !ctrl.hasQueuedPhrases ? "Dismiss" : "Discard";
       accept.hidden = !review || recording;
+      accept.textContent = override ? "Add anyway" : "Add to " + host.destination;
+      accept.setAttribute("aria-describedby", explanation.id + " " + transcript.id);
       transcript.hidden = !review || recording;
       if (transcript.textContent !== ctrl.review) transcript.textContent = ctrl.review;
       discard.hidden = recording || !(review || failed);
@@ -415,14 +488,9 @@ export class DictationBar {
       }
       if (!undo.hidden && !this.undo) this.settleUntil = performance.now() + 350;
       undo.hidden = busy || !this.undo;
-      dismiss.hidden = busy || !ctrl.notice;
       details.hidden = !detail;
-      // Float transient live-recording notices before paint so empty-speech
-      // notices appear and clear without shifting the textarea.
-      if (host.destination === "draft" && detail === "notice" && recording) {
-        details.setAttribute("data-floating", "");
-        clampFloating();
-      } else if (!detail) {
+      if (!detail) {
+        details.removeAttribute("tabindex");
         details.removeAttribute("data-floating");
         details.style.removeProperty("--dictation-float-max");
       }
@@ -433,7 +501,7 @@ export class DictationBar {
         previousDetail = detail;
         if (detail) {
           details.scrollTop = 0;
-          if (host.destination === "draft" && details.parentElement) resize.observe(details.parentElement);
+          if (details.parentElement) resize.observe(details.parentElement);
           revealDetails();
         } else if (details.parentElement) resize.unobserve(details.parentElement);
       }
@@ -460,7 +528,12 @@ export class DictationBar {
       this.render();
     });
     fullScreen.addEventListener("change", cancelInaccessible, { signal });
-    const viewportChange = () => { if (!details.hidden && details.hasAttribute("data-floating")) clampFloating(); };
+    const viewportChange = () => {
+      cancelInaccessible();
+      clampPill();
+      if (!details.hidden && details.hasAttribute("data-floating")) clampFloating();
+    };
+    win.addEventListener("resize", cancelInaccessible, { signal });
     win.visualViewport?.addEventListener("resize", viewportChange, { signal });
     win.visualViewport?.addEventListener("scroll", viewportChange, { signal });
     const selection = () => {
@@ -492,6 +565,7 @@ export class DictationBar {
 
   get inserting(): boolean { return this.applying; }
   get busy(): boolean { return this.controller.busy; }
+  clearNotice(): void { this.controller.clearNotice(); }
 
   syncAvailability(): void {
     if (this.area.readOnly || this.host.hasControl?.() === false) this.reset();
@@ -538,6 +612,10 @@ export class DictationBar {
     const end = area.selectionEnd;
     const plan = planDictationInsertion(before, start, end, text);
     if (!plan || this.composing) return { message: "Finish editing before inserting." };
+    if (plan.next === before) {
+      if (start !== plan.caret || end !== plan.caret) area.setSelectionRange(plan.caret, plan.caret);
+      return true;
+    }
     const issue = this.host.fits?.(plan.next);
     if (issue && (!issue.allowOverride || !confirmed)) return issue;
     const scrollTop = area.scrollTop;
@@ -577,6 +655,7 @@ export class DictationBar {
     this.applying = true;
     this.undo = undefined;
     this.added = false;
+    this.controller.notice = "";
     try {
       this.area.value = undo.before;
       this.area.setSelectionRange(undo.start, undo.end);

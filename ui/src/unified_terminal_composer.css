@@ -778,6 +778,13 @@
   padding-bottom: min(calc(.3rem + var(--composer-safe-bottom, 0px)), var(--spare) - 2 * var(--pad));
 }
 /* The dock is the positioned ancestor, outside both clipped scrollports. */
+.persea-unified-composer-dock .dictation-pill {
+  bottom: calc(100% + 6px);
+  --pill-limit: min(26rem, 100% - 1rem - var(--pill-right, 0px) - var(--pill-left, 0px));
+  right: clamp(.5rem + var(--pill-right, 0px), (100% - 68rem) / 2,
+    100% - .5rem - var(--pill-left, 0px) - var(--pill-limit));
+  max-width: var(--pill-limit);
+}
 .persea-unified-composer-dock .dictation-details[data-floating] {
   position: absolute;
   z-index: 1;
@@ -830,21 +837,14 @@
 .persea-unified-composer-dock .attachment-page__composer[data-dictation] .attachment-page__composer-close,
 .persea-unified-composer-dock .dictation-normal .composer-more,
 .persea-unified-composer-dock .dictation-normal .attachment-page__composer-attach { width: 44px; }
-/* A desktop drawer overlays the left side while both editors remain live.
-   Keep the active controls together on the exposed side of the footer. */
-body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
-  .dictation-bar :is(.dictation-cancel, .dictation-cancel-all, .dictation-cancel-all[hidden] + .dictation-discard) {
-  margin-left: auto;
-  margin-right: 0;
+/* Size the actual container so its compact controls, editor and floating
+   notices all use the space exposed beside a resizable desktop drawer. */
+@media (min-width: 720px) and (not (pointer: coarse)) {
+  .persea-unified-composer-dock:has([data-dictation]) {
+    margin-left: max(0px, var(--persea-open-drawer-left, 0px) - var(--composer-pane-left, 0px));
+    margin-right: max(0px, var(--persea-open-drawer-right, 0px) - var(--composer-pane-right, 0px));
+  }
 }
-body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
-  :is(.dictation-details, .dictation-progress) {
-  text-align: right;
-}
-body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
-  .dictation-progress { flex: 0 1 auto; }
-body:has(.persea-docked-drawer[data-open="true"][data-side="left"]) .persea-unified-composer-dock
-  .dictation-bar .dictation-discard { margin-right: 0; }
 .composer-measure {
   position: absolute;
   visibility: hidden;

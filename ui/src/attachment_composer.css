@@ -549,9 +549,49 @@
 .dictation-details:has(.dictation-transcript:not([hidden])) .dictation-explanation {
   color: color-mix(in srgb, currentColor 85%, transparent);
 }
-.dictation-details[data-pending] {
-  border-inline-start: 3px solid var(--persea-accent, #8fc7ff);
-  font-weight: 700;
+.dictation-pill {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(26rem, calc(100% - 1rem));
+  padding: 4px 10px;
+  border: 1px solid var(--persea-chrome-muted-fg, #8191a6);
+  border-radius: .4rem;
+  background: var(--persea-chrome-bg, #1b1e25);
+  color: var(--persea-chrome-fg, #e6edf3);
+  font: 500 12px/1.35 system-ui, sans-serif;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.dictation-pill[data-warning] {
+  border-color: color-mix(in srgb, currentColor 30%, #e79a32);
+  padding-right: 4px;
+}
+.dictation-pill .dictation-dismiss {
+  flex: none;
+  pointer-events: auto;
+  width: 24px;
+  height: 24px;
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: 18px/1 system-ui, sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.dictation-pill[hidden], .dictation-dismiss[hidden] { display: none; }
+@media (pointer: coarse) {
+  .dictation-pill .dictation-dismiss { width: 44px; height: 44px; }
+}
+@keyframes dictation-appear { from { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-pill { animation: dictation-appear 120ms ease-out; }
 }
 .dictation-transcript {
   display: block;
@@ -576,7 +616,6 @@
   background: var(--persea-chrome-control-bg, #282d38);
   cursor: pointer;
 }
-.dictation-dismiss { margin-inline-start: .5em; }
 .dictation-details .dictation-discard { display: block; margin-bottom: .35em; }
 .dictation-details .dictation-discard[hidden] { display: none; }
 .dictation-normal .dictation-mic, .dictation-normal .dictation-undo {
@@ -610,12 +649,13 @@
   text-decoration: underline;
   text-underline-offset: .2em;
 }
-.dictation-mode .dictation-live:disabled {
+.dictation-mode .dictation-live:is(:disabled, [data-unavailable]) {
   background: transparent;
   border-style: dashed;
   text-decoration: line-through;
 }
-.dictation-slot button:focus-visible, .dictation-details button:focus-visible {
+.dictation-slot button:focus-visible, .dictation-details button:focus-visible,
+.dictation-details:focus-visible, .dictation-dismiss:focus-visible {
   outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: -4px;
 }
@@ -661,11 +701,12 @@
   .dictation-processing { animation: dictation-pulse 1.4s ease-in-out infinite; }
 }
 .dictation-time { width: 44px; text-align: center; }
+.dictation-time[data-warning] { color: #ffd18a; background: #482b0b; border-radius: .25rem; }
 .dictation-levels meter { width: 24px; }
 @container dictation (width < 320px) {
   .dictation-mode .dictation-single, .dictation-stop span, .dictation-levels meter { display: none; }
   .dictation-mode .dictation-live { width: 56px; border-radius: .4rem; }
-  .dictation-bar .dictation-stop { width: 44px; }
+  .dictation-bar .dictation-stop { width: var(--action-height, 44px); }
 }
 @container dictation (width < 300px) {
   .dictation-bar:not([data-recording]) button:not(.dictation-cancel) {
@@ -677,7 +718,7 @@
 }
 @container dictation (width < 240px) {
   .dictation-cancel span { display: none; }
-  .dictation-bar .dictation-cancel { width: 44px; }
+  .dictation-bar .dictation-cancel { width: var(--action-height, 44px); }
   .dictation-cancel::before { content: "×"; font-size: 1.25rem; }
 }
 @container dictation (width < 200px) {
@@ -688,7 +729,7 @@
     letter-spacing: -.025em;
   }
   .dictation-bar .dictation-cancel { margin-right: 0; }
-  .dictation-mode .dictation-live { width: 44px; }
+  .dictation-mode .dictation-live { width: var(--action-height, 44px); }
   .dictation-bar button { padding-inline: 1px; font-size: 12px; }
   /* Leave the rightmost target free when the idle action returns. */
   .dictation-bar .dictation-stop { order: 1; }

@@ -12,7 +12,7 @@
   border: 0;
   width: var(--persea-drawer-width, 50vw);
   min-width: 320px;
-  max-width: 85vw;
+  max-width: min(85vw, calc(100vw - 160px));
   height: auto;
   background: transparent;
   color: inherit;

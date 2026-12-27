@@ -4,6 +4,7 @@ import { TranscriptionError } from "./transcription_client";
 
 export interface Recording {
   finish(rotate: boolean): Promise<Blob>;
+  resume?(): void;
   close(): void;
 }
 
@@ -210,6 +211,9 @@ export async function openRecorder(cap: SpeechCapability, signal: AbortSignal, e
     }, 40);
     return {
       close,
+      resume() {
+        if (context?.state !== "running") resume();
+      },
       finish(rotate) {
         const result = clip!(false);
         clip = undefined;

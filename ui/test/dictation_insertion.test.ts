@@ -24,6 +24,8 @@ for (const [before, speech, after] of [
   ["Value |.14", "3.", "Value 3.|.14"],
   ["Use |.", "3.14.", "Use 3.14.|"],
   ["**[old]**", "new.", "**new.|**"],
+  ["**old** next|**bold**", "word", "**old** next word| **bold**"],
+  ["**old\nnext|**", "word", "**old\nnext word| **"],
   ["Hello|world", " beautiful ", "Hello beautiful| world"],
   ["Hello |world", "a", "Hello a| world"],
   ["Hello| world", "a", "Hello a| world"],
@@ -48,6 +50,37 @@ for (const [before, speech, after] of [
   check(!!plan && plan.next.slice(0, plan.caret) + "|" + plan.next.slice(plan.caret) === after
     && draft.slice(0, start) + plan.replacement + draft.slice(end) === plan.next, before);
 }
+for (const mark of ["**", "*", "__", "_", "`", "~~"]) {
+  const first = planDictationInsertion(mark + "old" + mark, mark.length, mark.length + 3, "first")!;
+  const second = planDictationInsertion(first.next, first.caret, first.caret, "second")!;
+  check(first.next === mark + "first" + mark && second.next === mark + "first second" + mark
+    && second.caret === second.next.length - mark.length, "continued Live phrase inside " + mark);
+}
+for (const [template, expected] of [
+  ["* send *old* now", "* send *first second* now"],
+  ["  - * send *old* now", "  - * send *first second* now"],
+  ["> * send *old* now", "> * send *first second* now"],
+  [">* send *old* now", ">* send *first second* now"],
+  [">*old*", ">*first second*"],
+  ["`*.ts` *old* now", "`*.ts` *first second* now"],
+  ["``a_b`` _old_ now", "``a_b`` _first second_ now"],
+  ["`\\*` *old* now", "`\\*` *first second* now"],
+  ["1. * send *old* now", "1. * send *first second* now"],
+  ["foo_bar _old_", "foo_bar _first second_"],
+  ["a_b_c _old_ end", "a_b_c _first second_ end"],
+  ["foo__bar __old__ end", "foo__bar __first second__ end"],
+  ["2 * 3 *old* end", "2 * 3 *first second* end"],
+  ["\\*literal *old*", "\\*literal *first second*"],
+]) {
+  const start = template.indexOf("old");
+  const first = planDictationInsertion(template, start, start + 3, "first")!;
+  const second = planDictationInsertion(first.next, first.caret, first.caret, "second")!;
+  check(second.next === expected, `${template} -> ${second.next}`);
+}
+check(planDictationInsertion("* hello*world*", 7, 7, "big")?.next === "* hello big *world*",
+  "bullet marker must not glue text onto opening emphasis");
+check(planDictationInsertion("foo_bar_baz", 7, 7, "extra")?.next === "foo_bar extra _baz",
+  "intraword underscore must not be treated as closing emphasis");
 const image = "![alt](image.png)";
 const wow = planDictationInsertion("See " + image, 4, 4, "Wow!")!;
 check(wow.next === "See Wow! " + image && wow.caret === 8, "Markdown image opener is not punctuation");

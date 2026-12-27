@@ -32,6 +32,25 @@ function duplicateEnding(left: string, right: string): boolean {
     && !(mark === "." && /\d/.test(right[1] ?? ""));
 }
 
+const delimiters = ["**", "__", "~~", "*", "_", "`"];
+
+function closesMarkdown(left: string, right: string): boolean {
+  const mark = delimiters.find(m => right.startsWith(m));
+  if (!mark) return false;
+  if ((mark === "_" || mark === "__") && new RegExp(`^${mark}[\\p{L}\\p{N}]`, "u").test(right)) return false;
+  let line = left.slice(left.lastIndexOf("\n") + 1)
+    .replace(/^(?:[ \t]*>[ \t]*|(?:[ \t]*(?:[*+-]|\d+[.)])[ \t]+))+/, "");
+  if (mark !== "`") line = line.replace(/(`+)(?:(?!\1).)+?\1/g, "");
+  line = line.replace(/\\./g, "");
+  if (mark !== "`") {
+    line = line.replace(/(\s)(?:\*\*?|__?|~~)(?=\s|$)/g, "$1");
+  }
+  if (mark === "_" || mark === "__") {
+    line = line.replace(/([\p{L}\p{N}])__?(?=[\p{L}\p{N}])/gu, "$1");
+  }
+  return line.split(mark).length % 2 === 0;
+}
+
 export function planDictationInsertion(existing: string, start: number, end: number, transcript: string) {
   let text = normalizeComposedText(transcript).trim();
   if (!text || start < 0 || end < start || end > existing.length) return;
@@ -39,7 +58,7 @@ export function planDictationInsertion(existing: string, start: number, end: num
   const right = existing.slice(end);
   // A selected Markdown span owns its delimiters. Separating them
   // from the replacement changes the Markdown grammar.
-  if (["**", "__", "~~", "*", "_", "`"].some(mark => left.endsWith(mark) && right.startsWith(mark))) {
+  if (delimiters.some(mark => left.endsWith(mark) && right.startsWith(mark))) {
     return { replacement: text, next: left + text + right, caret: start + text.length };
   }
   // Coalescing a lone mark must never turn a replacement into a deletion.
@@ -51,6 +70,7 @@ export function planDictationInsertion(existing: string, start: number, end: num
   const reuse = canCoalesce && !image && duplicateEnding(text, right);
   if (reuse) text = text.slice(0, -1);
   const phrase = (needsSeparator(left, text) ? " " : "") + text;
-  const replacement = phrase + (image || needsSeparator(text, right) ? " " : "");
+  const separate = image || (needsSeparator(text, right) && !(start === end && closesMarkdown(left, right)));
+  const replacement = phrase + (separate ? " " : "");
   return { replacement, next: left + replacement + right, caret: start + phrase.length + (reuse ? 1 : 0) };
 }

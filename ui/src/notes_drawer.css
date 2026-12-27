@@ -847,3 +847,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes__editor::placeholder {
   background: var(--notes-surface);
   color: var(--notes-text);
 }
+.persea-notes__body .dictation-pill {
+  bottom: 6px;
+  right: 8px;
+  background: var(--notes-surface);
+  color: var(--notes-text);
+}
