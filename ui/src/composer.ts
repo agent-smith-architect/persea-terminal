@@ -744,7 +744,7 @@ export class Composer {
         fits: value => {
           if (!this.fitsDraft(value)) return { message: "Draft exceeds the 256 KiB paste limit. Trim it before inserting." };
           if (new TextEncoder().encode(this.serializeStoredDraft(value, Date.now())).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
-            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Add to draft to continue without offline recovery.", allowOverride: true };
+            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Add anyway to continue without offline recovery.", allowOverride: true };
           }
         },
         changed: () => { if (!this.destroyed) this.render(); },
@@ -778,7 +778,7 @@ export class Composer {
       footer.append(actions);
       this.dictation.normal.append(header, footer);
       this.installCompactActions(this.dictation, headerActions);
-      this.panel.append(body, this.dictation.slot);
+      this.panel.append(body, this.dictation.slot, this.dictation.pill);
     } else {
       footer.append(this.status, actions);
       this.panel.append(this.grip, header, ...editor.slice(1), footer);
@@ -1361,10 +1361,21 @@ export class Composer {
 
   remeasureInset(): void {
     if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
+    this.syncPaneOffsets();
     // The dock itself is observed. A detail reveal isn't a viewport change.
     if (this.holdDictationHeight && this.textarea.clientWidth === this.measuredEditorWidth
       && this.panel.style.getPropertyValue("--persea-composer-inset-budget") === `${Math.floor(this.options.insetBudget())}px`) return;
     this.scheduleAutoGrow();
+  }
+
+  private syncPaneOffsets(): void {
+    if (!this.dictation) return;
+    // Drawers are viewport-wide overlays. Subtract the space outside this
+    // terminal before reserving any of a split pane's own width.
+    const pane = this.options.page.getBoundingClientRect();
+    const style = this.options.dock.style;
+    style.setProperty("--composer-pane-left", pane.left + "px");
+    style.setProperty("--composer-pane-right", window.innerWidth - pane.right + "px");
   }
 
   applyPreferences(preferences: PreferencesV1): void {
@@ -1565,6 +1576,7 @@ export class Composer {
     if (!open) this.closeOverflow?.();
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
+    if (open) this.syncPaneOffsets();
     if (!open) {
       this.dictation?.reset();
       this.setHistoryOpen(false);
@@ -1589,6 +1601,7 @@ export class Composer {
   private send(event: Event, refocusTerminal = true, flattenLines = false): void {
     if (this.dictation?.busy || this.dictation?.blocksTap(event)) { event.preventDefault(); return; }
     if (!event.isTrusted || this.destroyed) return;
+    this.dictation?.clearNotice();
     event.preventDefault();
     // A held Insert changes nothing: the pending one still owns the
     // composer's delivery state.

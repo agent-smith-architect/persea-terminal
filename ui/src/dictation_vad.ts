@@ -16,6 +16,8 @@ export class DictationVAD {
   private flatFrames = 0;
   private firstEnergy?: number;
   voiced = false;
+  // Noise suppression can deliver exact zeros even on a healthy clock.
+  allZeroOnly = true;
 
   get hasEnergy(): boolean { return this.firstEnergy !== undefined; }
 
@@ -29,7 +31,8 @@ export class DictationVAD {
     if (this.voiced) this.lastVoice = elapsed;
   }
 
-  sample(db: number, elapsed: number): "continue" | "rotate" | "idle" {
+  sample(db: number, elapsed: number, allZero = false): "continue" | "rotate" | "idle" {
+    if (!allZero) this.allZeroOnly = false;
     // A fan just above onset can otherwise hold the speech gate open
     // forever. Require many consecutive, nearly identical quiet frames.
     // Never unclassify a phrase that preceded the stationary interval.

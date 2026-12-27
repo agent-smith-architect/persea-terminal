@@ -309,6 +309,7 @@ export class DockedDrawer {
     }
     if (!wasOpen) {
       if (this.win.matchMedia?.(FULL_SCREEN_DRAWER).matches) coordinatorFor(this.win.document).cancel();
+      else coordinatorFor(this.win.document).recheck();
       this.options.onOpenChange?.(true);
     }
     return true;
@@ -420,6 +421,7 @@ export class DockedDrawer {
     this.element.dataset.side = this.activeSide;
     this.resizeHandle.setAttribute("aria-valuenow", String(this.prefs.widthPct));
     this.syncDynamicCSS();
+    if (this.openState) coordinatorFor(this.win.document).recheck();
     this.options.onGeometryChange?.(this.currentPrefs);
   }
 
@@ -430,6 +432,8 @@ export class DockedDrawer {
       decls.push(`--persea-drawer-top: ${this.topInsetPx}px;`);
     }
     const rules = [`${sel} { ${decls.join(" ")} }`];
+    // The top-layer drawer and the Composer dock are in separate subtrees.
+    rules.push(`body:has(${sel}[data-open="true"]) { --persea-open-drawer-${this.activeSide}: clamp(320px, ${this.prefs.widthPct}vw, min(85vw, calc(100vw - 160px))); }`);
     if (this.mobileVV) {
       rules.push(`${sel} { top: ${this.mobileVV.top}px; height: ${this.mobileVV.height}px; bottom: auto; padding-bottom: 0; }`);
     }

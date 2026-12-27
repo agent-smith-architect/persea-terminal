@@ -1,4 +1,4 @@
-import { DictationController, DictationCoordinator, type DictationTarget } from "../src/dictation_controller";
+import { DictationController, DictationCoordinator, manualNotice, type DictationTarget } from "../src/dictation_controller";
 import { openRecorder, type RecorderEvents } from "../src/dictation_recorder";
 import { DictationVAD, dbFS } from "../src/dictation_vad";
 import { transcribe, TranscriptionError } from "../src/transcription_client";
@@ -92,19 +92,22 @@ async function clockTraces(): Promise<void> {
     for (const [key, value] of Object.entries(mocks)) Object.defineProperty(globalThis, key, { configurable: true, value });
     for (const [trace, expected] of [
       ["one duplicate", 1720], ["280ms", 1720], ["400ms", 1720], ["quantized", 1720],
-      ["interrupted", 2280], ["400ms cap", 45000], ["interrupted cap", 45000],
+      ["interrupted", 2040], ["400ms cap", 45000], ["interrupted cap", 45000],
       ["late stall cap", 45000], ["late freeze cap", 45000],
-      ["frozen", 1680], ["zeros", 1560], ["zeros + stalls", 1560], ["quiet", 3200], ["zero reset", 2800],
+      ["frozen", 3000], ["zeros", 2520], ["zeros + stalls", 3600], ["quiet", 3200], ["zero reset", 2800],
+      ["early speech", 1240], ["after silence", 3520],
     ] as const) {
       now = audioTime = reads = 0;
       const s = setup(false, openRecorder);
       await s.ctrl.start();
       s.ctrl.setLive(true);
-      const manual = trace === "frozen" || trace === "zeros" || trace === "zeros + stalls";
+      const manual = trace === "frozen";
+      const zeros = trace.startsWith("zeros");
       const quiet = trace === "quiet" || trace === "zero reset";
       let advanced = 0;
       for (now = 40; now <= expected; now += 40) {
-        const duplicate = trace === "frozen" || (trace === "one duplicate" && now === 1000)
+        const duplicate = trace === "frozen" || (trace === "early speech" && now < 280)
+          || (trace === "one duplicate" && now === 1000)
           || (trace.startsWith("interrupted") && now >= 1000 && now < 1240)
           || (trace === "late stall cap" && now >= 44800 && now < 46160)
           || (trace === "late freeze cap" && now >= 44800)
@@ -113,16 +116,18 @@ async function clockTraces(): Promise<void> {
         const next = duplicate ? audioTime : trace === "quantized" ? Math.floor(now / 100) * 100 : now;
         if (next > audioTime) advanced++;
         audioTime = next;
-        level = trace.startsWith("zeros") || (trace === "zero reset" && now !== 1400) ? 0
+        level = trace === "early speech" ? (now <= 440 ? 0.1 : 0)
+          : trace === "after silence" ? (now > 2520 && now <= 2720 ? 0.1 : 0)
+          : zeros || (trace === "zero reset" && now !== 1400) ? 0
           : !quiet && (now <= 920 || trace.endsWith("cap")) ? 0.1 : 0.000316;
         sample();
         if (s.ctrl.processing !== "idle" || s.ctrl.manualOnly) break;
       }
       if (s.ctrl.manualOnly !== manual || s.ctrl.live === manual || reads !== advanced
-        || now !== (quiet ? expected + 40 : expected) || (manual && !s.ctrl.notice.includes("Live detection unavailable"))) {
+        || now !== (quiet || zeros ? expected + 40 : expected) || manual !== s.ctrl.notice.includes("Live detection unavailable")) {
         failures.push(trace + " at " + now + "ms, manual=" + s.ctrl.manualOnly + ", reads=" + reads + "/" + advanced);
       }
-      if (manual || quiet) s.ctrl.stop();
+      if (manual || quiet || zeros) s.ctrl.stop();
       await tick();
       if (s.requests() !== (quiet ? 0 : 1)) failures.push(trace + " uploads=" + s.requests());
       s.ctrl.cancel();
@@ -138,6 +143,57 @@ async function clockTraces(): Promise<void> {
 
 async function run(): Promise<void> {
   await clockTraces();
+  for (const live of [true, false]) {
+    const s = setup();
+    await s.ctrl.start();
+    s.ctrl.setLive(live);
+    s.sample(undefined, 0);
+    s.sample(undefined, 3000);
+    check(s.ctrl.manualOnly && !s.ctrl.live && !!s.ctrl.notice === live, "only Live announces clock fallback");
+    for (let t = 3040; t < 3280; t += 40) s.sample(-20, t);
+    check(s.ctrl.manualOnly && !s.ctrl.live, "wait for continuous progress");
+    s.sample(-80, 3280);
+    check(!s.ctrl.manualOnly && s.ctrl.live === live && !s.ctrl.notice, "recover prior mode");
+    s.sample(-80, 4040);
+    await tick();
+    check(s.requests() === Number(live), "speech during manual recovery rotates immediately after pause");
+    s.ctrl.cancel();
+  }
+  for (const tail of [40, 399, 400, 800]) {
+    const s = setup();
+    await s.ctrl.start();
+    s.ctrl.setLive(true);
+    for (let i = 0; i < 5; i++) {
+      s.phrase(i * 1200);
+      await tick();
+      s.reply("phrase");
+      await tick();
+    }
+    s.sample(-20, 6000 + tail);
+    s.ctrl.stop();
+    await tick();
+    check(s.requests() === (tail < 400 ? 5 : 6), "filter only brief later spikes " + tail);
+    if (tail >= 400) { s.reply(""); await tick(); }
+    check(!s.ctrl.busy && !s.ctrl.notice && s.results.length === 5, "no empty notice after success");
+  }
+  for (const outcome of ["stop", "cancel", "failure"]) {
+    const s = setup();
+    await s.ctrl.start();
+    s.ctrl.setLive(true);
+    s.phrase(0);
+    await tick();
+    s.reply("");
+    await tick();
+    if (outcome === "cancel") s.ctrl.cancel();
+    else if (outcome === "failure") {
+      s.phrase(1200);
+      await tick();
+      s.fail();
+      await tick();
+      s.ctrl.discard();
+    } else s.ctrl.stop();
+    check(!s.ctrl.busy && s.ctrl.notice === (outcome === "stop" ? "No speech detected" : ""), "empty " + outcome);
+  }
   const vad = new DictationVAD();
   check(vad.sample(-80, 30_000) === "idle" && !vad.voiced, "idle");
   check(dbFS(new Float32Array([0.1, -0.1])) < -19, "RMS");
@@ -187,24 +243,29 @@ async function run(): Promise<void> {
     await tick();
     next.reply(" ");
     await tick();
-    check(next.ctrl.notice === "No speech detected", "empty phrase notice");
+    check(!next.ctrl.notice, "empty phrase stays silent during recording");
     next.phrase(1200);
     await tick();
     if (review) next.edit();
     next.reply("speech");
     await tick();
     check(!next.ctrl.notice && (review ? next.ctrl.review : next.draft()) === "speech", "clear stale empty notice");
-    next.ctrl.cancel();
+    next.ctrl.stop();
+    if (review) next.ctrl.discard();
+    check(!next.ctrl.notice && !next.ctrl.busy, "recognized text counts even after review discard");
   }
 
   for (const reason of ["manual", "interrupt", "limit", "recovered"]) {
     const s = setup();
     await s.ctrl.start();
     s.ctrl.setLive(true);
+    s.sample(-70, 29_960);
     s.sample(undefined, 30_000);
     check(s.ctrl.capture === "recording" && !s.requests(), "missing analysis is not silence");
     if (reason === "manual") {
-      s.sample(undefined, 31_520);
+      s.sample(undefined, 32_500);
+      check(s.ctrl.live && !s.ctrl.notice, "allow device startup");
+      s.sample(undefined, 33_000);
       check(!s.ctrl.live && s.ctrl.manualOnly && s.ctrl.notice.includes("Live detection unavailable"), "manual fallback");
       s.ctrl.setLive(true);
       check(!s.ctrl.live, "no reactivation without analysis");
@@ -235,16 +296,27 @@ async function run(): Promise<void> {
   await tick();
   redo.ctrl.recordAgain();
   await tick();
-  check(redo.requests() === 1 && redo.ctrl.capture === "recording" && redo.ctrl.manualOnly, "hold B while replacing A");
+  check(redo.requests() === 1 && redo.ctrl.capture === "recording" && !redo.ctrl.live, "hold B while replacing A");
+  redo.ctrl.setLive(true);
+  check(!redo.ctrl.live, "replacement is always one clip");
+  redo.interrupted();
+  await tick();
+  redo.reply(" ");
+  await tick();
+  check(redo.ctrl.canRecordAgain && redo.ctrl.hasQueuedPhrases && redo.requests() === 2
+    && redo.ctrl.error === "No speech detected. Record a replacement or discard."
+    && redo.ctrl.notice.includes("disconnected"), "empty replacement must hold B and preserve interruption");
+  redo.ctrl.recordAgain();
+  await tick();
   redo.ctrl.stop();
   await tick();
   redo.reply("replacement A");
   await tick();
-  check(redo.requests() === 2 && redo.ctrl.review === "replacement A", "replacement precedes B");
+  check(redo.requests() === 3 && redo.ctrl.review === "replacement A" && !redo.ctrl.notice, "replacement precedes B");
   redo.ctrl.accept();
   redo.reply("B");
   await tick();
-  check(redo.requests() === 3 && redo.ctrl.review === "B", "preserve B for explicit review");
+  check(redo.requests() === 4 && redo.ctrl.review === "B", "preserve B for explicit review");
   redo.ctrl.cancel();
 
   for (const code of ["audio_upload_incomplete", "invalid_audio_request", "speech_policy_changed"] as const) {
@@ -277,8 +349,9 @@ async function run(): Promise<void> {
   const intermittent = setup();
   await intermittent.ctrl.start();
   intermittent.ctrl.setLive(true);
-  for (let t = 0; t <= 1640; t += 40) intermittent.sample(t % 120 === 0 ? -20 : undefined, t);
-  check(intermittent.ctrl.manualOnly && !intermittent.ctrl.live, "intermittent clock progress cannot reset recovery");
+  for (let t = 0; t <= 3640; t += 40) intermittent.sample(t % 120 === 0 ? -20 : undefined, t);
+  check(!intermittent.ctrl.manualOnly && intermittent.ctrl.live && !intermittent.requests(),
+    "intermittent progress neither freezes the clock nor confirms speech");
   intermittent.ctrl.cancel();
   const stable = setup();
   await stable.ctrl.start();
@@ -427,8 +500,53 @@ async function run(): Promise<void> {
     check(expiring.ctrl.canRetry, "failed recording retained briefly");
     expire!();
     expiring.ctrl.retry();
-    check(!expiring.ctrl.busy && !expiring.ctrl.canRetry && expiring.requests() === 1, "audio expired");
+    check(!expiring.ctrl.busy && !expiring.ctrl.canRetry && expiring.requests() === 1
+      && expiring.ctrl.notice === "Failed recording expired.", "audio expired");
   } finally { globalThis.setTimeout = schedule; }
+  const expiredSilence = setup();
+  expiredSilence.ctrl.live = true;
+  await expiredSilence.ctrl.start();
+  expiredSilence.phrase(0);
+  await tick();
+  check(expiredSilence.requests() === 1 && expiredSilence.ctrl.busy, "first Live phrase in flight");
+  for (let ms = 1240; ms <= 31_240; ms += 40) expiredSilence.sample(-90, ms);
+  check(expiredSilence.ctrl.notice === "Stopped after 30 s of silence" && expiredSilence.ctrl.busy,
+    "silence notice appears while earlier phrase is still in flight");
+  expiredSilence.ctrl.expireNotice();
+  check(expiredSilence.ctrl.notice === "", "silence notice expired visually");
+  expiredSilence.reply("");
+  await tick();
+  check(!expiredSilence.ctrl.busy && expiredSilence.ctrl.notice === "",
+    "delayed empty reply must not resurrect No speech detected after expired silence notice");
+
+  const editedAfterSilence = setup();
+  editedAfterSilence.ctrl.live = true;
+  await editedAfterSilence.ctrl.start();
+  editedAfterSilence.phrase(0);
+  await tick();
+  for (let ms = 1240; ms <= 31_240; ms += 40) editedAfterSilence.sample(-90, ms);
+  check(editedAfterSilence.ctrl.notice === "Stopped after 30 s of silence" && editedAfterSilence.ctrl.busy,
+    "silence notice visible before user edit");
+  editedAfterSilence.ctrl.edited();
+  check(editedAfterSilence.ctrl.notice === "", "editing clears silence notice");
+  editedAfterSilence.reply("");
+  await tick();
+  check(!editedAfterSilence.ctrl.busy && editedAfterSilence.ctrl.notice === "",
+    "delayed empty reply after user-cleared silence notice must not resurrect No speech detected");
+
+  const expiredManual = setup();
+  expiredManual.ctrl.live = true;
+  await expiredManual.ctrl.start();
+  expiredManual.sample(undefined, 3000);
+  check(expiredManual.ctrl.notice === manualNotice, "manual fallback notice appeared");
+  expiredManual.ctrl.expireNotice();
+  expiredManual.ctrl.stop();
+  await tick();
+  expiredManual.reply("");
+  await tick();
+  check(!expiredManual.ctrl.busy && expiredManual.ctrl.notice === "No speech detected",
+    "expired fallback notice during capture must still report empty final result");
+
   console.log("dictation controller and VAD passed");
 }
 void run();

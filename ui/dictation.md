@@ -46,11 +46,27 @@ keeping keys away from the old pane without focusing the new textarea.
 The polite status announces completion. During Live recording a pulsing
 dot indicates processing without announcing each upload. It stays still
 when reduced motion is requested.
-Disclosure, review and failure details appear below the editor. The local
+Disclosure, stopped review and failure details appear below the editor. The local
 editor body scrolls to reveal them on entry and when its size changes.
 When Composer has less than 40 px for the body, a scrollable panel above
-the footer keeps the explanation and actions visible. **Review pending**
-means automatic placement has paused. Tap **Stop** to review the transcript.
+the footer keeps the explanation and actions visible. Tab into a floating
+or overflowing **Dictation details** region to scroll with Page Down or arrows.
+On desktop a standalone Composer fits beside either side of a resizable drawer;
+in a workspace split, dictation cancels if a drawer covers the pane with too
+little room for controls.
+
+Passive notices float above Composer or inside the Notes editor without
+moving the text or controls. **Review pending** stays visible until you
+press **Stop** to review the transcript. A session with no recognized text
+shows **No speech detected** for four seconds after the queue finishes.
+An empty phrase during Live capture stays quiet. Any recognized phrase,
+even one discarded in review, suppresses the empty notice for that session.
+Canceling, discarding a failed phrase or stopping on the silence timeout also
+suppresses it. The silence timeout and Live fallback notices last eight seconds.
+Other warnings stay until dismissed with **×**, editing, undoing, sending,
+starting a new recording or leaving the editor. The polite status announces each notice
+without another announcement when its timer expires.
+
 Composer holds its height across dictated edits until a manual edit, grip
 resize or viewport change. Each append follows the new text inside the
 editor if the selection ended at the end of the draft and the view was
@@ -71,7 +87,10 @@ within 24 px of the bottom. Scrolling up keeps the reading position.
    as an edit. Single matching sentence endings at either boundary are reused,
    with the caret placed after a reused ending for the next phrase. A lone
    punctuation transcript preserves the mark when replacing selected text, and
-   a Markdown image opener (`![`) always stays intact.
+   a Markdown image opener (`![`) always stays intact. Continued phrases
+   stay inside paired Markdown emphasis, strikethrough and inline code on
+   the same line. A punctuation-only result that changes no text preserves
+   the previous **Undo dictation**.
 4. **Stop** lets the queue finish. **Cancel** aborts the current operation.
    Escape cancels disclosure, microphone access, capture and transcription.
    A finished review or failure requires an explicit choice. With multiple
@@ -91,15 +110,18 @@ server before the microphone stops.
 
 Placement checks the size of the prospective draft before editing. A Composer
 draft over 128 KiB after JSON serialization or a note over the 256 KiB local
-backup budget needs **Add to draft** or **Add to note** after a warning. Trim the draft
+backup budget needs **Add anyway** after a warning. The warning scrolls
+into view and the 350 ms tap guard starts again. Trim the draft
 first to keep offline recovery. A terminal paste over 256 KiB including staged
 paths and framing, or a note over 1 MiB of UTF-8, requires trimming before the
 transcript can be inserted.
 
 ## Capture and recovery
 
-The level meter updates about 12 times a second and stays static with reduced
-motion. The timer shows total elapsed time. The browser records mono where
+The level meter updates about 12 times a second. With reduced motion it
+shows three levels, empty for silence or unavailable input, half for quiet
+audio and full at −35 dBFS or louder. The timer shows total elapsed time
+and highlights the final 30 seconds. The browser records mono where
 available, preferring WebM/Opus then Ogg/Opus at 32 kbps, then MP4/AAC at
 64 kbps. It retries recorder construction without the bitrate hint when needed.
 
@@ -107,8 +129,10 @@ Live mode starts recording before classifying audio. It samples energy every
 40 ms, estimates background noise and uses separate speech and silence
 thresholds. A sustained, nearly flat background hum raises the noise estimate.
 After confirmed speech, about 800 ms of silence closes a phrase. **Stop** also
-keeps short bursts below the usual 120 ms confirmation time, so a quick final
-word is included. Silence alone is discarded in Live mode.
+keeps short bursts below the usual 120 ms confirmation time. After a phrase
+has been submitted, Stop skips an unconfirmed tail shorter than 400 ms
+to avoid uploading a click. A first utterance or a longer tail retains
+even a brief burst of energy.
 After 30 seconds it prefers a shorter pause and at 45 seconds it forces a cut.
 Thirty seconds without speech ends the session. Capture is capped at the
 smaller of the advertised duration and five minutes. Restarting a recorder
@@ -119,16 +143,22 @@ microphone access if the context is still suspended. On a running, unmuted
 input, repeated audio-clock readings are skipped. After 160 ms without
 progress, pause detection is suspended. A suspended context, a muted track
 or a measurement error suspends detection immediately. Recording and byte
-limits continue. After 240 ms of stable measurements the detector restarts
-the pause timer, keeping earlier speech, short bursts of energy and the
-original 45-second clip deadline.
+limits continue. On the first fresh sample the detector restarts the
+pause timer, keeping earlier speech, short bursts of energy and the original
+45-second clip deadline. It counts new speech immediately and waits for
+240 ms of stable measurements before acting on pauses.
 
-About 1.5 seconds of unreliable analysis switches capture to manual Single
-with a notice. An advancing clock with 1.5 seconds of consecutive all-zero
-buffers does the same. Any nonzero sample clears the zero timer, so quiet
-room noise still counts as audio. These checks cannot identify every
-stale nonzero signal. Press **Stop** to submit an uncertain clip even
-without detected speech. An unavailable level reads zero in reduced motion.
+After three seconds without usable clock progress, capture continues in
+Single. Only active Live users or those who try **Live** see a fallback
+notice. The Live button retains the reason and pressing it can resume a
+suspended audio context. After 240 ms of stable progress, Live returns
+automatically if selected. Choosing Single cancels that return.
+
+Noise suppression can produce exact zeros throughout a pause. These samples
+count as silence while the clock advances and never disable Live. If the
+entire clip has been digital silence, **Stop** still submits it for checking,
+subject to the brief tail rule. The first nonzero sample ends that precaution.
+Missing measurements independently protect a possibly audible recording.
 A persistently muted or ended track stops capture. A usable partial recording
 is transcribed for explicit review. Cancellation or loss of ownership always
 discards uncommitted audio.
@@ -147,7 +177,8 @@ door's 75-second upload budget, 200-second transcription budget and
 resubmission. Permanent failures such as oversized audio discard the unusable
 clip immediately. Choose **Redo** to record again or **Dismiss** to finish.
 If more phrases are queued, Redo records one replacement in Single mode
-while later clips wait. **Discard** skips the failed phrase. Subsequent
+while later clips wait. An empty replacement leaves the failure unresolved
+with **Redo** and **Discard** available. **Discard** skips the failed phrase. Subsequent
 phrases require explicit review in either case.
 
 Temporary failures, including HTTP 400 `audio_upload_incomplete`, keep the
@@ -176,7 +207,8 @@ Firefox and WebKit. It samples editor position and height on every frame
 through recording, transcription and Undo, allowing at most 1 CSS px of
 movement. It checks focus, controls, terminal input and resize counters,
 cleanup, CSP and the console. It also checks consecutive multiline edits
-and Undo for zero movement, exercises 95 ms double taps at real button
+and Undo for zero movement, checks notice appearance and dismissal in both
+editors, hit-tests Stop and Cancel beside wide drawers, exercises 95 ms double taps at real button
 coordinates and verifies that switching panes routes physical keys correctly. Direct invocation with
 `node test/run_dictation_browser.cjs` defaults to Chromium. Set
 `PERSEA_DICTATION_ENGINE` to select an engine.
