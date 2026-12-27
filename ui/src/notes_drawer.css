@@ -819,12 +819,31 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes__editor::placeholder {
   }
 }
 
-.persea-notes-drawer .dictation-bar {
-  flex: 0 0 auto;
-  max-height: 40%;
-  overflow-y: auto;
-  padding: .35rem .6rem;
-  background: var(--notes-surface);
-  border-top: 1px solid var(--notes-border);
+.persea-notes__footer.dictation-slot {
+  --action-height: 44px;
+  display: grid;
+  box-sizing: border-box;
+  height: 51px;
+  gap: 0;
 }
-.persea-notes__footer .dictation-mic { flex: none; }
+/* Keep the Mic centre directly under Stop, to the left of the timer. */
+.persea-notes__footer .dictation-normal { gap: 8px; padding-right: 86px; }
+.persea-notes__footer .dictation-normal .persea-notes__path { flex: 1 1 0; }
+.persea-notes__footer .dictation-normal .persea-notes__status {
+  flex: 0 0 auto;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container dictation (width < 320px) {
+  .persea-notes__footer .dictation-normal { padding-right: 48px; }
+}
+.persea-notes__body:has(.dictation-details:not([hidden])) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.persea-notes__body .dictation-details {
+  max-height: min(7em, 45%);
+  background: var(--notes-surface);
+  color: var(--notes-text);
+}

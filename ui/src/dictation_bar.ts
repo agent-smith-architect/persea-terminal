@@ -1,4 +1,4 @@
-import type { SpeechCapability } from "./capabilities";
+import { currentSpeech, refreshSpeech, watchSpeech, type SpeechCapability } from "./capabilities";
 import { coordinatorFor, DictationController, type InsertionIssue } from "./dictation_controller";
 import { planDictationInsertion } from "./dictation_insertion";
 import { FULL_SCREEN_DRAWER } from "./docked_drawer_layout";
@@ -6,12 +6,17 @@ import { canRecord } from "./dictation_recorder";
 import { clipboardIcon } from "./clipboard_icons";
 import { bindTapActivation } from "./tap_activation";
 
+let transcriptId = 0;
+
 interface EditorBindings {
+  destination: "draft" | "note";
+  starting?(): void;
   available(): boolean;
   scope(): string | undefined;
   generation(): number;
   hasControl?(): boolean;
   designated?(): boolean;
+  designatePane?(): void;
   authorityGeneration?(): number;
   fits?(value: string): InsertionIssue | undefined;
   changed?(): void;
@@ -24,17 +29,58 @@ interface UndoEdit {
   end: number;
 }
 
+// Native focusgroup and the fallback must never both handle a key.
+function toolbarNavigation(bar: HTMLElement, signal: AbortSignal) {
+  if ("focusGroup" in HTMLElement.prototype) return () => {};
+  const buttons = Array.from(bar.querySelectorAll("button"));
+  const available = () => buttons.filter(b => bar.contains(b) && !b.disabled && b.getClientRects().length);
+  const rove = (preferred?: Element | null) => {
+    const choices = available();
+    const current = choices.find(b => b === bar.ownerDocument.activeElement)
+      ?? choices.find(b => b === preferred) ?? choices[0];
+    for (const b of buttons) {
+      if (!bar.contains(b)) b.removeAttribute("tabindex");
+      else b.tabIndex = b === current ? 0 : -1;
+    }
+  };
+  bar.addEventListener("focusin", () => rove(), { signal });
+  bar.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const choices = available();
+    const index = choices.findIndex(b => b === event.target);
+    if (index < 0) return;
+    const last = choices.length - 1;
+    let target: number;
+    if (event.key === "Home") target = 0;
+    else if (event.key === "End") target = last;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const forward = (event.key === "ArrowRight") !== (getComputedStyle(bar).direction === "rtl");
+      target = (index + (forward ? 1 : last)) % choices.length;
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+    choices[target].focus({ preventScroll: true });
+  }, { signal });
+  return rove;
+}
+
 // Both hosts already commit input events (including native historyUndo).
 // The fallback dispatches the same event exactly once.
 export class DictationBar {
   readonly mic: HTMLButtonElement;
-  readonly element: HTMLDivElement;
+  readonly slot: HTMLDivElement;
+  readonly normal: HTMLDivElement;
+  readonly details: HTMLDivElement;
+  readonly undoButton: HTMLButtonElement;
+  private reveal?: number;
   private readonly controller: DictationController;
   private readonly cleanups: (() => void)[] = [];
   private readonly listeners = new AbortController();
   private revision = 0;
   private generation = 0;
   private applying = false;
+  private added = false;
+  private settleUntil = 0;
   private composing = false;
   private undo?: UndoEdit;
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -43,13 +89,24 @@ export class DictationBar {
   constructor(private readonly area: HTMLTextAreaElement, cap: SpeechCapability, private readonly host: EditorBindings) {
     const doc = area.ownerDocument;
     const win = doc.defaultView!;
-    const bar = this.element = doc.createElement("div");
+    const slot = this.slot = doc.createElement("div");
+    slot.className = "dictation-slot";
+    const normal = this.normal = doc.createElement("div");
+    normal.className = "dictation-normal";
+    const details = this.details = doc.createElement("div");
+    details.className = "dictation-details";
+    const bar = doc.createElement("div");
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "Dictation");
+    bar.setAttribute("focusgroup", "toolbar wrap");
     bar.className = "dictation-bar";
     const status = doc.createElement("span");
     status.className = "dictation-status";
     status.setAttribute("aria-live", "polite");
+    slot.append(normal, bar, status);
     const transcript = doc.createElement("span");
     transcript.className = "dictation-transcript";
+    transcript.id = "dictation-transcript-" + ++transcriptId;
     const countdown = doc.createElement("span");
     countdown.className = "dictation-countdown";
     const timer = doc.createElement("span");
@@ -57,7 +114,8 @@ export class DictationBar {
     const meter = doc.createElement("meter");
     meter.setAttribute("aria-label", "Microphone level");
     const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
-    const supported = canRecord(cap);
+    let capability = currentSpeech(doc, cap);
+    let supported = !!capability && canRecord(capability);
     const fullScreen = win.matchMedia(FULL_SCREEN_DRAWER);
     const accessible = () => {
       if (doc.hidden || doc.visibilityState === "hidden" || !area.isConnected || area.hidden || area.closest("[inert]")) return false;
@@ -67,9 +125,11 @@ export class DictationBar {
       const drawer = fullScreen.matches && doc.querySelector('.persea-docked-drawer[data-open="true"]');
       return !drawer || drawer.contains(area);
     };
-    const eligible = () => supported && !area.readOnly && host.hasControl?.() !== false && host.available() && accessible();
+    const editable = () => !area.readOnly && host.hasControl?.() !== false && host.available() && accessible();
+    const eligible = () => supported && editable();
     const available = () => eligible() && host.designated?.() !== false;
-    const ctrl = this.controller = new DictationController(cap, coordinatorFor(doc), {
+    const ctrl = this.controller = new DictationController(capability ?? cap, coordinatorFor(doc), {
+      policyChanged: () => { void refreshSpeech(doc); },
       available,
       snapshot: () => ({
         start: area.selectionStart, end: area.selectionEnd, draftRevision: this.revision,
@@ -96,37 +156,144 @@ export class DictationBar {
       // Cancels pointerdown before blur, keeping the owning selection
       // intact for both the initial snapshot and explicit review.
       // Pointerdown precedes focusin. Only a fresh Mic activation may
-      // designate a sibling pane. The controller rechecks after focus.
-      const canTap = () => id === "mic" && !ctrl.busy ? eligible() : available();
-      this.cleanups.push(bindTapActivation(node, action, () => {}, canTap, () => host.generation() + this.generation));
+      // designate a sibling pane. The controller rechecks after designation.
+      const canTap = () => id === "dismiss" ? accessible()
+        : id === "undo" ? editable() && host.designated?.() !== false
+        : id === "mic" && !ctrl.busy ? eligible() : available();
+      this.cleanups.push(bindTapActivation(node, event => {
+        if (id === "dismiss" || !this.blocksTap(event)) action();
+      }, () => {}, canTap, () => host.generation() + this.generation));
       return node;
     };
-    this.mic = button("mic", "Mic", () => {
-      if (ctrl.capture === "recording") ctrl.stop();
-      else {
-        if (host.designated?.() === false) area.focus({ preventScroll: true });
-        void ctrl.start();
+    let handoff = false;
+    const mic = this.mic = button("mic", "Mic", () => {
+      if (ctrl.busy) return;
+      const fromOtherFocus = doc.activeElement !== area && doc.activeElement !== mic;
+      handoff = host.designated?.() === false || fromOtherFocus;
+      if (host.designated?.() === false) host.designatePane?.();
+      void ctrl.start();
+      if (handoff && ctrl.busy && available()) {
+        // Keep physical keys (Escape, Ctrl+Enter) out of any focused terminal
+        // without focusing the textarea (which would summon a touch keyboard).
+        const target = ctrl.capture === "disclosure" ? consent : cancel;
+        target.focus({ preventScroll: true });
       }
     });
-    this.mic.replaceChildren(clipboardIcon("microphone"));
+    const badge = doc.createElement("span");
+    badge.className = "dictation-badge";
+    badge.textContent = "LIVE";
+    mic.replaceChildren(clipboardIcon("microphone"), badge);
+    const undo = this.undoButton = button("undo", "↶", () => this.undoLast());
+    undo.hidden = true;
+    undo.setAttribute("aria-label", undo.title = "Undo dictation");
+
+    const cancel = button("cancel", "", () => ctrl.cancel());
+    const cancelLabel = doc.createElement("span");
+    cancelLabel.textContent = "Cancel";
+    cancel.append(cancelLabel);
+    const cancelAll = button("cancel-all", "Cancel all", () => ctrl.cancel());
+    cancel.setAttribute("aria-label", cancel.title = "Cancel dictation");
+    const mode = doc.createElement("div");
+    mode.className = "dictation-mode";
+    mode.setAttribute("role", "group");
+    mode.setAttribute("aria-label", "Recording mode");
     const single = button("single", "Single", () => ctrl.setLive(false));
-    const live = button("live", "Live", () => ctrl.setLive(true));
-    live.title = "Insert each phrase after a pause";
-    const stop = button("stop", "Stop", () => ctrl.stop());
-    const cancel = button("cancel", "Cancel", () => ctrl.cancel());
-    const retry = button("retry", "Retry", () => ctrl.retry());
-    const again = button("again", "Record again", () => {
-      if (!ctrl.canRecordAgain) return;
-      ctrl.discard();
-      void ctrl.start();
+    const live = button("live", "Live", () => {
+      // Below 320px Live is the sole toggle, otherwise a segmented pair.
+      ctrl.setLive(single.getClientRects().length ? true : !ctrl.live);
     });
-    const accept = button("accept", "Insert here", () => ctrl.accept());
+    live.title = "Insert each phrase after a pause";
+    mode.append(single, live);
+    const stop = button("stop", "", () => ctrl.stop());
+    stop.setAttribute("aria-label", stop.title = "Stop dictation");
+    const label = doc.createElement("span");
+    label.textContent = "Stop";
+    stop.append(label);
+    const levels = doc.createElement("span");
+    levels.className = "dictation-levels";
+    timer.setAttribute("role", "timer");
+    const processing = doc.createElement("span");
+    processing.className = "dictation-processing";
+    processing.setAttribute("role", "img");
+    processing.setAttribute("aria-label", "Processing recorded speech");
+    levels.append(meter, timer, processing);
+    const progress = doc.createElement("span");
+    progress.className = "dictation-progress";
+    const retry = button("retry", "Retry", () => ctrl.retry());
+    const again = button("again", "Redo", () => ctrl.recordAgain());
+    again.setAttribute("aria-label", again.title = "Record again");
+    const accept = button("accept", "Add to " + host.destination, () => ctrl.accept());
+    accept.setAttribute("aria-describedby", transcript.id);
     const discard = button("discard", "Discard", () => ctrl.discard());
     const consent = button("confirm", "Continue", () => ctrl.confirmRemote());
-    const undo = button("undo", "Undo dictation", () => this.undoLast());
     const dismiss = button("dismiss", "Dismiss", () => ctrl.cancel());
-    bar.append(status, countdown, timer, meter, single, live, stop, consent, transcript, accept, retry, again, discard, cancel, undo, dismiss);
-
+    const explanation = doc.createElement("span");
+    explanation.className = "dictation-explanation";
+    details.append(explanation, transcript, countdown, dismiss);
+    bar.append(cancel, cancelAll, discard, progress, mode, stop, levels, consent, accept, retry, again);
+    const { signal } = this.listeners;
+    // Block a second physical tap on the replacement layer, including
+    // native popover and pointerdown actions. Keyboard and AT clicks pass.
+    const block = (event: Event) => {
+      if (!this.blocksTap(event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    slot.addEventListener("pointerdown", block, { capture: true, signal });
+    slot.addEventListener("click", block, { capture: true, signal });
+    const rove = toolbarNavigation(bar, signal);
+    let singleFocused = false;
+    single.addEventListener("focus", () => { singleFocused = true; }, { signal });
+    single.addEventListener("blur", () => {
+      if (single.getClientRects().length) singleFocused = false;
+    }, { signal });
+    let discardFocused = false;
+    discard.addEventListener("focus", () => { discardFocused = true; }, { signal });
+    discard.addEventListener("blur", () => {
+      if (discard.getClientRects().length) discardFocused = false;
+    }, { signal });
+    // In a split under four touch targets wide, keep Cancel all and the
+    // primary action pinned. The head-only Discard stays with the preview
+    // instead of intruding into the restored Insert target.
+    const placeDiscard = () => {
+      const inDetails = host.destination === "draft" && !cancelAll.hidden && slot.clientWidth < 176;
+      if (inDetails === details.contains(discard)) return;
+      const focused = doc.activeElement === discard || (discardFocused && doc.activeElement === doc.body);
+      if (inDetails) {
+        discard.removeAttribute("tabindex");
+        details.prepend(discard);
+      } else {
+        cancelAll.after(discard);
+        rove(focused ? discard : bar.querySelector('[tabindex="0"]'));
+      }
+      if (focused && !discard.hidden) discard.focus({ preventScroll: true });
+      if (!focused) discardFocused = false;
+    };
+    // Moving a button changes the size of the observed editor. Schedule
+    // that write outside ResizeObserver's delivery loop.
+    let resizeFrame = 0;
+    const resize = new ResizeObserver(() => {
+      if (bar.hidden) return;
+      if ((!cancelAll.hidden || details.contains(discard)) && !resizeFrame) resizeFrame = win.requestAnimationFrame(() => {
+        resizeFrame = 0;
+        placeDiscard();
+        rove(doc.activeElement === discard && bar.contains(discard) ? discard : bar.querySelector('[tabindex="0"]'));
+      });
+      if (ctrl.capture === "recording" && !single.getClientRects().length) {
+        if (singleFocused && (doc.activeElement === single || doc.activeElement === doc.body)) {
+          (live.disabled ? stop : live).focus({ preventScroll: true });
+        }
+        singleFocused = false;
+        if (single.tabIndex === 0) rove(live);
+      } else rove(bar.querySelector('[tabindex="0"]'));
+    });
+    resize.observe(slot);
+    this.cleanups.push(() => {
+      resize.disconnect();
+      win.cancelAnimationFrame(resizeFrame);
+    });
+    let previousDetail = "";
+    let requesting = false;
     this.render = () => {
       const focused = doc.activeElement;
       const recording = ctrl.capture === "recording";
@@ -134,8 +301,15 @@ export class DictationBar {
       const review = ctrl.processing === "review";
       const failed = ctrl.processing === "failed";
       const busy = ctrl.busy;
-      const newAction = (recording && stop.hidden) || (review && accept.hidden) || (failed && discard.hidden);
       if (watching !== busy) {
+        this.settleUntil = performance.now() + 350;
+        if (busy) {
+          this.added = false;
+          host.starting?.();
+        } else {
+          singleFocused = false;
+          discardFocused = false;
+        }
         watching = busy;
         if (busy) {
           for (let el: HTMLElement | null = area; el; el = el.parentElement) {
@@ -143,37 +317,51 @@ export class DictationBar {
           }
         } else observer.disconnect();
       }
-      const message = [
+
+      const detail = disclosure ? "disclosure" : review ? (recording ? "live-review" : "review") : failed ? "failed"
+        : ctrl.notice ? "notice" : "";
+      const description = [
         disclosure ? "Audio will be sent to a remote transcription service. Continue for this browser session?" : "",
-        ctrl.capture === "requesting" ? "Waiting for microphone…" : "",
-        recording ? "Recording" : "",
-        ctrl.processing === "transcribing" ? "Transcribing…" : "",
-        ctrl.processing === "flushing" ? "Finishing recording…" : "",
-        review ? "Review transcript" : "",
-        ctrl.notice, ctrl.error,
-        failed && ctrl.canRetry && cap.remote ? "Retry may incur another charge." : "",
+        review ? (recording ? "Review pending. Stop recording to review the transcript."
+          : `Review the transcript before adding it to your ${host.destination} at the current selection.`) : "",
+        !capability && ctrl.notice ? "Speech policy changed. Dictation is unavailable. Reload to check again." : ctrl.notice,
+        ctrl.error,
+        failed && ctrl.canRetry && capability?.remote ? "Retry may incur another charge." : "",
       ].filter(Boolean).join(" ");
+      const phase = ctrl.capture === "requesting" ? "Waiting for microphone…"
+        : ctrl.processing === "transcribing" ? "Transcribing…"
+        : ctrl.processing === "flushing" ? "Finishing recording…" : "";
+      const completion = !busy && this.added ? (this.undo ? "Dictation added. Undo available." : "Dictation added.") : "";
+      const message = [recording ? "Recording" : phase, description, completion].filter(Boolean).join(" ");
       if (status.textContent !== message) status.textContent = message;
-      status.hidden = !message;
-      this.mic.setAttribute("aria-pressed", String(recording));
-      this.mic.disabled = !supported || area.readOnly || host.hasControl?.() === false || (busy && !recording);
-      this.mic.title = !supported ? "Dictation unavailable in this browser"
-        : recording ? "Stop dictation" : ctrl.live ? "Dictate (Live)" : "Dictate (Single)";
-      this.mic.setAttribute("aria-label", this.mic.title);
+      if (explanation.textContent !== description) explanation.textContent = description;
+      progress.hidden = recording || !phase;
+      progress.textContent = phase;
+      processing.hidden = !recording || !phase;
+      bar.toggleAttribute("data-recording", recording);
+      levels.title = phase;
+      mic.disabled = !supported || area.readOnly || host.hasControl?.() === false || busy;
+      mic.title = !capability ? "Dictation unavailable. Reload to check speech policy."
+        : !supported ? "Dictation unavailable in this browser" : ctrl.live ? "Dictate (Live)" : "Dictate (Single)";
+      mic.setAttribute("aria-label", mic.title);
+      badge.hidden = !ctrl.live;
       single.setAttribute("aria-pressed", String(!ctrl.live));
       live.setAttribute("aria-pressed", String(ctrl.live));
-      if (timer.hidden && recording) {
+      live.disabled = recording && ctrl.manualOnly;
+      if (stop.hidden && recording) {
         timer.textContent = "00:00";
         meter.value = 0;
       }
-      timer.hidden = meter.hidden = single.hidden = live.hidden = stop.hidden = !recording;
+      levels.hidden = mode.hidden = stop.hidden = !recording;
       consent.hidden = !disclosure;
-      cancel.hidden = !busy || ctrl.canRecordAgain;
+      cancel.hidden = !busy || (!recording && (failed || review));
+      cancelAll.hidden = recording || !(review || failed) || !ctrl.hasQueuedPhrases;
       again.hidden = !ctrl.canRecordAgain;
-      discard.textContent = failed && !ctrl.canRetry ? "Dismiss" : "Discard";
-      accept.hidden = transcript.hidden = !review;
+      discard.textContent = failed && !ctrl.canRetry && !ctrl.hasQueuedPhrases ? "Dismiss" : "Discard";
+      accept.hidden = !review || recording;
+      transcript.hidden = !review || recording;
       if (transcript.textContent !== ctrl.review) transcript.textContent = ctrl.review;
-      discard.hidden = !(review || failed);
+      discard.hidden = recording || !(review || failed);
       retry.hidden = countdown.hidden = !ctrl.canRetry;
       clearTimeout(this.retryTimer);
       if (ctrl.canRetry) {
@@ -185,21 +373,48 @@ export class DictationBar {
           + "Audio expires in " + remaining + "s.";
         this.retryTimer = setTimeout(this.render, wait > 0 ? Math.min(1000, wait) : 1000);
       }
+      if (!undo.hidden && !this.undo) this.settleUntil = performance.now() + 350;
       undo.hidden = busy || !this.undo;
       dismiss.hidden = busy || !ctrl.notice;
-      bar.hidden = !busy && !ctrl.notice && !this.undo;
-
-      // Preserve keyboard ownership when a focused action disappears.
-      // Pointer taps that kept focus in the editor leave it there.
-      const lostAction = focused instanceof HTMLButtonElement && bar.contains(focused)
-        && (focused.hidden || focused.disabled || (focused === cancel && newAction));
-      if ((focused === this.mic && this.mic.disabled) || lostAction) {
-        const next = disclosure ? consent : review ? accept : ctrl.canRecordAgain ? again
-          : failed ? (retry.hidden || retry.disabled ? discard : retry) : recording ? stop : busy ? cancel : area;
-        if (accessible()) next.focus({ preventScroll: true });
+      details.hidden = !detail;
+      normal.hidden = busy;
+      bar.hidden = !busy;
+      placeDiscard();
+      if (detail !== previousDetail) {
+        previousDetail = detail;
+        if (this.reveal !== undefined) win.cancelAnimationFrame(this.reveal);
+        if (detail) this.reveal = win.requestAnimationFrame(() => {
+          this.reveal = undefined;
+          const body = details.parentElement;
+          if (!body || details.hidden) return;
+          const bounds = body.getBoundingClientRect();
+          const rect = details.getBoundingClientRect();
+          const delta = Math.min(rect.top - bounds.top, Math.max(0, rect.bottom - bounds.bottom));
+          if (delta) body.scrollTop += delta;
+        });
       }
+      const next = disclosure ? consent : recording ? stop : review ? accept : ctrl.canRecordAgain ? again
+        : failed ? (retry.hidden || retry.disabled ? discard : retry) : busy ? cancel : handoff && !mic.disabled ? mic : area;
+      // Only move keyboard focus when its action is replaced. A pointer
+      // tap must neither blur the editor nor summon a software keyboard.
+      const transfer = focused instanceof HTMLButtonElement && (
+        (focused === discard && discard.hidden) || (focused === mic && busy)
+        || (focused === undo && undo.hidden) || (focused === dismiss && dismiss.hidden)
+        || (bar.contains(focused) && (focused.closest("[hidden]") || focused.disabled
+          || (requesting && recording && focused === cancel))));
+      requesting = ctrl.capture === "requesting";
+      if (busy) rove(next);
+      // A pane that just lost designation must not reclaim it via focusin.
+      if (transfer && editable() && host.designated?.() !== false) next.focus({ preventScroll: true });
+      if (!busy) handoff = false;
     };
-    const { signal } = this.listeners;
+    watchSpeech(doc, signal, next => {
+      this.generation++;
+      capability = next;
+      supported = !!next && canRecord(next);
+      if (next) ctrl.updateCapability(next);
+      this.render();
+    });
     fullScreen.addEventListener("change", cancelInaccessible, { signal });
     const selection = () => {
       if (!this.applying && ctrl.busy) ctrl.selectionChanged();
@@ -214,6 +429,20 @@ export class DictationBar {
     this.render();
   }
 
+  blocksTap(event: Event): boolean {
+    return performance.now() < this.settleUntil && (event.type.startsWith("pointer")
+      || (event.type === "click" && (event as MouseEvent).detail > 0));
+  }
+
+  consumeEscape(): boolean {
+    // Consume Escape without closing the editor over a result awaiting a choice.
+    if (!this.busy) return false;
+    if (this.controller.capture !== "idle" || this.controller.processing === "flushing"
+      || this.controller.processing === "transcribing") this.controller.cancel();
+    return true;
+  }
+
+  get inserting(): boolean { return this.applying; }
   get busy(): boolean { return this.controller.busy; }
 
   syncAvailability(): void {
@@ -229,6 +458,7 @@ export class DictationBar {
 
   reset(): void {
     this.generation++;
+    this.added = false;
     this.undo = undefined;
     this.composing = false;
     this.controller.live = false;
@@ -238,12 +468,14 @@ export class DictationBar {
   destroy(): void {
     this.reset();
     this.listeners.abort();
+    if (this.reveal !== undefined) this.area.ownerDocument.defaultView?.cancelAnimationFrame(this.reveal);
     for (const cleanup of this.cleanups) cleanup();
   }
 
   edited(): void {
     this.revision++;
     if (this.applying) return;
+    this.added = false;
     this.controller.edited();
     if (this.undo) {
       this.undo = undefined;
@@ -274,6 +506,7 @@ export class DictationBar {
       area.setSelectionRange(plan.caret, plan.caret);
       if (revision === this.revision) area.dispatchEvent(new Event("input", { bubbles: true }));
       // Retain a single bounded recovery step and never undo over typing.
+      this.added = true;
       this.undo = before.length + plan.next.length <= 1_048_576 ? { before, after: plan.next, start, end } : undefined;
       return true;
     } finally { this.applying = false; }
@@ -282,8 +515,17 @@ export class DictationBar {
   private undoLast(): void {
     const undo = this.undo;
     if (!undo || this.busy || this.area.value !== undo.after) return;
-    this.area.value = undo.before;
-    this.area.setSelectionRange(undo.start, undo.end);
-    this.area.dispatchEvent(new Event("input", { bubbles: true }));
+    this.applying = true;
+    this.undo = undefined;
+    this.added = false;
+    try {
+      this.area.value = undo.before;
+      this.area.setSelectionRange(undo.start, undo.end);
+      this.area.dispatchEvent(new Event("input", { bubbles: true }));
+    } finally {
+      this.applying = false;
+      this.render();
+      this.host.changed?.();
+    }
   }
 }

@@ -25,6 +25,7 @@ interface Editor {
   snapshot(): DictationTarget;
   insert(text: string, confirmed?: boolean): true | InsertionIssue;
   changed(): void;
+  policyChanged?(): void;
   meter(db: number, elapsed: number): void;
 }
 
@@ -52,6 +53,7 @@ export function coordinatorFor(doc: Document): DictationCoordinator {
   return owner;
 }
 
+const manualNotice = "Live detection unavailable. Recording continues until you press Stop.";
 const consentKey = "persea.dictation.remote.v1";
 function disclosed(): boolean {
   try { return sessionStorage.getItem(consentKey) === "yes"; }
@@ -59,6 +61,7 @@ function disclosed(): boolean {
 }
 
 interface Segment {
+  replacing?: boolean;
   audio?: Blob;
   error?: string;
 }
@@ -84,20 +87,48 @@ export class DictationController {
   private vad = new DictationVAD();
   private suspended = false;
   private lastMeter = -Infinity;
+  private unreliableSince?: number;
+  private stableSince?: number;
+  private uncertainClip = false;
+  manualOnly = false;
 
   constructor(
-    private readonly cap: SpeechCapability,
+    private cap: SpeechCapability,
     private readonly coordinator: DictationCoordinator,
     private readonly editor: Editor,
     private readonly record = openRecorder,
     private readonly upload = transcribe,
   ) {}
 
+  updateCapability(cap: SpeechCapability): void { this.cap = cap; }
+
   get busy(): boolean { return !!this.operation; }
+  get hasQueuedPhrases(): boolean { return this.queue.length > 1; }
   get canRecordAgain(): boolean {
-    return this.processing === "failed" && !this.canRetry && this.queue.length === 1;
+    return this.processing === "failed" && !this.canRetry;
   }
   get canRetry(): boolean { return this.processing === "failed" && !!this.queue[0]?.audio; }
+
+  recordAgain(): void {
+    if (!this.canRecordAgain || !this.current()) return;
+    if (!this.hasQueuedPhrases) {
+      this.discard();
+      void this.start();
+      return;
+    }
+    // Reserve the failed head for one replacement clip. Later recorders
+    // may still finalize, but their uploads must not overtake this one.
+    this.queue[0] = { replacing: true };
+    this.issue = undefined;
+    this.processing = "idle";
+    this.live = false;
+    this.suspended = true;
+    this.notice = "Record the replacement phrase, then press Stop. Later phrases are held for review.";
+    if (this.cap.remote && !disclosed()) {
+      this.capture = "disclosure";
+      this.editor.changed();
+    } else void this.acquire();
+  }
 
   async start(): Promise<void> {
     if (this.busy || !this.editor.available()) return;
@@ -130,8 +161,13 @@ export class DictationController {
         sample: (db, elapsed) => {
           if (this.current(generation) && this.capture === "recording") this.sample(db, elapsed);
         },
-        interrupted: message => {
-          if (this.current(generation)) this.interrupt(message);
+        interrupted: (message, recover) => {
+          if (!this.current(generation)) return;
+          if (recover && this.recording) {
+            this.notice = message;
+            this.suspended = this.uncertainClip = true;
+            this.stop();
+          } else this.interrupt(message);
         },
       });
       if (!this.current(generation)) { recording.close(); return; }
@@ -141,6 +177,9 @@ export class DictationController {
       this.segmentStart = 0;
       this.submitted = false;
       this.lastMeter = -Infinity;
+      this.unreliableSince = this.stableSince = undefined;
+      this.manualOnly = !!this.queue[0]?.replacing;
+      this.uncertainClip = false;
       this.editor.changed();
     } catch (error) {
       if (!this.current(generation)) return;
@@ -163,6 +202,7 @@ export class DictationController {
   }
 
   setLive(live: boolean): void {
+    if (live && this.manualOnly) return;
     this.live = live;
     this.editor.changed();
   }
@@ -180,16 +220,41 @@ export class DictationController {
     if (this.busy) this.suspended = true;
   }
 
-  private sample(db: number, elapsed: number): void {
+  private sample(db: number | undefined, elapsed: number): void {
     if (elapsed - this.lastMeter >= 80) {
       this.lastMeter = elapsed;
-      this.editor.meter(db, elapsed);
+      this.editor.meter(db ?? -100, elapsed);
     }
-    const decision = this.vad.sample(db, elapsed - this.segmentStart);
+    if (db === undefined) {
+      this.uncertainClip = true;
+      this.unreliableSince ??= elapsed;
+      this.stableSince = undefined;
+      if (!this.manualOnly && elapsed - this.unreliableSince >= 1500) {
+        this.manualOnly = true;
+        this.live = false;
+        this.notice = manualNotice;
+        this.editor.changed();
+      }
+    }
     if (elapsed >= Math.min(300, this.cap.max_duration_seconds) * 1000) {
       this.notice = "Time limit reached.";
       this.stop();
-    } else if (this.live && decision === "idle") {
+      return;
+    }
+    if (db === undefined || this.manualOnly) return;
+    if (this.unreliableSince !== undefined) {
+      // A single advancing frame can alternate with stalls indefinitely.
+      // Require a continuous run of good samples before clearing the fault.
+      this.stableSince ??= elapsed;
+      if (elapsed - this.stableSince < 240) return;
+      // Silence during interruption is unknown. Restart the pause clock,
+      // but retain the clip even if we missed its only speech.
+      this.vad = new DictationVAD();
+      this.segmentStart = elapsed;
+      this.unreliableSince = undefined;
+    }
+    const decision = this.vad.sample(db, elapsed - this.segmentStart);
+    if (this.live && decision === "idle") {
       this.notice = "Stopped after 30 seconds without speech.";
       this.flush(false);
     } else if (this.live && decision === "rotate") {
@@ -203,7 +268,10 @@ export class DictationController {
   }
 
   private interrupt(message: string): void {
-    this.notice = message;
+    if (this.queue[0]?.replacing) {
+      this.queue[0] = { error: message };
+      this.notice = "";
+    } else this.notice = message;
     this.recording?.close();
     this.recording = undefined;
     this.capture = "idle";
@@ -213,7 +281,8 @@ export class DictationController {
   private flush(rotate: boolean, explicit = false): void {
     this.selectionChanged();
     if (!this.recording) return;
-    if (this.live && !this.vad.voiced && !(explicit && this.vad.hasEnergy)) {
+    if (this.notice === manualNotice) this.notice = "";
+    if (this.live && !this.uncertainClip && !this.vad.voiced && !(explicit && this.vad.hasEnergy)) {
       this.interrupt(this.notice || (this.submitted ? "" : "No speech detected"));
       return;
     }
@@ -221,8 +290,12 @@ export class DictationController {
     // arrive out of order. Each slot (including capture) costs at most
     // max_bytes, so even a stalled upload retains at most 3 * max_bytes.
     const segment: Segment = {};
-    this.queue.push(segment);
+    if (this.queue[0]?.replacing) {
+      this.queue[0] = segment;
+      this.notice = "";
+    } else this.queue.push(segment);
     this.submitted = true;
+    this.uncertainClip = false;
     if (rotate && this.queue.length === 3) {
       this.notice = "Queue full. Recording stopped. Finishing saved phrases.";
       rotate = false;
@@ -249,6 +322,7 @@ export class DictationController {
       return;
     }
     const segment = this.queue[0];
+    if (segment?.replacing) return;
     if (!segment) {
       this.processing = "idle";
       if (this.capture === "idle") {
@@ -269,10 +343,18 @@ export class DictationController {
   private async submit(audio: Blob, generation: number): Promise<void> {
     let text: string;
     try {
-      text = normalizeComposedText(await this.upload(audio, this.operation!.signal)).trim();
+      text = normalizeComposedText(await this.upload(audio, this.operation!.signal, this.cap.remote)).trim();
     } catch (error) {
       if (!this.current(generation)) return;
       const failure = error instanceof TranscriptionError ? error : new TranscriptionError("network");
+      if (failure.code === "speech_policy_changed") {
+        try { sessionStorage.removeItem(consentKey); } catch { /* Storage unavailable. */ }
+        this.cancel();
+        this.notice = failure.message;
+        this.editor.policyChanged?.();
+        this.editor.changed();
+        return;
+      }
       if (!failure.retryable) this.queue[0].audio = undefined;
       this.fail(failure.message, failure.retryAfter);
       return;
@@ -339,7 +421,9 @@ export class DictationController {
   }
 
   discard(): void {
-    if ((this.processing === "review" || this.processing === "failed") && this.current()) this.advance();
+    if ((this.processing !== "review" && this.processing !== "failed") || !this.current()) return;
+    if (this.processing === "failed" && this.queue.length > 1) this.suspended = true;
+    this.advance();
   }
 
   private advance(): void {

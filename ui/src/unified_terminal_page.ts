@@ -3391,6 +3391,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       hasControl: () => this.committed && this.controlGranted && !this.inputs.retired && this.inputs.generation === this.generation,
       authorityGeneration: () => this.generation,
       isDesignatedPane: options.isDesignatedPane,
+      designatePane: options.designatePane,
       symbolicChrome: true,
       interactionGeneration: () => this.keyInteractionGeneration,
       ...(options.composerStorageScope ? { storageScope: options.composerStorageScope } : {}),
@@ -3726,6 +3727,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !browseFilesTile.hidden,
       () => this.keyInteractionGeneration,
     ));
+    // Blurring a focused editor on mouse-down removes the keyboard tile.
+    // That can move the entire sheet between press and click, losing the
+    // activation that should hand off dictation to the drawer.
+    for (const destination of [quickShellTile, notesTile, browseFilesTile]) {
+      destination.addEventListener("mousedown", event => {
+        if (event.button === 0 && this.pageTextEntryFocused()) event.preventDefault();
+      });
+    }
     this.browseFilesTile = browseFilesTile;
     this.syncFilesToolbarButton();
     const agentsTile = tile(agentsIcon("persea-unified-sheet-icon"), "Agents", "Switch to an agent session");

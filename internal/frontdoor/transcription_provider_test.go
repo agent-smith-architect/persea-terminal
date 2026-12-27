@@ -45,7 +45,8 @@ func TestTranscriptionGateway(t *testing.T) {
 			gateway := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "POST" || r.URL.RequestURI() != "/v1/audio/transcriptions" || r.ContentLength <= int64(len(tc.data)) ||
 					!reflect.DeepEqual(r.Header.Values("Authorization"), []string{"Bearer synthetic-example-for-local-gateway"}) ||
-					r.Header.Get("Cookie") != "" || r.Header.Get("X-Persea-CSRF") != "" || len(r.Header.Values("Content-Encoding")) != 0 {
+					r.Header.Get("Cookie") != "" || r.Header.Get("X-Persea-CSRF") != "" ||
+					r.Header.Get("X-Persea-Speech-Policy") != "" || len(r.Header.Values("Content-Encoding")) != 0 {
 					t.Error("gateway request metadata")
 				}
 				media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -98,7 +99,7 @@ func TestTranscriptionGateway(t *testing.T) {
 			go func() { _ = gateway.Serve(ln) }()
 			defer gateway.Close()
 			s := speechTestServer(t, cfg)
-			rr := ergoRequest(t, s, "POST", speechRoute, tc.mime, strings.NewReader(tc.data), nil)
+			rr := speechRequest(t, s, tc.mime, strings.NewReader(tc.data), nil)
 			if rr.Code != 200 || rr.Body.String() != "{\"text\":\"Grüße\"}\n" || rr.Header().Get("X-Voice-Model") != "" {
 				t.Error("unexpected gateway response")
 			}
@@ -150,7 +151,7 @@ func TestTranscriptionProviderResponses(t *testing.T) {
 		cfg := testSpeechConfig()
 		cfg.EndpointURL, cfg.UnixSocket, cfg.SocketGroup = upstream.URL, "", ""
 		s := speechTestServer(t, cfg)
-		rr := ergoRequest(t, s, "POST", speechRoute, "audio/ogg", strings.NewReader("OggSprivate"), nil)
+		rr := speechRequest(t, s, "audio/ogg", strings.NewReader("OggSprivate"), nil)
 		upstream.Close()
 		want := map[string]string{"code": tc.code}
 		if tc.want == 200 {

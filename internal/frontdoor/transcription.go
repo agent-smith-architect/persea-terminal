@@ -52,9 +52,9 @@ func (s *Server) speechCapability() *speechCapability {
 }
 
 const (
-	uploadDeadline        = 30 * time.Second
+	uploadDeadline        = 75 * time.Second
 	transcriptionDeadline = 200 * time.Second
-	responseDeadline      = 235 * time.Second
+	responseDeadline      = 280 * time.Second
 	maxTranscript         = 128 << 10
 )
 
@@ -66,7 +66,8 @@ type transcriptionFailure struct {
 func (e transcriptionFailure) Error() string { return e.code }
 
 var transcriptionStatuses = map[string]int{
-	"invalid_audio_request": 400, "audio_upload_timeout": 408, "audio_too_large": 413,
+	"invalid_audio_request": 400, "audio_upload_incomplete": 400,
+	"audio_upload_timeout": 408, "speech_policy_changed": 409, "audio_too_large": 413,
 	"unsupported_audio": 415, "invalid_audio": 422, "transcription_busy": 429,
 	"transcription_provider_error": 502, "transcription_configuration": 502,
 	"transcription_unavailable": 503, "transcription_timeout": 504,
@@ -115,6 +116,17 @@ func canonicalAudioType(value string) string {
 	return ""
 }
 
+func validAudioLength(r *http.Request) bool {
+	// Go uses -1 for an unknown body length. A literal negative declaration
+	// is never valid, even for an upload with no known length.
+	values := r.Header.Values("Content-Length")
+	if len(values) == 0 {
+		return r.ContentLength == -1 || r.ContentLength > 0
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63)
+	return len(values) == 1 && err == nil && n > 0 && int64(n) == r.ContentLength
+}
+
 // This recognizes containers only. The provider decodes and limits duration.
 func (a AudioClip) validContainer() bool {
 	b := a.Data
@@ -140,19 +152,37 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
+	capability := s.speechCapability()
+	if capability == nil {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(code string) { writeTranscriptionFailure(w, transcriptionFailure{code: code}) }
+	// An open document may still describe a previous transport policy.
+	expectedPolicy := "local"
+	if capability.Remote {
+		expectedPolicy = "remote"
+	}
+	if policy, ok := one(r.Header, "X-Persea-Speech-Policy"); !ok || policy != expectedPolicy {
+		fail("speech_policy_changed")
+		return
+	}
 	types := r.Header.Values("Content-Type")
-	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(types) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || r.ContentLength == 0 {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(types) != 1 || len(r.Header.Values("Content-Encoding")) != 0 || !validAudioLength(r) {
 		fail("invalid_audio_request")
 		return
 	}
 	media := canonicalAudioType(types[0])
 	if media == "" {
+		if typ, _, err := mime.ParseMediaType(types[0]); err != nil || !strings.Contains(typ, "/") {
+			fail("invalid_audio_request")
+			return
+		}
 		fail("unsupported_audio")
 		return
 	}
-	limit := s.cfg.SpeechToText.MaxBytes
+	limit := capability.MaxBytes
 	if r.ContentLength > int64(limit) {
 		fail("audio_too_large")
 		return
@@ -218,11 +248,20 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 	case errors.As(err, &large):
 		fail("audio_too_large")
 		return
-	case errors.As(err, &timeout) && timeout.Timeout():
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
 		fail("audio_upload_timeout")
 		return
-	case n == 0 || err != io.EOF || r.ContentLength >= 0 && int64(n) != r.ContentLength:
+	case errors.Is(err, context.Canceled):
+		return
+	// A transport read error can itself cancel the request context.
+	// Report truncation while a half-closed client can still read the reply.
+	case err != io.EOF || int64(n) < r.ContentLength:
+		fail("audio_upload_incomplete")
+		return
+	case n == 0:
 		fail("invalid_audio_request")
+		return
+	case ctx.Err() != nil:
 		return
 	}
 	clip := AudioClip{MediaType: media, Data: buf[:n]}
