@@ -372,6 +372,7 @@ class CellView implements WorkspaceCell {
   private hasExplicitIdentity = false;
   private current: PaneState = Object.freeze({ kind: "resolving" });
   private retainedSurface = false;
+  private reclaiming = false;
   private retainedSleepSurface = false;
   private zoomed = false;
   private lastRenderedSleepFrame?: SleepSnapshotFrame;
@@ -624,6 +625,7 @@ class CellView implements WorkspaceCell {
         || this.current.kind === "connecting"
         || this.current.kind === "reconnecting"
         || this.current.kind === "reattaching"
+        || (this.current.kind === "takeover_pending" && this.reclaiming)
       ));
   }
 
@@ -1003,6 +1005,11 @@ class CellView implements WorkspaceCell {
   }
 
   setTakeoverStatus(state: TakeoverUIState): void {
+    // Keep Stop and Cancel reachable while checking our own stale lease.
+    if (this.reclaiming !== (state.status === "reclaiming")) {
+      this.reclaiming = state.status === "reclaiming";
+      this.syncSurfaceVisibility();
+    }
     const button = this.actions.querySelector<HTMLButtonElement>('.ws-cell__action[data-ws-affordance="take_control"]');
     if (!button) return;
     if (state.status === "pending") {

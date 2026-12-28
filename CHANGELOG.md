@@ -6,6 +6,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ### Added
 
+- **Opt-in [speech-to-text dictation](ui/dictation.md) in Composer and Notes.** Audio stays local to the configured host unless the operator enables remote transcription and you confirm it in the browser. Composer only edits the draft.
 - **Attached files open in the file preview.** Click a file in the composer, or its path in the terminal once inserted. The preview shows the name the file was attached under and how long it will be kept. If the server has already removed the file, the composer marks it as expired too, and Retry attaches it again.
 - **Attached text can be edited**, before or after its path is inserted: open it and choose Edit. Saving replaces the text at the same path and does not extend its life. If the file changed in the meantime, Persea asks before replacing it, and unsaved text is dropped only when you choose Discard. Text over 2 MB can be previewed and downloaded but not edited.
 

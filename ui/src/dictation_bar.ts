@@ -126,6 +126,8 @@ export class DictationBar {
     const fullScreen = win.matchMedia(FULL_SCREEN_DRAWER);
     const accessible = () => {
       if (doc.hidden || doc.visibilityState === "hidden" || !area.isConnected || area.hidden || area.closest("[inert]")) return false;
+      const cell = area.closest<HTMLElement>(".ws-cell[data-ws-surface]");
+      if (cell && cell.dataset.wsSurface !== "live") return false;
       if (doc.querySelector('.ws-dashboard-overlay[data-open="true"]')) return false;
       const shell = doc.querySelector('.persea-quick-shell[data-open="true"][data-phone="true"]');
       if (shell && !shell.contains(area)) return false;
@@ -151,7 +153,7 @@ export class DictationBar {
       }
       return (left <= pane.left && right >= pane.right) || right - left >= 156;
     };
-    const editable = () => !area.readOnly && host.hasControl?.() !== false && host.available() && accessible();
+    const editable = () => !area.readOnly && host.available() && accessible();
     const eligible = () => supported && editable();
     const available = () => eligible() && host.designated?.() !== false;
     const ctrl = this.controller = new DictationController(capability ?? cap, coordinatorFor(doc), {
@@ -173,7 +175,10 @@ export class DictationBar {
       },
     });
 
-    const cancelInaccessible = () => { if (ctrl.busy && !available()) ctrl.cancel(); };
+    const cancelInaccessible = () => {
+      if (ctrl.busy && area.readOnly) this.reset();
+      else if (ctrl.busy && !available()) ctrl.cancel();
+    };
     const observer = new MutationObserver(cancelInaccessible);
     let watching = false;
     const button = (id: string, label: string, action: () => void) => {
@@ -187,7 +192,7 @@ export class DictationBar {
       // designate a sibling pane. The controller rechecks after designation.
       const canTap = () => id === "dismiss" ? accessible()
         : id === "undo" ? editable() && host.designated?.() !== false
-        : id === "mic" && !ctrl.busy ? eligible() : available();
+        : id === "mic" && !ctrl.busy ? host.hasControl?.() !== false && eligible() : available();
       this.cleanups.push(bindTapActivation(node, event => {
         if (id === "dismiss" || !this.blocksTap(event)) action();
       }, () => {}, canTap, () => host.generation() + this.generation));
@@ -419,7 +424,7 @@ export class DictationBar {
         watching = busy;
         if (busy) {
           for (let el: HTMLElement | null = area; el; el = el.parentElement) {
-            observer.observe(el, { attributes: true, attributeFilter: ["inert"] });
+            observer.observe(el, { attributes: true, attributeFilter: ["inert", "readonly", "data-ws-surface"] });
           }
         } else observer.disconnect();
       }
@@ -448,7 +453,11 @@ export class DictationBar {
       processing.hidden = !recording || !phase;
       bar.toggleAttribute("data-recording", recording);
       levels.title = phase;
-      mic.disabled = !supported || area.readOnly || host.hasControl?.() === false || busy;
+      // Reconnecting blocks fresh captures, including Redo, while keeping
+      // Stop, Retry and explicit review available for the existing draft.
+      const canStart = supported && !area.readOnly && host.hasControl?.() !== false;
+      again.disabled = consent.disabled = !canStart;
+      mic.disabled = !canStart || busy;
       mic.title = !capability ? "Dictation unavailable. Reload to check speech policy."
         : !supported ? "Dictation unavailable in this browser" : ctrl.live ? "Dictate (Live)" : "Dictate (Single)";
       mic.setAttribute("aria-label", mic.title);
@@ -505,7 +514,8 @@ export class DictationBar {
           revealDetails();
         } else if (details.parentElement) resize.unobserve(details.parentElement);
       }
-      const next = disclosure ? consent : recording ? stop : review ? accept : ctrl.canRecordAgain ? again
+      const next = disclosure ? (canStart ? consent : cancel) : recording ? stop : review ? accept
+        : ctrl.canRecordAgain && canStart ? again
         : failed ? (retry.hidden || retry.disabled ? discard : retry) : busy ? cancel : handoff && !mic.disabled ? mic : area;
       // Only move keyboard focus when its action is replaced. A pointer
       // tap must neither blur the editor nor summon a software keyboard.
@@ -544,7 +554,11 @@ export class DictationBar {
     doc.addEventListener("selectionchange", selection, { signal });
     area.addEventListener("compositionstart", () => { this.composing = true; this.edited(); }, { signal });
     area.addEventListener("compositionend", () => { this.composing = false; }, { signal });
-    doc.addEventListener("visibilitychange", () => { if (doc.hidden || doc.visibilityState === "hidden") this.reset(); }, { signal });
+    doc.addEventListener("visibilitychange", () => {
+      if (ctrl.busy && (doc.hidden || doc.visibilityState === "hidden")) {
+        ctrl.cancel("Dictation canceled because the page was hidden.");
+      }
+    }, { signal });
     win.addEventListener("pagehide", () => this.reset(), { signal });
     this.render();
   }
@@ -567,9 +581,11 @@ export class DictationBar {
   get busy(): boolean { return this.controller.busy; }
   clearNotice(): void { this.controller.clearNotice(); }
 
-  syncAvailability(): void {
-    if (this.area.readOnly || this.host.hasControl?.() === false) this.reset();
-    else this.render();
+  syncAvailability(reconnecting = false): void {
+    if (this.area.readOnly || (!reconnecting && this.host.hasControl?.() === false)) return this.reset();
+    // An upload may finish before the next socket generation even opens.
+    if (reconnecting && this.busy) this.controller.suspendPlacement();
+    this.render();
   }
 
   cancelActive(): boolean {
@@ -583,8 +599,11 @@ export class DictationBar {
     this.added = false;
     this.undo = undefined;
     this.composing = false;
-    this.controller.live = false;
     this.controller.cancel();
+    if (this.controller.live) {
+      this.controller.live = false;
+      this.render();
+    }
   }
 
   destroy(): void {

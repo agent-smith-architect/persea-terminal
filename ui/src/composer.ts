@@ -1323,8 +1323,13 @@ export class Composer {
     this.panel.remove();
   }
 
-  syncDictationControl(): void {
-    this.dictation?.syncAvailability();
+  blocksTerminalFocus(): boolean {
+    const active = document.activeElement;
+    return !!this.dictation?.busy || this.options.dock.contains(active) || this.historyPopover.contains(active);
+  }
+
+  syncDictationControl(reconnecting: boolean): void {
+    this.dictation?.syncAvailability(reconnecting);
   }
 
   cancelDictation(): void {

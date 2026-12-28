@@ -91,10 +91,12 @@ export class DictationController {
   private operation?: AbortController;
   private target?: DictationTarget;
   private recording?: Recording;
+  private wakeLock?: WakeLockSentinel;
   private queue: Segment[] = [];
   private retention?: ReturnType<typeof setTimeout>;
   private segmentStart = 0;
   private clipElapsed = 0;
+  private liveStart = 0;
   private submitted = false;
   private hadTranscript = false;
   private sawEmpty = false;
@@ -193,8 +195,9 @@ export class DictationController {
       if (!this.current(generation)) { recording.close(); return; }
       this.recording = recording;
       this.capture = "recording";
+      void this.keepAwake(recording);
       this.vad = new DictationVAD();
-      this.segmentStart = this.clipElapsed = this.lastProgress = 0;
+      this.segmentStart = this.clipElapsed = this.liveStart = this.lastProgress = 0;
       this.lastMeter = -Infinity;
       this.unreliableSince = this.stableSince = undefined;
       this.manualOnly = this.restoreLive = false;
@@ -208,14 +211,39 @@ export class DictationController {
     }
   }
 
+  private async keepAwake(recording: Recording): Promise<void> {
+    try {
+      const lock = await navigator.wakeLock?.request("screen");
+      // Stop and even a subsequent recording can precede a late grant.
+      if (this.recording === recording) this.wakeLock = lock;
+      else await lock?.release();
+    } catch { /* Screen wake lock is optional. */ }
+  }
+
+  private endCapture(): void {
+    this.recording = undefined;
+    this.capture = "idle";
+    void this.wakeLock?.release().catch(() => {});
+    this.wakeLock = undefined;
+    if (this.manualOnly) this.live = this.restoreLive;
+    this.manualOnly = this.restoreLive = false;
+  }
+
+  suspendPlacement(): void {
+    this.suspended = true;
+  }
+
   private current(generation = this.generation): boolean {
     if (!this.operation || generation !== this.generation) return false;
     const here = this.editor.snapshot();
     if (!this.editor.available() || here.scopeGeneration !== this.target?.scopeGeneration
-      || here.authorityGeneration !== this.target.authorityGeneration
       || here.storageScope !== this.target.storageScope) {
       this.cancel();
       return false;
+    }
+    if (here.authorityGeneration !== this.target.authorityGeneration) {
+      this.suspended = true;
+      this.target.authorityGeneration = here.authorityGeneration;
     }
     return true;
   }
@@ -223,6 +251,7 @@ export class DictationController {
   setLive(live: boolean): void {
     if (this.replacing) return;
     if (live) this.recording?.resume?.();
+    if (live && !this.live && !this.restoreLive) this.liveStart = this.clipElapsed;
     if (this.manualOnly && this.capture === "recording") {
       this.restoreLive = live;
       if (live) this.notice = manualNotice;
@@ -282,9 +311,10 @@ export class DictationController {
       this.stop();
       return;
     }
-    // Enforce the physical 45 s Live clip ceiling even during a clock stall
-    // or recovery run so confirmed speech rotates on time.
-    if (this.live && this.clipElapsed >= 45_000) {
+    // Explicitly enabling Live starts its windows without losing Single
+    // audio. Automatic clock recovery keeps the original deadline.
+    const liveElapsed = this.clipElapsed - this.liveStart;
+    if (this.live && liveElapsed >= 45_000) {
       this.segmentStart = elapsed;
       this.flush(true);
       return;
@@ -296,13 +326,14 @@ export class DictationController {
       this.vad.recover(this.clipElapsed);
       this.stableSince = elapsed;
     }
-    const decision = this.vad.sample(db, this.clipElapsed, allZero);
+    const decision = this.vad.sample(db, this.clipElapsed, allZero, liveElapsed);
     if (this.unreliableSince !== undefined) {
       if (elapsed - this.stableSince! < 240) return;
       this.unreliableSince = this.stableSince = undefined;
       if (this.manualOnly) {
         this.manualOnly = false;
         this.live = this.restoreLive;
+        this.restoreLive = false;
         if (this.notice === manualNotice) this.notice = "";
         this.editor.changed();
       }
@@ -327,8 +358,7 @@ export class DictationController {
       this.notice = "";
     } else this.notice = message;
     this.recording?.close();
-    this.recording = undefined;
-    this.capture = "idle";
+    this.endCapture();
     this.pump();
   }
 
@@ -351,7 +381,7 @@ export class DictationController {
       if (this.notice === replacementNotice) this.notice = "";
     } else this.queue.push(segment);
     this.submitted = true;
-    this.clipElapsed = 0;
+    this.clipElapsed = this.liveStart = 0;
     this.uncertainClip = false;
     if (rotate && this.queue.length === 3) {
       this.notice = "Recording stopped: too many phrases waiting";
@@ -360,10 +390,7 @@ export class DictationController {
     const generation = this.generation;
     const result = this.recording.finish(rotate);
     this.vad = new DictationVAD();
-    if (!rotate) {
-      this.recording = undefined;
-      this.capture = "idle";
-    }
+    if (!rotate) this.endCapture();
     void result.then(audio => {
       if (audio.size > this.cap.max_bytes) throw new TranscriptionError("audio_too_large");
       segment.audio = audio;
@@ -504,17 +531,18 @@ export class DictationController {
     this.pump();
   }
 
-  cancel(): void {
+  cancel(notice = ""): void {
     this.generation++;
     this.operation?.abort();
     this.operation = undefined;
     this.recording?.close();
-    this.recording = undefined;
+    this.endCapture();
     clearTimeout(this.retention);
-    this.capture = this.processing = "idle";
+    this.processing = "idle";
     this.queue = [];
     this.issue = undefined;
-    this.notice = this.review = "";
+    this.notice = notice;
+    this.review = "";
     this.coordinator.release(this);
     this.editor.changed();
   }

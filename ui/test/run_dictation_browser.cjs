@@ -52,6 +52,15 @@ function installMedia(engine) {
     replies: [], violations: [], formats: [], denied: false, loud: false,
   };
   document.addEventListener("securitypolicyviolation", e => mock.violations.push(e.violatedDirective));
+  mock.locks = [];
+  Object.defineProperty(navigator, "wakeLock", { value: {
+    async request(type) {
+      const lock = { type, releases: 0 };
+      mock.locks.push(lock);
+      if (mock.waitLock) await new Promise(resolve => { mock.grantLock = resolve; });
+      return { async release() { lock.releases++; } };
+    },
+  } });
   Object.defineProperty(navigator, "mediaDevices", { value: {
     async getUserMedia(constraints) {
       mock.resumedBeforePermission = !!mock.resumes;
@@ -115,6 +124,13 @@ function installMedia(engine) {
   // here so intentional non-2xx tests do not generate browser console noise.
   const realFetch = window.fetch.bind(window);
   window.fetch = async (url, init) => {
+    if (mock.offline && String(url).startsWith("/api/") && url !== "/api/transcriptions") {
+      mock.attempted = true;
+      throw new TypeError("offline");
+    }
+    if (mock.refuseClaim && url === "/api/control-takeovers") {
+      return new Response(JSON.stringify({ code: "lease_owner_changed" }), { status: 409 });
+    }
     if (url === "/api/capabilities") {
       mock.refreshes = (mock.refreshes || 0) + 1;
       mock.cache = init.cache;
@@ -424,6 +440,27 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     await late(host, leave);
     await restore();
   };
+  const disconnect = (closeLive, extra) => api.post("/__fixture/control", {
+    data: { session: "alpha", closeLive, ...extra },
+  });
+  const stopReachable = host => action(host, "stop").evaluate(button => {
+    const r = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  });
+  const offline = async host => {
+    await click(host, "live");
+    await page.evaluate(() => { voice.offline = true; });
+    await disconnect("browser_liveness");
+    await page.waitForFunction(() => voice.attempted);
+    assert.ok(await stopReachable(host), "brief reconnect keeps Stop accessible");
+    assert.equal(await page.evaluate(() => voice.tracks), 1);
+    const failure = host === composer
+      ? page.locator(".persea-unified-notice__code").filter({ hasText: "reconnect_offline" })
+      : page.locator('.ws-cell[data-ws-session="alpha"][data-ws-state="failed"][data-ws-surface="state"]');
+    await failure.waitFor({ timeout: 22000 });
+    assert.deepEqual(await page.evaluate(() => [voice.tracks, voice.contexts, voice.locks.at(-1).releases]), [0, 0, 1]);
+    await noDelivery();
+  };
   try {
     await api.post("/__fixture/control", { data: { noteRealms: ["local"], imageStaging: true, canCreateEphemeral: mode === "phone",
       ...(mode === "mobile" ? {
@@ -435,7 +472,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           },
         } } },
       } : {}) } });
-    if (mode === "workspace") {
+    if (mode === "workspace" || mode === "workspace-offline") {
       const tree = { kind: "split", direction: "row", weights: [19, 81],
         children: ["alpha", "beta"].map(name => ({
           kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer",
@@ -455,6 +492,15 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       };
       await alpha.getByRole("button", { name: "Open composer" }).first().click();
       await start(alpha);
+      if (mode === "workspace-offline") {
+        const reclaim = page.waitForRequest("**/api/control-takeovers");
+        await disconnect("browser_liveness", { retainLease: true, holdTakeoverMs: 1000 });
+        await reclaim;
+        assert.ok(await stopReachable(alpha), "Stop accessible while reclaiming the previous lease");
+        await page.locator('.ws-cell[data-ws-session="alpha"][data-ws-state="live"]').waitFor();
+        await offline(alpha);
+        return;
+      }
       await page.locator(".ws-workspace-notes").click();
       await notes.waitFor();
       await settle();
@@ -622,6 +668,15 @@ async function scenario(browser, engine, capability, mode = "terminal") {
         "animated drawer flip onto boundary pane must abort pending transcription");
       await page.waitForFunction(() => voice.active === 0);
       assert.equal(await field(alpha).inputValue(), "keep old text");
+      // Any non-live Workspace surface (e.g. Closed during uncertain width refit)
+      // covers Stop and Cancel, so dictation must cancel and release wake lock.
+      await start(alpha);
+      await click(alpha, "live");
+      const lockIndex = await page.evaluate(() => voice.locks.length - 1);
+      await alpha.evaluate(el => { el.dataset.wsSurface = "state"; });
+      await clean();
+      assert.equal(await page.evaluate(i => voice.locks[i].releases, lockIndex), 1);
+      await alpha.evaluate(el => { el.dataset.wsSurface = "live"; });
       assert.deepEqual((await snapshot()).attachments.flatMap(a => a.inputs), []);
       return;
     }
@@ -1509,6 +1564,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
 
       await respond({ status: 400, code: "audio_upload_incomplete" }, { text: "retried" });
       await start(composer);
+      assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true", "Stop during fallback remembers Live");
+      await click(composer, "single");
       await click(composer, "stop");
       await action(composer, "retry").waitFor();
       assert.match(await action(composer, "details").textContent(), /Upload interrupted/);
@@ -1624,6 +1681,167 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await noDelivery();
       return;
     }
+    if (mode === "offline") {
+      await start(composer);
+      await offline(composer);
+      return;
+    }
+    if (mode === "wake") {
+      const hide = () => page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.hidden;
+        delete document.visibilityState;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      const warning = host => action(host, "pill").filter({ hasText: "Dictation canceled because the page was hidden." });
+      await respond({ text: "draft" });
+      await start(composer);
+      assert.deepEqual(await page.evaluate(() => voice.locks), [{ type: "screen", releases: 0 }]);
+      await click(composer, "live");
+      await phrase();
+      await click(composer, "stop");
+      await expectText(composer, "draft");
+      assert.equal(await page.evaluate(() => voice.locks[0].releases), 1);
+      await hide();
+      assert.ok(await warning(composer).isHidden());
+      await action(composer, "undo").waitFor();
+      await page.evaluate(() => { voice.waitLock = true; });
+      await start(composer);
+      assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true");
+      const before = await field(composer).boundingBox();
+      await hide();
+      await clean();
+      await warning(composer).waitFor();
+      await page.evaluate(() => { voice.grantLock(); voice.waitLock = false; });
+      await settle();
+      assert.deepEqual(await field(composer).boundingBox(), before, "hidden warning shifts editor");
+      assert.equal(await page.evaluate(() => voice.locks[1].releases), 1);
+      await click(composer, "undo");
+      await expectText(composer, "");
+      await start(composer);
+      await click(composer, "single");
+      await click(composer, "cancel");
+      await late(composer, hide);
+      await warning(composer).waitFor();
+
+      await openNotes();
+      await start(notes);
+      await hide();
+      await clean();
+      await warning(notes).waitFor();
+      await respond({ text: "note" });
+      await start(notes);
+      await click(notes, "live");
+      await phrase();
+      await click(notes, "stop");
+      await expectText(notes, "note");
+      await notes.locator(".persea-notes__status").filter({ hasText: /Saved/ }).waitFor();
+      await hide();
+      await settle();
+      assert.ok(await action(notes, "badge").isVisible());
+      await click(notes, "undo");
+      await expectText(notes, "");
+      assert.ok(await page.evaluate(() => voice.locks.every(lock => lock.releases === 1)));
+      await noDelivery();
+      return;
+    }
+    if (mode === "recovery") {
+      const reconnect = async closeLive => {
+        const opened = page.waitForEvent("websocket");
+        await disconnect(closeLive, { holdModeMs: 1200 });
+        await opened;
+      };
+      const granted = () => page.waitForFunction(() => !document.querySelector(".dictation-mic").disabled);
+      const recoverFocus = async (button, reason, key) => {
+        const target = action(composer, button);
+        await target.focus();
+        await reconnect(reason);
+        await page.locator('.persea-unified-tag__dot[data-state="live"]').waitFor({ state: "attached" });
+        await focused(target);
+        await page.keyboard.press(key);
+        await noDelivery();
+      };
+      await respond({ text: "before" }, { text: "after", hold: true });
+      await start(composer);
+      await click(composer, "live");
+      await phrase();
+      await click(composer, "stop");
+      await expectText(composer, "before");
+      await field(composer).focus();
+      await reconnect("browser_liveness");
+      assert.ok(await action(composer, "mic").isDisabled());
+      await granted();
+      await focused(field(composer));
+      await action(composer, "undo").waitFor();
+      await start(composer);
+      assert.equal(await action(composer, "live").getAttribute("aria-pressed"), "true");
+      await reconnect("generation_refit");
+      assert.equal(await page.evaluate(() => voice.tracks), 1);
+      await phrase();
+      await click(composer, "stop");
+      await page.waitForFunction(() => !!voice.release);
+      await reconnect("generation_recovering");
+      assert.equal(await page.evaluate(() => { voice.release(); return voice.signal.aborted; }), false);
+      await action(composer, "accept").waitFor();
+      assert.equal(await field(composer).inputValue(), "before");
+      await recoverFocus("accept", "browser_liveness", "Enter");
+      await expectText(composer, "before after");
+      await granted();
+      await respond({ status: 503 }, { text: "retried" });
+      await start(composer);
+      await click(composer, "single");
+      await click(composer, "stop");
+      await action(composer, "retry").waitFor();
+      await reconnect("subscriber_lagged");
+      await click(composer, "retry");
+      await action(composer, "accept").waitFor();
+      assert.equal(await field(composer).inputValue(), "before after");
+      await click(composer, "discard");
+      await granted();
+      await start(composer);
+      await recoverFocus("stop", "generation_rotated", "Escape");
+      await clean();
+      await granted();
+      await start(composer);
+      await click(composer, "live");
+      await field(composer).evaluate(area => { area.readOnly = true; });
+      await clean();
+      assert.ok(await action(composer, "mic").isDisabled());
+      assert.ok(await action(composer, "undo").isHidden());
+      assert.ok(await action(composer, "badge").isHidden());
+      await noDelivery();
+      return;
+    }
+    if (mode === "lease") {
+      await start(composer);
+      const owner = (await snapshot()).attachments.at(-1).offeredHandle;
+      await disconnect("browser_liveness", { retainLease: true });
+      await page.locator('.persea-unified-tag__dot[data-state="pending"]').waitFor({ state: "attached" });
+      await page.locator('.persea-unified-tag__dot[data-state="live"]').waitFor({ state: "attached" });
+      assert.equal((await snapshot()).takeoverClaims[0].reclaimHandle, owner);
+      assert.equal(await page.evaluate(() => voice.tracks), 1);
+      await click(composer, "stop");
+      await action(composer, "accept").waitFor();
+      await click(composer, "discard");
+      await start(composer);
+      await page.evaluate(() => { voice.refuseClaim = true; });
+      await disconnect("browser_liveness", { retainLease: true });
+      await page.locator(".persea-unified-notice__code").filter({ hasText: "lease_held" }).waitFor();
+      await clean();
+      assert.ok(await page.evaluate(() => voice.locks.every(lock => lock.releases === 1)));
+      await noDelivery();
+      return;
+    }
+    if (mode === "lease-held") {
+      await start(composer);
+      await disconnect("lease_held");
+      await clean();
+      assert.equal((await snapshot()).counters.takeovers, 0);
+      assert.equal(await page.evaluate(() => voice.locks[0].releases), 1);
+      return;
+    }
     if (mode === "ownership") {
       const modeChange = async setMode => {
         await api.post("/__fixture/control", { data: { session: "alpha", setMode } });
@@ -1633,9 +1851,10 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await cancelOn(composer, () => composer.evaluate(el => { el.parentElement.inert = true; }),
         () => composer.evaluate(el => { el.parentElement.inert = false; }));
       await late(composer, async () => {
-        await api.post("/__fixture/control", { data: { session: "alpha", closeLive: "browser_liveness" } });
+        await disconnect("control_displaced");
         await page.waitForFunction(() => voice.signal.aborted);
       });
+      assert.equal((await snapshot()).counters.takeovers, 0);
       return;
     }
     if (mode === "codecs") {
@@ -2125,15 +2344,6 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     assert.equal((await snapshot()).counters.csrf, before + 1);
     assert.deepEqual(await page.evaluate(() => voice.policies.slice(-2)), ["local", "local"]);
 
-    const hide = () => page.evaluate(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, value: true });
-      document.dispatchEvent(new Event("visibilitychange"));
-      delete document.hidden;
-    });
-    await start(composer);
-    await hide();
-    await clean();
-    await late(composer, hide);
     await start(composer);
     await page.getByRole("button", { name: "Hide composer", exact: true }).first().click();
     await clean();
@@ -2200,7 +2410,9 @@ async function main() {
       await scenario(browser, engine, speech, "policy");
       for (const mode of ["policy-offline", "404", "405"]) await scenario(browser, engine, speech, mode);
       await scenario(browser, engine, speech, "images");
-      await scenario(browser, engine, speech, "ownership");
+      for (const mode of ["ownership", "recovery", "lease", "lease-held", "offline", "workspace-offline", "wake"]) {
+        await scenario(browser, engine, speech, mode);
+      }
       await scenario(browser, engine, speech, "mobile");
       await scenario(browser, engine, speech, "phone");
       await scenario(browser, engine, speech, "keyboard");

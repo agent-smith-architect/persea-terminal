@@ -125,6 +125,14 @@ and highlights the final 30 seconds. The browser records mono where
 available, preferring WebM/Opus then Ogg/Opus at 32 kbps, then MP4/AAC at
 64 kbps. It retries recorder construction without the bitrate hint when needed.
 
+While recording, the browser requests a screen wake lock where supported.
+Recording still works if the request is denied. Capture releases the lock
+as soon as it ends, even if a transcription is pending. Hiding the page
+cancels active dictation, including uploads and review, and leaves the warning
+**Dictation canceled because the page was hidden.** An idle tab keeps Undo and
+the selected mode. Returning to Notes preserves the warning and any Undo
+unless the note changes on disk. Leaving the page (`pagehide`) resets both.
+
 Live mode starts recording before classifying audio. It samples energy every
 40 ms, estimates background noise and uses separate speech and silence
 thresholds. A sustained, nearly flat background hum raises the noise estimate.
@@ -134,7 +142,9 @@ has been submitted, Stop skips an unconfirmed tail shorter than 400 ms
 to avoid uploading a click. A first utterance or a longer tail retains
 even a brief burst of energy.
 After 30 seconds it prefers a shorter pause and at 45 seconds it forces a cut.
-Thirty seconds without speech ends the session. Capture is capped at the
+Thirty seconds without speech ends the session. These windows start when you
+select Live and restart with each new clip. Switching from Single keeps the
+audio already recorded. Total capture across both modes is capped at the
 smaller of the advertised duration and five minutes. Restarting a recorder
 during a forced cut can lose audio at the boundary.
 
@@ -152,7 +162,9 @@ After three seconds without usable clock progress, capture continues in
 Single. Only active Live users or those who try **Live** see a fallback
 notice. The Live button retains the reason and pressing it can resume a
 suspended audio context. After 240 ms of stable progress, Live returns
-automatically if selected. Choosing Single cancels that return.
+automatically if selected, with the original clip deadline. Stopping or
+canceling during fallback also remembers Live for the next recording.
+Choosing Single cancels that return.
 
 Noise suppression can produce exact zeros throughout a pause. These samples
 count as silence while the clock advances and never disable Live. If the
@@ -189,13 +201,36 @@ longer. A 60-second wait on HTTP 429 or 503 gives 90 seconds of retention.
 Retrying an ambiguous remote failure may incur another charge. The browser
 never persists audio or includes terminal context in an upload.
 
+For each admitted request the front door logs the outcome, HTTP status,
+canonical media type, byte count, upload and provider times, upstream status
+and remote flag. It omits audio, transcript, prompt, credentials and provider
+response bodies. A zero status indicates no response for that stage.
+
 ## Ownership and verification
 
 `DictationBar` adapts each textarea to `DictationController`. A document-wide
 `DictationCoordinator` cancels the previous operation before granting another.
+
+Composer requires Control to start a recording. During a brief disconnect
+or a same-session reattach (width refit, generation rotation or recovery,
+or subscriber lag), recording, queued uploads, review, Retry, Undo and the
+Live preference survive. This includes an automatic attempt to reclaim the
+page's own stale lease. Stop and Cancel stay accessible. Retry keeps its
+original expiry. Reconnecting leaves keyboard focus with Composer and pauses
+automatic placement for the rest of the recording, even before the next
+connection opens. Choose **Add to draft** or **Discard** for each result.
+
+When recovery reaches `OFFLINE`, the **Connection lost** card replaces the
+controls. Dictation resets immediately even though connection probes continue.
+The same reset applies on a switch to Observe, takeover by another attachment,
+a lease refusal without automatic reclaim, failed reclaim, terminal refusal,
+exhausted retries, session switch or read-only editor. This stops capture,
+releases the wake lock and clears unplaced phrases, Retry audio, Undo and
+the Live preference.
+
 Closing, hiding, switching or retiring the owning editor invalidates the
-operation, releases tracks and closes the audio context. This includes loss of
-Control, pane reassignment, a workspace switch that retains the same session,
+operation, releases tracks and closes the audio context. This includes
+pane reassignment, a workspace switch that retains the same session,
 the dashboard overlay and full-screen drawers. Opening a side-by-side desktop
 drawer leaves the underlying editor available for dictation. Permission grants
 and replies that arrive later cannot edit the next draft. A note's first

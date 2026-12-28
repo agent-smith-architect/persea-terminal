@@ -3,12 +3,14 @@ package frontdoor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -49,6 +51,29 @@ func speechRequest(t *testing.T, s *Server, media string, body io.Reader, mutate
 			mutate(r)
 		}
 	})
+}
+
+func loggedSpeechRequest(t *testing.T, s *Server, media, audio, outcome string, upstream int) *httptest.ResponseRecorder {
+	t.Helper()
+	var lines []string
+	previous := frontLogf
+	frontLogf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	defer func() { frontLogf = previous }()
+	rr := speechRequest(t, s, media, strings.NewReader(audio), nil)
+	// Match the entire line so neither credentials, prompt, audio, transcript
+	// nor provider error details can appear alongside the allowed fields.
+	want := fmt.Sprintf(`^component=frontdoor event=transcription outcome=%q status=%d media_type=%q bytes=%d upload_ms=[0-9]+ provider_ms=[0-9]+ upstream_status=%d remote=%t$`,
+		outcome, rr.Code, media, len(audio), upstream, s.cfg.SpeechToText.AllowRemote)
+	if len(lines) != 1 || !regexp.MustCompile(want).MatchString(lines[0]) {
+		t.Errorf("expected one metadata-only transcription log matching %s, got %d lines", want, len(lines))
+	}
+	return rr
+}
+
+func TestTranscriptionLogBeforeProvider(t *testing.T) {
+	s := speechTestServer(t, remoteSpeechConfig(t))
+	rr := loggedSpeechRequest(t, s, "audio/ogg", "invalid private audio", "invalid_audio", 0)
+	assertSpeechFailure(t, rr, 422, "invalid_audio")
 }
 
 func assertSpeechFailure(t *testing.T, rr *httptest.ResponseRecorder, status int, code string) {
@@ -171,7 +196,7 @@ func TestTranscriptionSpeechPolicy(t *testing.T) {
 			calls := 0
 			s.transcriber = transcribeFunc(func(context.Context, AudioClip) (Transcript, error) {
 				calls++
-				return Transcript{"ok"}, nil
+				return Transcript{Text: "ok"}, nil
 			})
 			for name, values := range map[string][]string{
 				"missing": nil, "empty": {""}, "duplicate": {tc.policy, tc.policy},
@@ -209,7 +234,10 @@ func TestTranscriptionSpeechPolicy(t *testing.T) {
 func TestTranscriptionAudio(t *testing.T) {
 	s := speechTestServer(t, testSpeechConfig())
 	var sent AudioClip
-	s.transcriber = transcribeFunc(func(ctx context.Context, c AudioClip) (Transcript, error) { sent = c; return Transcript{"hello"}, nil })
+	s.transcriber = transcribeFunc(func(ctx context.Context, c AudioClip) (Transcript, error) {
+		sent = c
+		return Transcript{Text: "hello"}, nil
+	})
 	for _, tc := range []struct {
 		media, data string
 		status      int

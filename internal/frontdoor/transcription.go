@@ -22,7 +22,8 @@ type AudioClip struct {
 }
 
 type Transcript struct {
-	Text string `json:"text"`
+	Text           string `json:"text"`
+	upstreamStatus int
 }
 
 type Transcriber interface {
@@ -59,8 +60,9 @@ const (
 )
 
 type transcriptionFailure struct {
-	code         string
-	retrySeconds int
+	code           string
+	retrySeconds   int
+	upstreamStatus int
 }
 
 func (e transcriptionFailure) Error() string { return e.code }
@@ -73,7 +75,7 @@ var transcriptionStatuses = map[string]int{
 	"transcription_unavailable": 503, "transcription_timeout": 504,
 }
 
-func writeTranscriptionFailure(w http.ResponseWriter, f transcriptionFailure) {
+func writeTranscriptionFailure(w http.ResponseWriter, f transcriptionFailure) (string, int) {
 	status, ok := transcriptionStatuses[f.code]
 	if !ok {
 		status, f.code = 502, "transcription_provider_error"
@@ -83,6 +85,7 @@ func writeTranscriptionFailure(w http.ResponseWriter, f transcriptionFailure) {
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": f.code})
+	return f.code, status
 }
 
 // ParseMediaType alone also accepts repeated parameters and RFC 2231
@@ -158,7 +161,16 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	fail := func(code string) { writeTranscriptionFailure(w, transcriptionFailure{code: code}) }
+	// Log only canonical metadata. A canceled client may leave without a response.
+	outcome, status := "canceled", 0
+	var media string
+	var n, upstreamStatus int
+	var uploadTime, providerTime time.Duration
+	defer func() {
+		frontLogf("component=frontdoor event=transcription outcome=%q status=%d media_type=%q bytes=%d upload_ms=%d provider_ms=%d upstream_status=%d remote=%t",
+			outcome, status, media, n, uploadTime.Milliseconds(), providerTime.Milliseconds(), upstreamStatus, capability.Remote)
+	}()
+	fail := func(code string) { outcome, status = writeTranscriptionFailure(w, transcriptionFailure{code: code}) }
 	// An open document may still describe a previous transport policy.
 	expectedPolicy := "local"
 	if capability.Remote {
@@ -173,7 +185,7 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 		fail("invalid_audio_request")
 		return
 	}
-	media := canonicalAudioType(types[0])
+	media = canonicalAudioType(types[0])
 	if media == "" {
 		if typ, _, err := mime.ParseMediaType(types[0]); err != nil || !strings.Contains(typ, "/") {
 			fail("invalid_audio_request")
@@ -187,7 +199,9 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 		fail("audio_too_large")
 		return
 	}
-	busy := func() { writeTranscriptionFailure(w, transcriptionFailure{"transcription_busy", 1}) }
+	busy := func() {
+		outcome, status = writeTranscriptionFailure(w, transcriptionFailure{code: "transcription_busy", retrySeconds: 1})
+	}
 	if !s.transcriptionLimiter.allowRate(4, 1) {
 		busy()
 		return
@@ -228,13 +242,13 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 	buf := make([]byte, size+1)
 	// Require a clean EOF even for chunked uploads. ReadFull would turn
 	// both a complete short body and a truncated chunk into UnexpectedEOF.
-	var n int
 	var err error
 	for err == nil {
 		var count int
 		count, err = body.Read(buf[n:])
 		n += count
 	}
+	uploadTime = time.Since(now)
 	if !stopRead() {
 		<-interrupted
 	}
@@ -271,7 +285,18 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	upstream, stop := context.WithTimeout(ctx, transcriptionDeadline)
 	defer stop()
+	start := time.Now()
 	transcript, err := s.transcriber.Transcribe(upstream, clip)
+	providerTime = time.Since(start)
+	var failure transcriptionFailure
+	if err == nil {
+		upstreamStatus = transcript.upstreamStatus
+		if upstreamStatus == 0 {
+			upstreamStatus = http.StatusOK
+		}
+	} else if errors.As(err, &failure) {
+		upstreamStatus = failure.upstreamStatus
+	}
 	if ctx.Err() != nil {
 		if r.Context().Err() == nil {
 			fail("transcription_unavailable")
@@ -283,17 +308,13 @@ func (s *Server) transcribeAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		var f transcriptionFailure
-		if !errors.As(err, &f) {
-			fail("transcription_provider_error")
-			return
-		}
-		writeTranscriptionFailure(w, f)
+		outcome, status = writeTranscriptionFailure(w, failure)
 		return
 	}
 	if len(transcript.Text) > maxTranscript || !utf8.ValidString(transcript.Text) {
 		fail("transcription_provider_error")
 		return
 	}
+	outcome, status = "ok", http.StatusOK
 	_ = json.NewEncoder(w).Encode(transcript)
 }

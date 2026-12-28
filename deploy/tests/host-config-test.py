@@ -94,6 +94,18 @@ class HostConfigTest(unittest.TestCase):
         mutate(value)
         self.run_helper("validate", self.write(value), success=False)
 
+    def test_speech_diagnostics(self) -> None:
+        script = str(DEPLOY / "speech-to-text.py")
+        group_id = runpy.run_path(script)["group_id"]
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 2, stdout="")):
+            with self.assertRaisesRegex(SystemExit, "missing speech socket group: fixture-voice$"):
+                group_id("fixture-voice")
+            with self.assertRaisesRegex(SystemExit, "unsafe speech socket group$"):
+                group_id("invalid\nname")
+        with mock.patch("sys.argv", [script, str(self.root / "absent"), "digest", "", "preflight"]):
+            with self.assertRaisesRegex(SystemExit, r"^persea-terminal deploy: speech transport or application sandbox check failed \(FileNotFoundError\)$"):
+                runpy.run_path(script, run_name="__main__")
+
     def test_speech_socket_access(self) -> None:
         # Use real inode modes and a synthetic service identity distinct from
         # the test runner. No privileged account or group changes are needed.
@@ -112,7 +124,7 @@ class HostConfigTest(unittest.TestCase):
 
             def check(error=None, *, extra_groups=()):
                 with mock.patch("subprocess.check_output", return_value="systemd 249"), \
-                        mock.patch("subprocess.run", return_value=mock.Mock(stdout=f"fixture-voice:x:{gateway_gid}:")), \
+                        mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"fixture-voice:x:{gateway_gid}:")), \
                         mock.patch("os.getgrouplist", return_value=[front["gid"], *extra_groups]):
                     if error:
                         with self.assertRaisesRegex(SystemExit, error):

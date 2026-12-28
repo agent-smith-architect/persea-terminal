@@ -526,7 +526,12 @@ function startWorkspaceFixture(ui, options = {}) {
             }
             if (typeof input.closeLive === "string") {
               for (const attachment of state.attachments) {
-                if (attachment.session === session.name && attachment.socket && !attachment.socket.closed) attachment.close(1011, input.closeLive);
+                if (attachment.session !== session.name || !attachment.socket || attachment.socket.closed) continue;
+                // A half-open connection can outlive the browser's socket.
+                if (input.retainLease && session.lease?.attachment === attachment.id) {
+                  session.lease = { stale: true, handle: attachment.offeredHandle };
+                }
+                attachment.close(1011, input.closeLive);
               }
             }
             if (input.kill) {
@@ -1801,7 +1806,7 @@ function startWorkspaceFixture(ui, options = {}) {
 
     if (offered.mode === "control") {
       if (session.lease && !offered.takeover) {
-        const holderLive = session.lease.foreign || (() => {
+        const holderLive = session.lease.foreign || session.lease.stale || (() => {
           const holder = state.attachments.find((entry) => entry.id === session.lease.attachment);
           return holder && holder.socket && !holder.socket.closed;
         })();

@@ -24,7 +24,10 @@ def require(condition, message):
 
 
 def group_id(group):
-    row = subprocess.run(["getent", "group", group], capture_output=True, text=True, check=True).stdout.split(":")
+    require(isinstance(group, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", group), "unsafe speech socket group")
+    proc = subprocess.run(["getent", "group", group], capture_output=True, text=True)
+    require(proc.returncode == 0, f"missing speech socket group: {group}")
+    row = proc.stdout.split(":")
     require(row[0] == group and int(row[2]) > 0, "unsafe speech socket group")
     return int(row[2])
 
@@ -236,5 +239,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, IndexError, ET.ParseError, subprocess.SubprocessError):
-        raise SystemExit("persea-terminal deploy: speech transport or application sandbox check failed") from None
+    except (OSError, ValueError, KeyError, IndexError, ET.ParseError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"persea-terminal deploy: speech transport or application sandbox check failed ({type(exc).__name__})") from None

@@ -31,10 +31,9 @@ export type UnifiedViewportInsetSource = Readonly<{
 // TOO_LARGE: too long for one paste, and it could not be attached either.
 export type InsertTextResult = "SENT" | "COMPOSER" | "ATTACHED" | "TOO_LARGE" | "REFUSED_NO_CONTROL" | "REFUSED_EMPTY" | "REFUSED_DESTROYED";
 
-// Progress and failure state for a manual control-takeover claim so a host
-// surface that owns the Take control button (such as a workspace cell card)
-// renders the exact pending state and closed refusal code.
-export type TakeoverUIState = Readonly<{ status: "idle" | "pending" | "failed"; code?: string }>;
+// A host can keep the live surface during automatic lease reclamation,
+// and show progress or refusal on its own manual Take control button.
+export type TakeoverUIState = Readonly<{ status: "idle" | "reclaiming" | "pending" | "failed"; code?: string }>;
 
 export type UnifiedQuickShellUIState = Readonly<{
   available: boolean;
