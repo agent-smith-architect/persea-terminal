@@ -5749,6 +5749,7 @@ export class WorkspacePage {
             terminalState = Object.freeze({ kind: "failed", reason: status.reason ?? "reconnect_exhausted" });
           }
           if (terminalState) {
+            pane.controller?.cancelDictation?.();
             pane.live = false;
             pane.cell.setState(terminalState);
             if (!isActive) {

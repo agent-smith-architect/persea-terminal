@@ -99,7 +99,7 @@ func TestTranscriptionGateway(t *testing.T) {
 			go func() { _ = gateway.Serve(ln) }()
 			defer gateway.Close()
 			s := speechTestServer(t, cfg)
-			rr := speechRequest(t, s, tc.mime, strings.NewReader(tc.data), nil)
+			rr := loggedSpeechRequest(t, s, tc.mime, tc.data, "ok", 200)
 			if rr.Code != 200 || rr.Body.String() != "{\"text\":\"Grüße\"}\n" || rr.Header().Get("X-Voice-Model") != "" {
 				t.Error("unexpected gateway response")
 			}
@@ -115,6 +115,7 @@ func TestTranscriptionProviderResponses(t *testing.T) {
 		code, delay string
 	}{
 		{200, `{"text":""}`, "", 200, "", ""},
+		{201, `{"text":""}`, "", 200, "", ""},
 		{200, `{"text":"ok"}{}`, "", 502, "transcription_provider_error", ""},
 		{200, `{"text":"a","text":"b"}`, "", 502, "transcription_provider_error", ""},
 		{200, `{"text":null}`, "", 502, "transcription_provider_error", ""},
@@ -151,7 +152,11 @@ func TestTranscriptionProviderResponses(t *testing.T) {
 		cfg := testSpeechConfig()
 		cfg.EndpointURL, cfg.UnixSocket, cfg.SocketGroup = upstream.URL, "", ""
 		s := speechTestServer(t, cfg)
-		rr := speechRequest(t, s, "audio/ogg", strings.NewReader("OggSprivate"), nil)
+		outcome := tc.code
+		if tc.want == 200 {
+			outcome = "ok"
+		}
+		rr := loggedSpeechRequest(t, s, "audio/ogg", "OggSprivate", outcome, tc.status)
 		upstream.Close()
 		want := map[string]string{"code": tc.code}
 		if tc.want == 200 {

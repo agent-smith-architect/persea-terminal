@@ -5611,12 +5611,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   // --- COMMIT focus claim -------------------------------------------------------
   //
-  // The one automatic focus on this page. Fine pointers: always, exactly as
-  // before. Coarse pointers: only to restore a keyboard the operator had open
-  // when the previous generation closed. The hook, when present, has the last
-  // word (workspace per-pane routing).
+  // A reconnect must leave Composer keystrokes with the editor, including
+  // while a dictation action is being replaced and focus is briefly on body.
+  // Coarse pointers only restore a previously open keyboard.
   private claimFocusOnCommit(): boolean {
-    if (this.selectMode || !this.presented) return false;
+    if (this.selectMode || !this.presented || this.composer?.blocksTerminalFocus()) return false;
     const coarsePointer = this.coarsePointerQuery?.matches === true;
     const restoreKeyboardOnCommit = this.restoreKeyboardOnCommit;
     const context: CommitFocusContext = Object.freeze({
@@ -5848,7 +5847,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map(), userOrdinals: new Set() };
     this.prepared = undefined;
     this.committed = false;
-    this.setControlGranted(false);
+    this.setControlGranted("pending");
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -6115,7 +6114,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
     this.resumeInFlightQueue.length = 0;
-    this.setControlGranted(false);
+    // Transport retry policy also retries unknown close codes. Explicit
+    // ownership losses must still discard draft audio, even before MODE.
+    const lostOwner = ["taken_over", "takeover_requested", "session_switch", "session_gone", "capability_revoked"].includes(reason);
+    const autoClaim = reason === "lease_held"
+      && this.options.capabilityMode === "control"
+      && this.options.takeControl !== undefined
+      && this.options.port.takeControl !== undefined
+      && this.autoTakeoverAttempts < MAX_AUTO_TAKEOVERS
+      && automaticClaimAllowed({ operatorIntent: this.claimIntent, visible: this.presented && document.visibilityState === "visible", controlLostAt: this.controlLostAt, now: Date.now() });
+    const reconnecting = autoClaim || closeClass === "reattach"
+      || (!lostOwner && (closeClass === "transient" || closeClass === "internal"));
+    this.setControlGranted(reconnecting ? "pending" : false);
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
     this.settleVerticalFitSeal();
@@ -6149,6 +6159,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (UNIFIED_HANDOFF_REASONS.has(reason)) this.catchUpFailures = 0;
         if (reason === "subscriber_lagged" && !this.modeReceived && ++this.catchUpFailures >= MAX_CATCH_UP_FAILURES) {
           this.options.port.detach?.(reason);
+          this.setControlGranted(false);
           this.showFailureNotice(reason);
           return;
         }
@@ -6160,6 +6171,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         while (bucket.length > 0 && now - bucket[0] > REATTACH_WINDOW_MS) bucket.shift();
         if (bucket.length > limit) {
           this.options.port.detach?.(reason);
+          this.setControlGranted(false);
           this.showFailureNotice(reason === "subscriber_lagged" ? reason : "reattach_paused");
           return;
         }
@@ -6173,12 +6185,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // automatic recovery claims only this visible page's own stale lease
         // (automaticClaimAllowed). control_displaced/takeover_superseded keep
         // the manual button: the operator moved control there deliberately.
-        if (reason === "lease_held"
-          && this.options.capabilityMode === "control"
-          && this.options.takeControl !== undefined
-          && this.options.port.takeControl !== undefined
-          && this.autoTakeoverAttempts < MAX_AUTO_TAKEOVERS
-          && automaticClaimAllowed({ operatorIntent: this.claimIntent, visible: this.presented && document.visibilityState === "visible", controlLostAt: this.controlLostAt, now: Date.now() })) {
+        if (autoClaim) {
           this.autoTakeoverAttempts += 1;
           this.claimControl(true);
           return;
@@ -6466,7 +6473,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const inputs = this.inputs;
     if (inputs.retired) return;
     inputs.retired = true;
-    this.composer?.syncDictationControl?.();
     inputs.settled = inputs.sent;
     const waiting = [...inputs.waiting.values()];
     let unansweredUserOutsideComposer = 0;
@@ -6786,6 +6792,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return;
       }
       case "OFFLINE":
+        // The failure card covers Stop and Cancel even while probes continue.
+        this.setControlGranted(false);
         this.endQuietResume(false);
         // Automatic attempts continue; the notice says so and offers an
         // immediate one. A probe that failed again only clears its strip.
@@ -6796,6 +6804,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.showFailureNotice("reconnect_offline");
         return;
       case "EXHAUSTED":
+        this.setControlGranted(false);
         this.endQuietResume(false);
         this.showFailureNotice(status.reason ?? "reconnect_exhausted");
         return;
@@ -7034,6 +7043,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const controller = new AbortController();
     const operation = this.endpointOperation;
     const reclaimOnly = auto && !this.claimIntent;
+    if (reclaimOnly) this.emitTakeoverState(Object.freeze({ status: "reclaiming" }));
     this.takeoverController = controller;
     void this.options.takeControl(this.knownSource, controller.signal, reclaimOnly ? Object.freeze({ reclaimOnly: true }) : undefined).then((endpoint) => {
       if (controller.signal.aborted || operation !== this.endpointOperation) return;
@@ -7054,6 +7064,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (auto) {
         // The automatic claim could not be made; offer the manual affordance
         // rather than loop or dead-end silently.
+        this.setControlGranted(false);
         this.emitTakeoverState(Object.freeze({ status: "idle" }));
         this.connectionStatus.textContent = "";
         this.showFailureNotice("lease_held");
@@ -7273,7 +7284,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	}
     this.prepared = frame;
     this.committed = false;
-    this.setControlGranted(false);
+    this.setControlGranted("pending");
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -8619,7 +8630,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	      if (this.generation !== preGen) return;
 	      const settled = this.settlePendingRefit(opId, true);
 	      this.committed = false;
-	      this.setControlGranted(false);
+	      this.setControlGranted("pending");
 	      this.updateGeometryControl();
 	      if (settled && settled.droppedBytes > 0) {
 	        this.showStickyNotice(`${settled.droppedBytes} input bytes were not sent while verifying width refit — reconnecting`);
@@ -9498,9 +9509,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
   }
 
-  private setControlGranted(granted: boolean): void {
-    this.controlGranted = granted;
-    this.composer?.syncDictationControl?.();
+  private setControlGranted(granted: boolean | "pending"): void {
+    this.controlGranted = granted === true;
+    this.composer?.syncDictationControl?.(granted === "pending");
   }
 
   cancelDictation(): void {

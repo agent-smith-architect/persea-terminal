@@ -804,7 +804,7 @@ export class NotesDrawer {
       if (this.doc.visibilityState === "hidden") {
         this.flushKeepaliveOnUnload();
       } else if (this.drawer.isOpen) {
-        void this.refreshActiveFromDisk();
+        void this.refreshActiveFromDisk(true);
       }
     };
     const onPageHide = () => {
@@ -3557,8 +3557,8 @@ export class NotesDrawer {
     }
   }
 
-  private async refreshActiveFromDisk(): Promise<void> {
-    this.dictation?.reset();
+  private async refreshActiveFromDisk(keepDictation = false): Promise<void> {
+    if (!keepDictation) this.dictation?.reset();
     const tab = this.activeTab();
     // NEVER overwrite or auto-merge an unresolved conflict or deleted-elsewhere prompt!
     if (!tab || !tab.persisted || tab.saving || tab.locked || tab.conflictRemote || tab.deletedRemotely) return;

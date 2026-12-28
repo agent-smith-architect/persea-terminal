@@ -1209,7 +1209,7 @@ PY
         unsafe)
           grep -q 'unsafe speech credential' "$TMP/speech-failure" || fail 'unsafe credential witness'
           chmod 0600 "$speech_token" ;;
-        unknown-group) grep -q 'sandbox check failed' "$TMP/speech-failure" || fail 'unknown group witness' ;;
+        unknown-group) grep -Fq 'missing speech socket group: fixture-voice' "$TMP/speech-failure" || fail 'unknown group witness' ;;
       esac
     done
     mkdir -p "$ROOT/run/credentials/persea-terminal-front.service"

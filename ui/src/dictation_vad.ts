@@ -31,7 +31,7 @@ export class DictationVAD {
     if (this.voiced) this.lastVoice = elapsed;
   }
 
-  sample(db: number, elapsed: number, allZero = false): "continue" | "rotate" | "idle" {
+  sample(db: number, elapsed: number, allZero = false, liveElapsed = elapsed): "continue" | "rotate" | "idle" {
     if (!allZero) this.allZeroOnly = false;
     // A fan just above onset can otherwise hold the speech gate open
     // forever. Require many consecutive, nearly identical quiet frames.
@@ -64,9 +64,9 @@ export class DictationVAD {
       this.loudSince = undefined;
       this.floor += 0.04 * (Math.max(-75, db) - this.floor);
     }
-    if (!this.voiced && elapsed >= 30_000 && this.loudSince === undefined) return "idle";
-    if (elapsed >= 45_000 || (this.voiced && elapsed >= 1000 && this.loudSince === undefined
-      && elapsed - this.lastVoice >= (elapsed >= 30_000 ? 200 : 800))) return "rotate";
+    if (!this.voiced && liveElapsed >= 30_000 && this.loudSince === undefined) return "idle";
+    if (liveElapsed >= 45_000 || (this.voiced && elapsed >= 1000 && this.loudSince === undefined
+      && elapsed - this.lastVoice >= (liveElapsed >= 30_000 ? 200 : 800))) return "rotate";
     return "continue";
   }
 }

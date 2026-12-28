@@ -82,6 +82,7 @@ func (p *openAITranscriber) Transcribe(ctx context.Context, clip AudioClip) (Tra
 		return Transcript{}, transcriptionFailure{code: "transcription_unavailable"}
 	}
 	defer res.Body.Close()
+	invalid.upstreamStatus = res.StatusCode
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return Transcript{}, speechHTTPFailure(res)
 	}
@@ -117,11 +118,11 @@ func (p *openAITranscriber) Transcribe(ctx context.Context, clip AudioClip) (Tra
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || text == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 		return Transcript{}, invalid
 	}
-	return Transcript{Text: *text}, nil
+	return Transcript{Text: *text, upstreamStatus: res.StatusCode}, nil
 }
 
 func speechHTTPFailure(res *http.Response) transcriptionFailure {
-	f := transcriptionFailure{code: "transcription_provider_error"}
+	f := transcriptionFailure{code: "transcription_provider_error", upstreamStatus: res.StatusCode}
 	switch res.StatusCode {
 	case 400:
 		f.code = "invalid_audio"

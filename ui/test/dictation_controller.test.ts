@@ -41,6 +41,7 @@ function setup(selected = false, recorder?: typeof openRecorder) {
   return {
     ctrl, results, draft: () => draft, policyChanges: () => policyChanges,
     interrupted: () => events.interrupted("Microphone disconnected.", true),
+    lost: () => events.interrupted("Microphone disconnected.", false),
     closed: () => closed, requests: () => requests,
     edit: () => target = { ...target, start: 3, end: 3 },
     rescope: () => target = { ...target, scopeGeneration: 2 },
@@ -141,7 +142,94 @@ async function clockTraces(): Promise<void> {
   check(!failures.length, failures.join(", "));
 }
 
+async function wakeLocks(): Promise<void> {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const requests: string[] = [];
+  const released: number[] = [];
+  let grant!: () => void;
+  const wakeLock = {
+    async request(type: string) {
+      const id = requests.push(type);
+      if (id === 1) await new Promise<void>(resolve => { grant = resolve; });
+      if (id === 4) throw new DOMException("denied", "NotAllowedError");
+      return { async release() { released.push(id); } };
+    },
+  };
+  try {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { wakeLock } });
+    const s = setup();
+    await s.ctrl.start();
+    check(requests.join() === "screen", "request screen wake lock on recording");
+    s.ctrl.cancel();
+    await s.ctrl.start();
+    grant();
+    await tick();
+    check(released.join() === "1", "release a late grant without affecting the next capture");
+    s.ctrl.stop();
+    check(released.join() === "1,2", "release on Stop before upload finishes");
+    s.ctrl.cancel();
+    await s.ctrl.start();
+    s.lost();
+    check(released.join() === "1,2,3", "release on interruption");
+    await s.ctrl.start();
+    await tick();
+    check(s.ctrl.capture === "recording", "wake lock denial is harmless");
+    s.ctrl.cancel();
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else Reflect.deleteProperty(globalThis, "navigator");
+  }
+}
+
+async function liveWindows(): Promise<void> {
+  for (const end of ["stop", "cancel", "lost", "single"]) {
+    const s = setup();
+    await s.ctrl.start();
+    s.ctrl.setLive(true);
+    s.sample(undefined, 3000);
+    check(s.ctrl.manualOnly && !s.ctrl.live, "temporary Single");
+    if (end === "single") s.ctrl.setLive(false);
+    if (end === "stop") s.ctrl.stop();
+    else if (end === "lost") s.lost();
+    else s.ctrl.cancel();
+    check(!s.ctrl.manualOnly && s.ctrl.live === (end !== "single"), "remember mode after fallback " + end);
+    s.ctrl.cancel();
+  }
+  const quiet = setup();
+  await quiet.ctrl.start();
+  quiet.sample(-80, 32000);
+  quiet.ctrl.setLive(true);
+  for (const time of [32040, 61960]) quiet.sample(-80, time);
+  check(quiet.ctrl.capture === "recording", "Single silence does not count towards Live timeout");
+  quiet.sample(-80, 62000);
+  check(!quiet.ctrl.busy && quiet.ctrl.notice.includes("30 s"), "full Live silence window");
+
+  const speech = setup();
+  await speech.ctrl.start();
+  speech.sample(-20, 40);
+  speech.sample(-20, 50000);
+  speech.ctrl.setLive(true);
+  speech.sample(-20, 50040);
+  check(speech.ctrl.processing === "idle", "Single speech does not force a cut");
+  speech.sample(undefined, 54000);
+  speech.sample(-20, 56000);
+  speech.sample(-20, 56240);
+  speech.sample(-20, 94960);
+  check(speech.ctrl.live && speech.ctrl.processing === "idle", "no early cut after recovery");
+  speech.sample(-20, 95000);
+  await tick();
+  check(speech.requests() === 1 && speech.ctrl.capture === "recording", "recovery keeps Live deadline");
+  speech.ctrl.setLive(false);
+  speech.sample(-20, 299960);
+  speech.ctrl.setLive(true);
+  speech.sample(-20, 300000);
+  check(speech.ctrl.capture === "idle" && speech.ctrl.notice.includes("time limit"), "total limit spans modes");
+  speech.ctrl.cancel();
+}
+
 async function run(): Promise<void> {
+  await wakeLocks();
+  await liveWindows();
   await clockTraces();
   for (const live of [true, false]) {
     const s = setup();
@@ -420,7 +508,32 @@ async function run(): Promise<void> {
   a.reattach();
   a.reply("retired");
   await tick();
-  check(!a.ctrl.busy && a.results.length === 4, "attachment generation fence");
+  check(a.ctrl.processing === "review" && a.ctrl.review === "retired" && a.results.length === 4,
+    "reattachment requires review");
+  a.ctrl.discard();
+  const queued = setup();
+  await queued.ctrl.start();
+  queued.ctrl.setLive(true);
+  queued.phrase(0);
+  queued.reattach();
+  queued.phrase(1200);
+  await tick();
+  check(queued.ctrl.capture === "recording" && queued.ctrl.hasQueuedPhrases, "reattach preserves Live queue");
+  queued.ctrl.stop();
+  queued.fail();
+  await tick();
+  check(queued.ctrl.canRetry, "keep Retry after reattach");
+  queued.ctrl.retry();
+  queued.reply("first");
+  await tick();
+  check(queued.ctrl.review === "first" && !queued.results.length, "retry requires review");
+  queued.ctrl.accept();
+  queued.reply("second");
+  await tick();
+  check(queued.ctrl.review === "second" && queued.results.join() === "first", "later phrase also requires review");
+  queued.rescope();
+  queued.ctrl.recheck();
+  check(!queued.ctrl.busy && !queued.ctrl.review, "scope loss still clears pending review");
   const b = setup();
   await a.ctrl.start();
   await b.ctrl.start();
