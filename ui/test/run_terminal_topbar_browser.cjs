@@ -717,7 +717,8 @@ async function main() {
         return;
       }
       // Open the composer and give it more draft than any viewport can hold.
-      await tab.tap(start.composerToggleRect);
+      // A page before this one may have left it open, which this one keeps.
+      if (!start.composer.open) await tab.tap(start.composerToggleRect);
       await delay(300);
       const filled = await tab.evaluate(`(() => {
         const textarea = document.querySelector(".attachment-page__composer-textarea");

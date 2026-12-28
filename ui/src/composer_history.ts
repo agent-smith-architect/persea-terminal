@@ -1,18 +1,60 @@
-export const COMPOSER_HISTORY_STORAGE_KEY = "persea-terminal.composer.history.v1";
-export const COMPOSER_HISTORY_MAX_ENTRIES = 20;
-export const COMPOSER_HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+import {
+  clearInsertedDraft,
+  expireComposerDrafts,
+  holdComposerInsert,
+  isRevision,
+  listComposerInserts,
+  readStoredJson,
+  releaseComposerInsert,
+  removeStored,
+  serializedBytes,
+  storedKeys,
+  writeStored,
+  type ComposerDraftBackends,
+  type ComposerPendingInsert,
+  type ComposerStorage,
+} from "./composer_draft_store";
+
+// One key per prompt. Tabs share no list that one could write back without
+// another one's change, and a deletion marks the prompt's own key.
+export const COMPOSER_HISTORY_PREFIX = "persea-terminal.composer.history.v2.";
+// The previous version's list, which its open tabs still write. Moved in and removed.
+export const COMPOSER_HISTORY_V1_KEY = "persea-terminal.composer.history.v1";
+export const COMPOSER_HISTORY_MAX_ENTRIES = 200;
+export const COMPOSER_HISTORY_MAX_DELETED = 1024;
+export const COMPOSER_HISTORY_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+// Of a sent prompt, which is in the terminal. The others can be the only copy:
+// they may take the whole budget.
 export const COMPOSER_HISTORY_MAX_ENTRY_CHARS = 65_536;
-export const COMPOSER_HISTORY_MAX_STORAGE_BYTES = 256 * 1024;
+// Holds every Insert that the terminal accepts, 256 KiB. JSON makes up to two
+// characters, so four stored bytes, of one byte: a quote, a line break. The rest
+// is for the longest scope and the other fields.
+export const COMPOSER_HISTORY_MAX_STORAGE_BYTES = 4 * 256 * 1024 + 64 * 1024;
 export const COMPOSER_HISTORY_FUTURE_SKEW_MS = 60_000;
 export const COMPOSER_HISTORY_PREVIEW_MAX_CHARS = 320;
+// An Insert that still has no outcome by then belongs to a page that is gone.
+const ABANDONED_INSERT_MS = 2 * 60_000;
+const ANNOUNCE_DELAY_MS = 50;
 
 export type ComposerHistoryFilter = "session" | "all";
+
+// sent: the terminal confirmed it. not_sent: nothing reached the terminal.
+// uncertain: it may have, whole or in part, so it may have run.
+export type ComposerHistoryState = "sent" | "not_sent" | "uncertain";
+
+// For one Insert, what is known replaces what is not, never the reverse.
+const CERTAINTY: Readonly<Record<ComposerHistoryState, number>> = Object.freeze({ uncertain: 0, not_sent: 1, sent: 2 });
 
 export type ComposerHistoryEntry = Readonly<{
   id: string;
   scope: string;
   text: string;
   insertedAt: number;
+  state: ComposerHistoryState;
+  // What a server copy of the list needs. A new state drops them.
+  storeGen?: string;
+  seenRev?: number;
+  synced?: boolean;
 }>;
 
 export type ComposerHistoryCounts = Readonly<{
@@ -20,40 +62,35 @@ export type ComposerHistoryCounts = Readonly<{
   all: number;
 }>;
 
-export type ComposerHistoryStorage = Readonly<{
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}>;
-
 export type ComposerHistoryCache = {
-  loaded: boolean;
-  storageWriteFailed: boolean;
-  rawSnapshot: string | null | undefined;
-  oldestInsertedAt: number;
-  newestInsertedAt: number;
-  entries: ComposerHistoryEntry[];
+  // Newest first; undefined until the list is asked for again.
+  entries: readonly ComposerHistoryEntry[] | undefined;
+  // What storage holds, null for a deletion; undefined until it is read.
+  stored: Map<string, ComposerHistoryEntry | null> | undefined;
+  // Changes that storage refused, null for a deletion. They hold in this tab
+  // and are tried again with the next change.
+  readonly unsaved: Map<string, ComposerHistoryEntry | null>;
 };
+
+type HistoryOptions = Readonly<{
+  nowMs?: number;
+  storage?: ComposerStorage | null;
+  cache?: ComposerHistoryCache;
+}>;
 
 const MAX_SCOPE_LENGTH = 4096;
 const MAX_ID_LENGTH = 128;
-const encoder = new TextEncoder();
 
 let entrySerial = 0;
 
 export function createComposerHistoryCache(): ComposerHistoryCache {
-  return {
-    loaded: false,
-    storageWriteFailed: false,
-    rawSnapshot: undefined,
-    oldestInsertedAt: Number.POSITIVE_INFINITY,
-    newestInsertedAt: Number.NEGATIVE_INFINITY,
-    entries: [],
-  };
+  return { entries: undefined, stored: undefined, unsaved: new Map() };
 }
 
 const defaultCache: ComposerHistoryCache = createComposerHistoryCache();
 const historyListeners = new Set<() => void>();
+let watchingStorage = false;
+let announcing = false;
 
 export function subscribeComposerHistory(listener: () => void): () => void {
   historyListeners.add(listener);
@@ -66,7 +103,56 @@ function notifyHistoryListeners(): void {
   }
 }
 
-function resolveStorage(storage?: ComposerHistoryStorage | null): ComposerHistoryStorage | undefined {
+const listed = (entries: ComposerHistoryCache["entries"]): string => JSON.stringify(entries?.map(({ id, state }) => [id, state]));
+
+function rereadStorage(): void {
+  const before = listed(defaultCache.entries);
+  if (listed(loadEntries()) !== before) notifyHistoryListeners();
+}
+
+// One key changed in another tab. Only that one is read: a cleared list is one
+// event per prompt, and the listeners hear of them together.
+function followStoredEntry(id: string): void {
+  const { stored, unsaved } = defaultCache;
+  if (!stored) return rereadStorage();
+  const nowMs = Date.now();
+  const store = resolveStorage();
+  const known = stored.get(id);
+  let current = readEntry(store, id, nowMs);
+  if (current !== undefined && certainty(current) < certainty(known)) {
+    // It was written before that tab could see what is known here.
+    if (writeEntry(store, id, known!, nowMs) === undefined) unsaved.set(id, known!);
+    current = known;
+  } else if (unsaved.has(id) && certainty(current) >= certainty(unsaved.get(id))) unsaved.delete(id);
+  if (JSON.stringify(current) === JSON.stringify(known)) return;
+  if (current === undefined) stored.delete(id);
+  else stored.set(id, current);
+  defaultCache.entries = undefined;
+  if (announcing) return;
+  announcing = true;
+  window.setTimeout(() => {
+    announcing = false;
+    notifyHistoryListeners();
+  }, ANNOUNCE_DELAY_MS);
+}
+
+// Other tabs announce their writes, so between two events the parsed entries
+// are current and a render needs no storage access. A page that was suspended
+// can have missed some.
+function watchStorage(): boolean {
+  if (watchingStorage) return true;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return false;
+  window.addEventListener("storage", ({ key }) => {
+    if (key === null || key === COMPOSER_HISTORY_V1_KEY) rereadStorage();
+    else if (key.startsWith(COMPOSER_HISTORY_PREFIX)) followStoredEntry(key.slice(COMPOSER_HISTORY_PREFIX.length));
+  });
+  window.addEventListener("pageshow", rereadStorage);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") rereadStorage(); });
+  watchingStorage = true;
+  return true;
+}
+
+function resolveStorage(storage?: ComposerStorage | null): ComposerStorage | undefined {
   if (storage === null) return undefined;
   if (storage !== undefined) return storage;
   try {
@@ -76,195 +162,158 @@ function resolveStorage(storage?: ComposerHistoryStorage | null): ComposerHistor
   }
 }
 
+function insertBackends({ storage, nowMs }: HistoryOptions): ComposerDraftBackends {
+  return {
+    ...(storage === undefined ? {} : { primary: storage, fallback: null }),
+    ...(nowMs === undefined ? {} : { now: () => nowMs }),
+  };
+}
+
 function normalizeScope(scope: string | null | undefined): string {
   if (typeof scope !== "string") return "";
   if (scope.length === 0 || scope.length > MAX_SCOPE_LENGTH) return "";
   return scope;
 }
 
-function isFreshTimestamp(timestamp: number, nowMs: number): boolean {
-  if (!Number.isFinite(timestamp)) return false;
-  if (timestamp > nowMs + COMPOSER_HISTORY_FUTURE_SKEW_MS) return false;
-  return nowMs - timestamp <= COMPOSER_HISTORY_MAX_AGE_MS;
+function isFreshTimestamp(timestamp: unknown, nowMs: number): timestamp is number {
+  return typeof timestamp === "number" && timestamp <= nowMs + COMPOSER_HISTORY_FUTURE_SKEW_MS
+    && nowMs - timestamp <= COMPOSER_HISTORY_MAX_AGE_MS;
 }
 
-function updateCacheTimestampBounds(cache: ComposerHistoryCache): void {
-  let oldest = Number.POSITIVE_INFINITY;
-  let newest = Number.NEGATIVE_INFINITY;
-  for (const entry of cache.entries) {
-    if (entry.insertedAt < oldest) oldest = entry.insertedAt;
-    if (entry.insertedAt > newest) newest = entry.insertedAt;
-  }
-  cache.oldestInsertedAt = oldest;
-  cache.newestInsertedAt = newest;
-}
-
-function cacheEntriesFreshAt(cache: ComposerHistoryCache, nowMs: number): boolean {
-  if (cache.entries.length === 0) return true;
-  if (nowMs - cache.oldestInsertedAt > COMPOSER_HISTORY_MAX_AGE_MS) return false;
-  if (cache.newestInsertedAt > nowMs + COMPOSER_HISTORY_FUTURE_SKEW_MS) return false;
-  return true;
-}
+const isId = (value: unknown): value is string => typeof value === "string" && value !== "" && value.length <= MAX_ID_LENGTH;
 
 function parseEntry(raw: unknown, nowMs: number): ComposerHistoryEntry | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const candidate = raw as Record<string, unknown>;
-  const id = candidate.id;
-  const scope = candidate.scope;
-  const text = candidate.text;
-  const insertedAt = candidate.insertedAt;
-  if (typeof id !== "string" || id.length === 0 || id.length > MAX_ID_LENGTH) return undefined;
-  if (typeof scope !== "string" || scope.length === 0 || scope.length > MAX_SCOPE_LENGTH) return undefined;
-  if (typeof text !== "string" || text.trim().length === 0 || text.length > COMPOSER_HISTORY_MAX_ENTRY_CHARS) return undefined;
-  if (typeof insertedAt !== "number" || !isFreshTimestamp(insertedAt, nowMs)) return undefined;
-  return Object.freeze({ id, scope, text, insertedAt });
+  const { id, scope, text, insertedAt, state, storeGen, seenRev, synced } = raw as Partial<Record<keyof ComposerHistoryEntry, unknown>>;
+  if (!isId(id) || normalizeScope(scope as string) === "" || typeof text !== "string" || text.trim() === ""
+    || !isFreshTimestamp(insertedAt, nowMs)) return undefined;
+  return Object.freeze({
+    id, scope: scope as string, text, insertedAt,
+    // An unknown state gets the one that asks for a look at the terminal.
+    state: state === "sent" || state === "not_sent" ? state : "uncertain",
+    ...(isId(storeGen) ? { storeGen } : {}),
+    ...(isRevision(seenRev) ? { seenRev } : {}),
+    ...(typeof synced === "boolean" ? { synced } : {}),
+  });
 }
 
-function trimEntriesToBudget(entries: readonly ComposerHistoryEntry[]): ComposerHistoryEntry[] {
-  const bounded = entries.slice(0, COMPOSER_HISTORY_MAX_ENTRIES);
-  while (bounded.length > 0) {
-    const serialized = JSON.stringify(bounded);
-    if (encoder.encode(serialized).byteLength <= COMPOSER_HISTORY_MAX_STORAGE_BYTES) {
-      return bounded;
-    }
-    bounded.pop();
-  }
-  return [];
+/** The entry, null when it was deleted, undefined when there is neither. */
+function readEntry(store: ComposerStorage | undefined, id: string, nowMs: number): ComposerHistoryEntry | null | undefined {
+  const value = readStoredJson(store, COMPOSER_HISTORY_PREFIX + id);
+  if (isFreshTimestamp((value as { deletedAt?: unknown } | undefined)?.deletedAt, nowMs)) return null;
+  const entry = parseEntry(value, nowMs);
+  return entry?.id === id ? entry : undefined;
 }
 
-function parseRawEntries(
-  raw: string | null,
-  nowMs: number,
-): Readonly<{ entries: ComposerHistoryEntry[]; needsRewrite: boolean }> {
-  if (raw === null) return Object.freeze({ entries: [], needsRewrite: false });
-  if (encoder.encode(raw).byteLength > COMPOSER_HISTORY_MAX_STORAGE_BYTES * 2) {
-    return Object.freeze({ entries: [], needsRewrite: true });
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return Object.freeze({ entries: [], needsRewrite: true });
-    const seenIds = new Set<string>();
-    const seenScopeText = new Set<string>();
-    const out: ComposerHistoryEntry[] = [];
-    let dropped = false;
-    for (const item of parsed) {
-      const entry = parseEntry(item, nowMs);
-      if (!entry) {
-        dropped = true;
-        continue;
-      }
-      const dedupeKey = `${entry.scope}\u0000${entry.text}`;
-      if (seenIds.has(entry.id) || seenScopeText.has(dedupeKey)) {
-        dropped = true;
-        continue;
-      }
-      seenIds.add(entry.id);
-      seenScopeText.add(dedupeKey);
-      out.push(entry);
+// A deletion is final.
+function certainty(entry: ComposerHistoryEntry | null | undefined): number {
+  if (entry === undefined) return -1;
+  return entry === null ? Infinity : CERTAINTY[entry.state];
+}
+
+// Another tab can have deleted the prompt or learned its outcome since: that
+// stays. Returns what storage holds afterwards, undefined when it refused.
+function writeEntry(
+  store: ComposerStorage | undefined, id: string, entry: ComposerHistoryEntry | null, nowMs: number,
+): ComposerHistoryEntry | null | undefined {
+  const stored = readEntry(store, id, nowMs);
+  if (stored !== undefined && certainty(stored) >= certainty(entry)) return stored;
+  return writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify(entry ?? { deletedAt: nowMs })) ? entry : undefined;
+}
+
+function importPreviousVersion(store: ComposerStorage, nowMs: number): void {
+  // An open tab of that version can add a prompt meanwhile, so the list goes
+  // only when it is still the one that was moved. If it keeps changing, the
+  // next load goes on.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const previous = readStoredJson(store, COMPOSER_HISTORY_V1_KEY);
+    if (previous === undefined) return;
+    let moved = true;
+    for (const item of Array.isArray(previous) ? previous.slice(0, COMPOSER_HISTORY_MAX_ENTRIES) : []) {
+      // It listed confirmed prompts only. What the key here says is known better.
+      const entry = parseEntry({ ...item, state: "sent" }, nowMs);
+      if (!entry || readEntry(store, entry.id, nowMs) !== undefined) continue;
+      moved = writeEntry(store, entry.id, entry, nowMs) !== undefined && moved;
     }
-    out.sort((a, b) => b.insertedAt - a.insertedAt);
-    const trimmed = trimEntriesToBudget(out);
-    const needsRewrite = dropped || trimmed.length !== parsed.length;
-    return Object.freeze({ entries: trimmed, needsRewrite });
-  } catch {
-    return Object.freeze({ entries: [], needsRewrite: true });
+    if (!moved) return;
+    if (JSON.stringify(readStoredJson(store, COMPOSER_HISTORY_V1_KEY)) !== JSON.stringify(previous)) continue;
+    removeStored(store, COMPOSER_HISTORY_V1_KEY);
+    return;
   }
 }
 
-function writeStoredEntries(
-  store: ComposerHistoryStorage,
-  entries: readonly ComposerHistoryEntry[],
-  removeOnFailure = false,
-): Readonly<{ ok: boolean; raw: string | null | undefined }> {
-  try {
-    if (entries.length === 0) {
-      if (typeof store.removeItem === "function") {
-        store.removeItem(COMPOSER_HISTORY_STORAGE_KEY);
-        return Object.freeze({ ok: true, raw: null });
-      }
-      store.setItem(COMPOSER_HISTORY_STORAGE_KEY, "[]");
-      return Object.freeze({ ok: true, raw: "[]" });
-    }
-    const serialized = JSON.stringify(entries);
-    store.setItem(COMPOSER_HISTORY_STORAGE_KEY, serialized);
-    return Object.freeze({ ok: true, raw: serialized });
-  } catch {
-    if (removeOnFailure && typeof store.removeItem === "function") {
-      try { store.removeItem(COMPOSER_HISTORY_STORAGE_KEY); } catch { /* best-effort cleanup */ }
-    }
-    return Object.freeze({ ok: false, raw: undefined });
+// One entry per text and session, the newest. Sent prompts make room first.
+function selectEntries(entries: ComposerHistoryEntry[]): ComposerHistoryEntry[] {
+  const texts = new Set<string>();
+  const unique = entries
+    .sort((a, b) => b.insertedAt - a.insertedAt || CERTAINTY[b.state] - CERTAINTY[a.state])
+    .filter(({ scope, text }) => {
+      const key = `${scope}\u0000${text}`;
+      return !texts.has(key) && texts.add(key);
+    });
+  const kept = new Set<ComposerHistoryEntry>();
+  let total = 0;
+  for (const entry of [...unique.filter(({ state }) => state !== "sent"), ...unique.filter(({ state }) => state === "sent")]) {
+    const bytes = serializedBytes(entry);
+    if (kept.size >= COMPOSER_HISTORY_MAX_ENTRIES || total + bytes > COMPOSER_HISTORY_MAX_STORAGE_BYTES) continue;
+    kept.add(entry);
+    total += bytes;
   }
+  return unique.filter((entry) => kept.has(entry));
 }
 
-function loadEntries(
-  nowMs: number,
-  storage?: ComposerHistoryStorage | null,
-  cache: ComposerHistoryCache = defaultCache,
-): ComposerHistoryEntry[] {
+function listEntries({ stored, unsaved }: ComposerHistoryCache, nowMs: number): readonly ComposerHistoryEntry[] {
+  const found = new Map<string, ComposerHistoryEntry>();
+  for (const [id, entry] of [...(stored ?? []), ...unsaved]) {
+    if (entry && isFreshTimestamp(entry.insertedAt, nowMs)) found.set(id, entry);
+    else found.delete(id);
+  }
+  return Object.freeze(selectEntries([...found.values()]));
+}
+
+function loadEntries({ nowMs = Date.now(), storage, cache = defaultCache }: HistoryOptions = {}, useCached = false): readonly ComposerHistoryEntry[] {
+  if (useCached && storage === undefined && cache === defaultCache && watchStorage() && cache.stored) {
+    cache.entries ??= listEntries(cache, nowMs);
+    if ([cache.entries[0], cache.entries.at(-1)].every((entry) => !entry || isFreshTimestamp(entry.insertedAt, nowMs))) return cache.entries;
+  }
   const store = resolveStorage(storage);
-  if (store && !cache.storageWriteFailed) {
-    let raw: string | null;
-    try {
-      raw = store.getItem(COMPOSER_HISTORY_STORAGE_KEY);
-    } catch {
-      raw = undefined as unknown as null;
+  const stored = new Map<string, ComposerHistoryEntry | null>();
+  const deleted: Array<Readonly<{ key: string; at: number }>> = [];
+  if (store) {
+    importPreviousVersion(store, nowMs);
+    for (const [id, entry] of cache.unsaved) if (writeEntry(store, id, entry, nowMs) !== undefined) cache.unsaved.delete(id);
+    for (const key of storedKeys(store, COMPOSER_HISTORY_PREFIX)) {
+      const value = readStoredJson(store, key);
+      const at = (value as { deletedAt?: unknown } | undefined)?.deletedAt;
+      const entry = parseEntry(value, nowMs);
+      if (isFreshTimestamp(at, nowMs)) deleted.push({ key, at });
+      else if (entry && key === COMPOSER_HISTORY_PREFIX + entry.id) stored.set(entry.id, entry);
+      else removeStored(store, key);
     }
-    if (raw !== (undefined as unknown as null)) {
-      // O(1) fast path when the stored JSON string has not changed and no entry
-      // has crossed the 24h expiry boundary — avoids JSON.parse / TextEncoder
-      // overhead on every Composer keystroke.
-      if (cache.loaded && cache.rawSnapshot === raw && cacheEntriesFreshAt(cache, nowMs)) {
-        return cache.entries;
-      }
-      const parsed = parseRawEntries(raw, nowMs);
-      cache.loaded = true;
-      cache.entries = parsed.entries;
-      updateCacheTimestampBounds(cache);
-      if (parsed.needsRewrite) {
-        const write = writeStoredEntries(store, parsed.entries, parsed.entries.length === 0);
-        cache.storageWriteFailed = !write.ok;
-        cache.rawSnapshot = write.ok ? write.raw : undefined;
-      } else {
-        cache.rawSnapshot = raw;
-      }
-      return cache.entries;
-    }
+    deleted.sort((a, b) => b.at - a.at);
+    for (const { key } of deleted.splice(COMPOSER_HISTORY_MAX_DELETED)) removeStored(store, key);
+    for (const { key } of deleted) stored.set(key.slice(COMPOSER_HISTORY_PREFIX.length), null);
   }
-  cache.loaded = true;
-  if (!cacheEntriesFreshAt(cache, nowMs)) {
-    cache.entries = trimEntriesToBudget(
-      cache.entries.filter((entry) => isFreshTimestamp(entry.insertedAt, nowMs)),
-    );
-    updateCacheTimestampBounds(cache);
+  cache.stored = stored;
+  cache.entries = listEntries(cache, nowMs);
+  const kept = new Set(cache.entries.map(({ id }) => id));
+  for (const [id, entry] of [...stored, ...cache.unsaved]) {
+    if (!entry || kept.has(id)) continue;
+    // Not when it is deleted here: that waits for storage.
+    if (cache.unsaved.get(id) !== null) cache.unsaved.delete(id);
+    stored.delete(id);
+    removeStored(store, COMPOSER_HISTORY_PREFIX + id);
   }
   return cache.entries;
 }
 
-function persistEntries(
-  entries: readonly ComposerHistoryEntry[],
-  storage?: ComposerHistoryStorage | null,
-  cache: ComposerHistoryCache = defaultCache,
-  removeOnFailure = false,
-): boolean {
-  const trimmed = trimEntriesToBudget(entries);
-  cache.loaded = true;
-  cache.entries = trimmed;
-  updateCacheTimestampBounds(cache);
-  const store = resolveStorage(storage);
-  let persisted = false;
-  if (store) {
-    const write = writeStoredEntries(store, trimmed, removeOnFailure);
-    persisted = write.ok;
-    cache.storageWriteFailed = !write.ok;
-    cache.rawSnapshot = write.ok ? write.raw : undefined;
-  } else {
-    cache.rawSnapshot = undefined;
-  }
-  if (cache === defaultCache) notifyHistoryListeners();
-  return persisted;
+function historyChanged(options: HistoryOptions): readonly ComposerHistoryEntry[] {
+  const entries = loadEntries(options);
+  if ((options.cache ?? defaultCache) === defaultCache) notifyHistoryListeners();
+  return entries;
 }
 
-function makeEntryId(nowMs: number): string {
+export function newComposerHistoryId(nowMs = Date.now()): string {
   try {
     if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
       return crypto.randomUUID();
@@ -278,91 +327,144 @@ function makeEntryId(nowMs: number): string {
 }
 
 /**
- * Sweeps expired (>24h) or malformed entries from browser storage on app boot
- * and periodically while a page remains open, even on non-terminal routes.
+ * Sweeps expired (>72h) Composer text from browser storage on app boot and
+ * periodically while a page remains open, even on non-terminal routes, and
+ * lists Inserts whose page went before it heard of them.
  */
-export function pruneComposerHistory(
-  options?: Readonly<{
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
-): number {
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const before = cache.entries.length;
-  const after = loadEntries(nowMs, options?.storage, cache).length;
-  return Math.max(0, before - after);
+export function pruneComposerHistory(options: HistoryOptions = {}): number {
+  const nowMs = options.nowMs ?? Date.now();
+  const before = (options.cache ?? defaultCache).entries?.length ?? 0;
+  expireComposerDrafts(insertBackends({ ...options, nowMs }));
+  recoverComposerInserts({ ...options, nowMs, startedBefore: nowMs - ABANDONED_INSERT_MS });
+  return Math.max(0, before - loadEntries({ ...options, nowMs }).length);
+}
+
+type RecordOptions = HistoryOptions & Readonly<{
+  // The Insert's own id, so that recording it again updates one entry.
+  id?: string;
+  insertedAt?: number;
+}>;
+
+// stored: the list holds the text in storage, or has no reason to. Otherwise
+// the caller must keep its own copy.
+function addEntry(
+  text: string,
+  scope: string | null | undefined,
+  state: ComposerHistoryState,
+  options: RecordOptions = {},
+): Readonly<{ entry?: ComposerHistoryEntry; stored: boolean }> {
+  const { nowMs = Date.now(), cache = defaultCache, id = newComposerHistoryId(nowMs) } = options;
+  const insertedAt = Math.min(options.insertedAt ?? nowMs, nowMs);
+  const normalizedScope = normalizeScope(scope);
+  if (typeof text !== "string" || text.trim() === "" || normalizedScope === "" || !isFreshTimestamp(insertedAt, nowMs)) return { stored: true };
+  const store = resolveStorage(options.storage);
+  const stored = readEntry(store, id, nowMs);
+  const unsaved = cache.unsaved.get(id);
+  const known = certainty(unsaved) > certainty(stored) ? unsaved : stored;
+  if (known === null) return { stored: true };
+  if (known && certainty(known) > CERTAINTY[state]) return { entry: known, stored: known === stored };
+  const same = (item: ComposerHistoryEntry): boolean => item.id === id || (item.scope === normalizedScope && item.text === text);
+  const entry: ComposerHistoryEntry = Object.freeze({ id, scope: normalizedScope, text, insertedAt, state });
+  if (state === "sent" && text.length > COMPOSER_HISTORY_MAX_ENTRY_CHARS) {
+    // Too long to list, but it was sent: it must not stay listed as anything else.
+    deleteEntries(loadEntries(options).filter((item) => same(item) && item.insertedAt <= insertedAt), options);
+    return { stored: true };
+  }
+  if (writeEntry(store, id, entry, nowMs) === undefined) cache.unsaved.set(id, entry);
+  else cache.unsaved.delete(id);
+  // A newer entry can have the same text, or the limits drop this one, which
+  // loses nothing when it was sent.
+  const holder = historyChanged(options).find(same);
+  return holder ? { entry: holder, stored: !cache.unsaved.has(holder.id) } : { stored: state === "sent" };
+}
+
+function deleteEntries(entries: readonly ComposerHistoryEntry[], options: HistoryOptions = {}): void {
+  if (entries.length === 0) return;
+  const { nowMs = Date.now(), cache = defaultCache } = options;
+  const store = resolveStorage(options.storage);
+  for (const { id } of entries) {
+    releaseComposerInsert(id, insertBackends(options));
+    cache.unsaved.delete(id);
+    if (writeEntry(store, id, null, nowMs) === null) continue;
+    cache.unsaved.set(id, null);
+    removeStored(store, COMPOSER_HISTORY_PREFIX + id);
+  }
+  historyChanged(options);
 }
 
 /**
- * Records a confirmed-inserted Composer prompt in browser-local history.
- * Unverified (empty-scope), empty/whitespace-only, and oversized prompts are
- * ignored. Re-inserting identical text within the same session bumps it to top.
+ * Records a confirmed-inserted Composer prompt in browser-local history, and
+ * returns its entry once that is stored. Unverified (empty-scope), empty/
+ * whitespace-only, and oversized prompts are ignored. Re-inserting identical
+ * text within the same session bumps it to top.
  */
 export function recordComposerHistory(
   text: string,
   scope: string | null | undefined,
-  options?: Readonly<{
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
+  options?: RecordOptions,
 ): ComposerHistoryEntry | undefined {
-  if (typeof text !== "string" || text.trim().length === 0) return undefined;
-  if (text.length > COMPOSER_HISTORY_MAX_ENTRY_CHARS) return undefined;
-  const normalizedScope = normalizeScope(scope);
-  if (normalizedScope === "") return undefined;
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const existing = loadEntries(nowMs, options?.storage, cache);
-  const entry: ComposerHistoryEntry = Object.freeze({
-    id: makeEntryId(nowMs),
-    scope: normalizedScope,
-    text,
-    insertedAt: nowMs,
-  });
-  if (encoder.encode(JSON.stringify([entry])).byteLength > COMPOSER_HISTORY_MAX_STORAGE_BYTES) {
-    return undefined;
+  const { entry, stored } = addEntry(text, scope, "sent", options);
+  return stored ? entry : undefined;
+}
+
+/**
+ * Lists text that was never handed to the terminal, for lack of another place.
+ * False when it could not be stored: the caller must hold on to its copy.
+ */
+export function recordUnsentComposerPrompt(
+  text: string,
+  scope: string | null | undefined,
+  options?: RecordOptions,
+): boolean {
+  return addEntry(text, scope, "not_sent", options).stored;
+}
+
+/** Lists an Insert with its outcome. Its held copy, and the draft it left, go only once the entry is stored. */
+export function finishComposerInsert(insert: ComposerPendingInsert, state: ComposerHistoryState, options: HistoryOptions = {}): boolean {
+  const { stored } = addEntry(insert.text, insert.scope, state, { ...options, id: insert.id, insertedAt: insert.startedAt });
+  if (stored || state === "sent") clearInsertedDraft(insert, insertBackends(options));
+  if (stored) releaseComposerInsert(insert.id, insertBackends(options));
+  else if (state !== "uncertain") holdComposerInsert({ ...insert, outcome: state }, insertBackends(options));
+  return stored;
+}
+
+/** Lists the held Inserts of a session, or of all: whoever waited for them is gone. */
+export function recoverComposerInserts(options: HistoryOptions & Readonly<{ scope?: string; startedBefore?: number }> = {}): void {
+  const { scope, startedBefore = Infinity, ...rest } = options;
+  for (const insert of listComposerInserts(insertBackends(rest))) {
+    if ((scope !== undefined && insert.scope !== scope) || insert.startedAt >= startedBefore) continue;
+    // The held copy has the text.
+    clearInsertedDraft(insert, insertBackends(rest));
+    finishComposerInsert(insert, insert.outcome ?? "uncertain", rest);
   }
-  const deduplicated = existing.filter(
-    (item) => !(item.scope === normalizedScope && item.text === text),
-  );
-  const next = [entry, ...deduplicated];
-  persistEntries(next, options?.storage, cache, false);
-  return entry;
+}
+
+/** Whether only this tab has a prompt of the session that the terminal may not have. */
+export function hasUnstoredComposerPrompt(
+  scope: string | undefined, { retry = false, ...options }: HistoryOptions & Readonly<{ retry?: boolean }> = {},
+): boolean {
+  const { unsaved } = options.cache ?? defaultCache;
+  if (unsaved.size === 0) return false;
+  if (retry) loadEntries(options);
+  const held = new Set(listComposerInserts(insertBackends(options)).map(({ id }) => id));
+  return [...unsaved.values()].some((entry) => entry !== null && entry.scope === scope && entry.state !== "sent" && !held.has(entry.id));
 }
 
 export function listComposerHistory(
-  options?: Readonly<{
-    scope?: string | null;
-    filter?: ComposerHistoryFilter;
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
+  options: HistoryOptions & Readonly<{ scope?: string | null; filter?: ComposerHistoryFilter }> = {},
 ): readonly ComposerHistoryEntry[] {
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const all = loadEntries(nowMs, options?.storage, cache);
-  const filter = options?.filter ?? "session";
-  if (filter === "all") return Object.freeze(all.slice());
-  const normalizedScope = normalizeScope(options?.scope);
+  const all = loadEntries(options, true);
+  if (options.filter === "all") return all;
+  const normalizedScope = normalizeScope(options.scope);
   if (normalizedScope === "") return Object.freeze([]);
   return Object.freeze(all.filter((entry) => entry.scope === normalizedScope));
 }
 
 export function countComposerHistory(
   scope: string | null | undefined,
-  options?: Readonly<{
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
+  options?: HistoryOptions,
 ): ComposerHistoryCounts {
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const all = loadEntries(nowMs, options?.storage, cache);
+  const all = loadEntries(options, true);
   const normalizedScope = normalizeScope(scope);
   let sessionCount = 0;
   if (normalizedScope !== "") {
@@ -373,48 +475,19 @@ export function countComposerHistory(
   return Object.freeze({ session: sessionCount, all: all.length });
 }
 
-export function removeComposerHistoryEntry(
-  id: string,
-  options?: Readonly<{
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
-): boolean {
-  if (typeof id !== "string" || id.length === 0) return false;
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const existing = loadEntries(nowMs, options?.storage, cache);
-  const next = existing.filter((entry) => entry.id !== id);
-  if (next.length === existing.length) return false;
-  persistEntries(next, options?.storage, cache, true);
-  return true;
+export function removeComposerHistoryEntry(id: string, options?: HistoryOptions): boolean {
+  const entries = loadEntries(options).filter((entry) => entry.id === id);
+  deleteEntries(entries, options);
+  return entries.length > 0;
 }
 
 export function clearComposerHistory(
-  options?: Readonly<{
-    scope?: string | null;
-    filter?: ComposerHistoryFilter;
-    nowMs?: number;
-    storage?: ComposerHistoryStorage | null;
-    cache?: ComposerHistoryCache;
-  }>,
+  options: HistoryOptions & Readonly<{ scope?: string | null; filter?: ComposerHistoryFilter }> = {},
 ): number {
-  const nowMs = options?.nowMs ?? Date.now();
-  const cache = options?.cache ?? defaultCache;
-  const existing = loadEntries(nowMs, options?.storage, cache);
-  const filter = options?.filter ?? "all";
-  if (filter === "all") {
-    if (existing.length === 0) return 0;
-    persistEntries([], options?.storage, cache, true);
-    return existing.length;
-  }
-  const normalizedScope = normalizeScope(options?.scope);
-  if (normalizedScope === "") return 0;
-  const remaining = existing.filter((entry) => entry.scope !== normalizedScope);
-  const removed = existing.length - remaining.length;
-  if (removed > 0) persistEntries(remaining, options?.storage, cache, true);
-  return removed;
+  const normalizedScope = normalizeScope(options.scope);
+  const entries = loadEntries(options).filter((entry) => options.filter !== "session" || entry.scope === normalizedScope);
+  deleteEntries(entries, options);
+  return entries.length;
 }
 
 export function formatComposerHistoryPreview(
@@ -440,7 +513,7 @@ export function formatComposerHistoryAge(insertedAt: number, nowMs = Date.now())
 }
 
 export function formatComposerHistoryMeta(
-  entry: ComposerHistoryEntry,
+  entry: Pick<ComposerHistoryEntry, "text" | "insertedAt">,
   nowMs = Date.now(),
 ): string {
   const age = formatComposerHistoryAge(entry.insertedAt, nowMs);

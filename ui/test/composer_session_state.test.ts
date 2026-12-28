@@ -1,7 +1,10 @@
 import {
   COMPOSER_OPEN_STORAGE_KEY,
+  COMPOSER_CLOSED_STORAGE_KEY,
   formatComposerInsertSummary,
+  readComposerSessionClosed,
   readComposerSessionOpen,
+  saveComposerSessionClosed,
   saveComposerSessionOpen,
 } from "../src/composer_session_state";
 
@@ -58,6 +61,20 @@ function memoryStorage() {
   equal(readComposerSessionOpen("scope-stale", readOnlyFull, fallback2), true, "reads stored scope initially");
   equal(saveComposerSessionOpen("scope-stale", false, readOnlyFull, fallback2), false, "failed write returns false");
   equal(readComposerSessionOpen("scope-stale", readOnlyFull, fallback2), false, "closed scope must not resurrect from stale storage");
+}
+
+// Closed by the operator is not the same as never opened.
+{
+  const store = memoryStorage();
+  const page = () => [readComposerSessionOpen("s", store, new Map()), readComposerSessionClosed("s", store, new Map())];
+  equal(JSON.stringify(page()), "[false,false]", "no preference");
+  saveComposerSessionClosed("s", false, store, new Map());
+  equal(store.getItem(COMPOSER_CLOSED_STORAGE_KEY), null, "none is stored either");
+  saveComposerSessionClosed("s", true, store, new Map());
+  equal(JSON.stringify(page()), "[false,true]", "closed, also for the next page");
+  equal(readComposerSessionClosed("other", store, new Map()), false, "for that session only");
+  saveComposerSessionClosed("s", false, store, new Map());
+  equal(JSON.stringify(page()), "[false,false]", "opening it ends that");
 }
 
 // 3. Bounded to 128 scopes and ignores malformed storage entries.

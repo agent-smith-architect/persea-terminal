@@ -1086,6 +1086,8 @@ async function main() {
     };
     const freshClipboardPage = async (config = {}, coarse = true) => {
       await control({ reset: true, ...config }); await tabA.emulate(coarse ? PHONE : DESKTOP, coarse);
+      // A composer that an earlier phase left open would open again and take room.
+      await tabA.evaluate('localStorage.removeItem("persea-terminal.composer.open.v1")');
       await tabA.navigate(unifiedURL(await freshControlHandle()));
       assert((await tabA.waitUntil(isLive, 10_000)).state, "clipboard: fresh attachment did not commit");
       await installFocusCounter();
@@ -1937,7 +1939,8 @@ async function main() {
       // by a border rather than by text. Each element is measured against the
       // surface that actually paints behind it, not against its own
       // (frequently transparent) background.
-      await tabA.tap(coarse.composerToggleRect);
+      // An earlier phase may have left the composer open, and a reload keeps it.
+      if (!coarse.composerOpen) await tabA.tap(coarse.composerToggleRect);
       await delay(250);
       let contrastState = await tabA.state();
       if (!contrastState.viewVisible) {

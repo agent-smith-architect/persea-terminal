@@ -2450,8 +2450,8 @@ test("composer_scope_is_display_inert_exact_and_preserved_across_navigation_clea
     && app.includes("{ composerStorageScope }")
     && app.includes("draft_scope: session.draftScope"),
     "draft scope did not survive validation and first-commit cleanup");
-  assert(composer.includes('const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1."')
-    && composer.includes("this.storageKey = options.storageScope === undefined")
+  assert(readWorkspaceText("src/composer_draft_store.ts").includes('const DRAFT_PREFIX = "persea-terminal.composer.draft.v2."')
+    && composer.includes("this.currentScope = options.storageScope;")
     && !composer.includes("sourceLabel") && !composer.includes("aliasLabel") && !composer.includes("handle"),
   "Composer storage identity has a label or capability fallback");
 });
