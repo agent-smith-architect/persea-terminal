@@ -3,9 +3,10 @@ import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 
 const MAX_TEX_BYTES = 8 * 1024;
-const MAX_EXPRESSIONS = 64;
-/** A page of dense formulas needs about 5,000; layout cost grows with this. */
-const MAX_NODES = 20_000;
+/** A long scientific answer has a few hundred. */
+const MAX_EXPRESSIONS = 512;
+/** 512 formulas that each fill a line need about 30,000; layout cost grows with this. */
+const MAX_NODES = 40_000;
 const MAX_DEPTH = 64;
 
 const BOOT_TIMEOUT_MS = 8_000;
@@ -228,6 +229,10 @@ export type MathPreviewClientOptions = Readonly<{
   idleShutdownMs?: number;
 }>;
 
+const isInline = (block: HTMLElement): boolean => block.dataset.mathInline === "true";
+/** TeX draws the same formula lower in a sentence than on lines of its own. */
+const jobKey = (block: HTMLElement): string => `${isInline(block) ? "inline" : "display"} ${block.dataset.math ?? ""}`;
+
 /**
  * Replaces the LaTeX source in `[data-math]` blocks with native MathML.
  *
@@ -286,14 +291,14 @@ export class MathPreviewClient {
     clearTimeout(this.idleTimer);
     const markups = new Map<string, string | undefined>();
     let hangs = 0;
-    for (const { dataset } of blocks) {
-      const tex = dataset.math ?? "";
-      if (markups.has(tex)) continue;
+    for (const block of blocks) {
+      const key = jobKey(block);
+      if (markups.has(key)) continue;
       if (markups.size >= MAX_EXPRESSIONS || hangs >= MAX_HANGS) break;
       // A worker that is still loading is as useful to the next render as to this one.
       const worker = await Promise.race([this.readyWorker(), cancelled]);
       if (!worker || !isCurrent()) break;
-      markups.set(tex, await this.runJob(worker, tex, signal));
+      markups.set(key, await this.runJob(worker, block.dataset.math ?? "", isInline(block), signal));
       if (!this.worker) hangs += 1;
       if (!isCurrent()) break;
     }
@@ -306,14 +311,14 @@ export class MathPreviewClient {
     const budget = { nodes: MAX_NODES };
     let rendered = 0;
     for (const block of blocks) {
-      const markup = markups.get(block.dataset.math ?? "");
+      const markup = markups.get(jobKey(block));
       const math = markup === undefined ? undefined : buildMathElement(markup, block.ownerDocument, budget);
       const source = block.querySelector<HTMLElement>(".persea-md-math__source");
       if (!math || !source) {
         block.dataset.mathState = "source";
         continue;
       }
-      const stage = block.ownerDocument.createElement("div");
+      const stage = block.ownerDocument.createElement(isInline(block) ? "span" : "div");
       stage.className = "persea-md-math__stage";
       stage.setAttribute("data-review-ignore", "true");
       stage.append(math);
@@ -364,7 +369,7 @@ export class MathPreviewClient {
     }
   }
 
-  private runJob(worker: Worker, tex: string, signal: AbortSignal): Promise<string | undefined> {
+  private runJob(worker: Worker, tex: string, inline: boolean, signal: AbortSignal): Promise<string | undefined> {
     if (new TextEncoder().encode(tex).byteLength > MAX_TEX_BYTES) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       // Nothing interrupts a worker in the middle of a formula: one that takes too long
@@ -382,7 +387,7 @@ export class MathPreviewClient {
         this.settleJob = undefined;
         resolve(markup);
       };
-      worker.postMessage({ id: ++this.seq, tex });
+      worker.postMessage({ id: ++this.seq, tex, inline });
     });
   }
 

@@ -67,7 +67,8 @@ import { computeHorizontalGridLayout, type HorizontalGridLayout } from "./termin
 export { computeHorizontalGridLayout, type HorizontalGridLayout } from "./terminal_fit";
 import { SLEEP_DEFAULT_COLOR, sleepRunStyleEqual, type SleepColor, type SleepRun, type SleepSnapshotFrame } from "./sleep_snapshot";
 import { fetchSessionPreview } from "./terminal_preview";
-import { openFormattedPreview, type FormattedPreview } from "./formatted_preview";
+import { FormulaSearch, openFormattedPreview, type FormattedPreview, type PreviewSource } from "./formatted_preview";
+import { answerAround, bufferRows, HistoryRows, snapshotRows, type TerminalAnswer } from "./terminal_answer";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
@@ -170,6 +171,7 @@ const UNIFIED_EXPLAINERS: ReadonlyArray<Readonly<{ topic: UnifiedExplainerTopic;
   Object.freeze({ topic: "copy", title: "Copy", detail: "Copies the selection to this device and adds it to your shared Clipboard. Copying selected Persea text with the device’s Copy command also shares it; copies made in other apps can be pasted or saved from Clipboard." }),
   Object.freeze({ topic: "select", title: "Select", detail: "Freezes a selectable copy of the terminal so you can select text with your finger (a long press on the terminal does the same). Tap blank terminal space to return to typing, or tap Select again or press Escape to leave without copying." }),
   Object.freeze({ topic: "paste", title: "Paste / Copy", detail: "Opens Clipboard with Paste from this device at the top and your shared items below. Pasting text never appends Enter (unsafe multiline text and images open in the composer for review); Save from device stores an item without pasting. While text is selected, this control becomes Copy." }),
+  Object.freeze({ topic: "preview", title: "Preview formatted", detail: "Shows the selected text, or the answer on screen when nothing is selected, in a window over the terminal: headings, tables, code, diagrams and LaTeX formulas appear as they are meant to be read. It is in the ≡ menu, and in Reader Split as Preview. While formulas are on screen, View formulas at the top right opens it too. Nothing is sent to the terminal." }),
   Object.freeze({ topic: "fit", title: "tmux Fit rows / cols", detail: "Changes the real tmux window size for all connected clients. Rows resizes in place; Cols rebuilds this session at the column count that fits the visible width. Both run only when you tap them and fix the tmux window at the new size. To give sizing back to other clients, run tmux set-option -wu window-size in that window." }),
   Object.freeze({ topic: "view", title: "Text size and tmux size", detail: "Opens two separate controls: Text size (this pane only, never resizes tmux) and tmux window (resizes the real tmux session for all connected clients)." }),
   Object.freeze({ topic: "size", title: "tmux window size", detail: "Type rows and columns, then Apply. A row-only change resizes in place; a column change rebuilds this session at that width, carrying the rows you typed. Like Fit rows / cols, Apply fixes the tmux window at that size for every terminal attached to this session." }),
@@ -932,6 +934,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly sheetHideKeyboardTile: HTMLButtonElement;
   private readonly sheetOpenLinkTile: HTMLButtonElement;
   private readonly sheetPreviewTile: HTMLButtonElement;
+  private readonly formulaChip: HTMLButtonElement;
+  private formulaChipTimer?: ReturnType<typeof setTimeout>;
+  private readonly historyRows = new HistoryRows();
+  private readonly formulaSearch = new FormulaSearch();
   private formattedPreview?: FormattedPreview;
   private readonly sheetStatus: HTMLElement;
   private readonly clipboardPanel?: ClipboardPanel;
@@ -2127,7 +2133,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         return this.activateResolvedLink(item, clientX);
       },
-      onPreview: (text, lead) => this.showFormattedPreview(text, lead),
+      onPreview: (source) => this.showFormattedPreview(source),
       defaultCompact: () => readAgentPreferences().compactCodexCalls,
     });
     this.readerSplit = readerSplit;
@@ -2209,6 +2215,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ),
     );
 
+    const formulaChip = document.createElement("button");
+    formulaChip.type = "button";
+    formulaChip.className = "persea-unified-formula-chip";
+    formulaChip.textContent = "View formulas";
+    formulaChip.title = "Show the answer on screen with its formulas drawn";
+    formulaChip.hidden = true;
+    this.formulaChip = formulaChip;
+    this.cleanupListeners.push(
+      () => clearTimeout(this.formulaChipTimer),
+      bindTapActivation(
+        formulaChip,
+        () => this.previewVisibleFormulas(),
+        () => undefined,
+        () => !this.closed && !formulaChip.hidden,
+        () => this.keyInteractionGeneration,
+      ),
+    );
+
     const selectOverlay = document.createElement("section");
     selectOverlay.className = "persea-unified-select";
     selectOverlay.hidden = true;
@@ -2216,7 +2240,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const selectBody = document.createElement("div");
     selectBody.className = "persea-unified-select__body";
     selectOverlay.append(selectBody);
-    stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, scrollBottomButton, loading, quick.dock, selectOverlay);
+    stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, scrollBottomButton, formulaChip, loading, quick.dock, selectOverlay);
     this.linkUI = new TerminalLinkUI({
       stage,
       statusHost: controls,
@@ -3187,7 +3211,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.terminalBufferVersion += 1;
         }
       }),
-      this.terminal.onResize(() => { this.terminalBufferVersion += 1; }),
+      this.terminal.onResize(() => {
+        this.terminalBufferVersion += 1;
+        this.historyRows.clear();
+      }),
       this.terminal.onRender(() => this.handleTerminalRender()),
       this.terminal.buffer.onBufferChange((buffer) => {
         // A terminal reset replaces the normal ring even if its type is unchanged.
@@ -3691,8 +3718,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
     ));
-    const previewTile = tile(previewEyeIcon("persea-unified-sheet-icon"), "Preview formatted", "Preview formatted selection");
-    previewTile.hidden = true;
+    const previewTile = tile(previewEyeIcon("persea-unified-sheet-icon"), "Preview formatted", "Preview formatted: the selection, or the answer on screen");
     bind(previewTile, () => {
       this.previewContextualSelection();
       return false;
@@ -3773,7 +3799,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncAgentsTile();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, quickShellTile, notesTile, browseFilesTile, agentsTile, keyboardSettings, help, hideKeyboardTile, openLinkTile, previewTile);
+    actionsGrid.append(keys, imageTile, findTile, previewTile, readerSplitTile, quickShellTile, notesTile, browseFilesTile, agentsTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -4439,7 +4465,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
     const selection = this.contextualSelectionText();
-    this.sheetPreviewTile.hidden = !/\S/.test(selection);
     const linkOpts = this.linkResolveOptions();
     const selectedLink = this.resolveContextualSelectedLink(linkOpts, selection);
     const linkUnavailableReason = hasFileLinkDestination(linkOpts) ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
@@ -5208,6 +5233,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.renderContextualSelectionState();
     this.renderSheetState();
     this.updateScrollBottomButton();
+    this.updateFormulaChip();
   }
 
   private exitSelectMode(resumeInput = false): void {
@@ -5256,6 +5282,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.renderContextualSelectionState();
     if (this.sheetOpen) this.renderSheetState();
+    this.updateFormulaChip();
   }
 
   private frozenPoint(node: Node, offset: number): FrozenTerminalPoint | undefined {
@@ -5326,19 +5353,76 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private previewContextualSelection(): void {
     const text = this.contextualSelectionText();
-    if (/\S/.test(text)) this.showFormattedPreview(text, this.contextualSelectionLead());
+    if (/\S/.test(text)) this.showFormattedPreview({ text, lead: this.contextualSelectionLead() });
+    else this.previewAnswer(this.visibleAnswer());
+  }
+
+  private previewVisibleFormulas(): void {
+    const answer = this.visibleAnswer();
+    this.previewAnswer(answer, this.formulaSearch.visibleLine(answer, this.terminal.cols));
+  }
+
+  private previewAnswer({ lines, firstLine }: TerminalAnswer, formulaLine?: number): void {
+    this.showFormattedPreview({ text: lines.join("\n"), firstLine, formulaLine });
+  }
+
+  /** The answer on screen, as Select or the live terminal shows it. */
+  private visibleAnswer(): TerminalAnswer {
+    const { left, top, bottom } = this.viewport.getBoundingClientRect();
+    const snapshot = this.selectMode ? this.selectSnapshot : undefined;
+    if (!snapshot) {
+      const rowAt = (y: number): number => this.bufferCellAtClientPoint(left, y, true)?.row ?? 0;
+      const buffer = this.terminal.buffer.active;
+      const rows = buffer.type === "normal" ? this.historyRows.read(buffer, this.evictionOffset + this.pendingEvictions) : bufferRows(buffer);
+      return answerAround(rows, rowAt(top + 1), rowAt(bottom - 1));
+    }
+    // Select lies over the viewport and has the same origin, but scrolls by itself.
+    const rowAt = (y: number): number => Math.max(0, Math.min(snapshot.lines.length - 1,
+      Math.floor((this.selectBody.scrollTop + y - this.rowZeroY) / snapshot.rowHeightPixels)));
+    return answerAround(snapshotRows(snapshot), rowAt(1), rowAt(this.selectBody.clientHeight - 1));
+  }
+
+  // Output and scrolling call this often: it looks at most four times a second.
+  private syncFormulaChip(): void {
+    if (this.closed || this.formulaChipTimer !== undefined) return;
+    this.formulaChipTimer = setTimeout(() => {
+      this.formulaChipTimer = undefined;
+      this.updateFormulaChip();
+    }, 250);
+  }
+
+  // Shown while a formula is on screen. It lies over the stage, so it changes no
+  // size that Fit or tmux sees.
+  private updateFormulaChip(): void {
+    // An open preview gives the focus back to the chip when it closes.
+    if (this.closed || this.formattedPreview) return;
+    const canShow = this.presented && this.committed && !this.replaying && !this.selectMode;
+    this.setFormulaChip(canShow && this.formulaSearch.visibleLine(this.visibleAnswer(), this.terminal.cols) !== undefined);
+  }
+
+  private setFormulaChip(shown: boolean): void {
+    if (this.formulaChip.hidden === !shown) return;
+    const hadFocus = document.activeElement === this.formulaChip;
+    this.formulaChip.hidden = !shown;
+    if (hadFocus) this.focusTerminalPreservingKeyboard();
   }
 
   // The text is captured here: later output, a lost connection or a new
   // selection does not change an open preview.
-  private showFormattedPreview(text: string, lead: string): void {
+  private showFormattedPreview(source: Omit<PreviewSource, "columns">): void {
+    if (!/\S/.test(source.text)) {
+      this.setSheet(false);
+      this.showToast("There is no text on screen to preview");
+      return;
+    }
     // Closing the preview returns focus to where it is now, and a tile of the
     // sheet that is about to close could not take it.
     if (this.sheet.contains(document.activeElement)) this.quickActionsToggle.focus({ preventScroll: true });
     this.setSheet(false);
-    this.formattedPreview = openFormattedPreview(text, lead, () => {
+    this.formattedPreview = openFormattedPreview({ ...source, columns: this.terminal.cols }, () => {
       this.formattedPreview = undefined;
       this.restoreFrozenSelection();
+      this.syncFormulaChip();
     });
   }
 
@@ -7385,6 +7469,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     // The terminal is about to be reset: nothing it shows is a position.
     this.scrollBottomButton.hidden = true;
+    this.setFormulaChip(false);
     this.staleFocusAfterKeyboardClose = false;
     this.resumePoint = undefined;
     this.pendingResumeStream = undefined;
@@ -8921,6 +9006,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private resetEvictionTracking(): void {
+    this.historyRows.clear();
     this.normalBuffer = undefined;
     this.regionArchive = undefined;
     this.finishHistoryDrag(false);
@@ -9036,6 +9122,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private updateScrollBottomButton(): void {
+    this.syncFormulaChip();
     const btn = this.scrollBottomButton;
     if (!btn) return;
     if (this.closed || !this.presented || !this.committed || this.replaying || this.selectMode
@@ -10061,6 +10148,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private handleTerminalRender(): void {
     if (this.closed || !this.presented || this.replaying || this.fitting || this.applyingProjection) return;
     if (this.terminal.modes.synchronizedOutputMode) return;
+    this.syncFormulaChip();
     if (this.searchOpen && this.searchInput.value.length > 0 && this.searchedBufferVersion !== this.terminalBufferVersion) {
       this.scheduleSearchRefresh();
     }

@@ -990,7 +990,7 @@ async function run() {
       const mPage = await mCtx.newPage();
       const checkMobile = await watchPage(mPage, `mobile ${vp.width}x${vp.height}`);
       await openTerminal(mPage, fixture, api);
-      await control({ writeLive: "\x1b[2J\x1b[HMOBILE_SELECT_WORD_ALPHA\r\nMOBILE_LINE_TWO\r\n" });
+      await control({ writeLive: "\x1b[2J\x1b[HMOBILE_SELECT_WORD_ALPHA\r\nMOBILE_LINE_TWO\r\nhttps://example.test/a\r\n" });
       await eventually(async () => {
         const t = await mPage.evaluate(() => document.querySelector(".xterm-rows")?.textContent || "");
         assert.ok(t.includes("MOBILE_SELECT_WORD_ALPHA"), "mobile terminal received live output");
@@ -1025,6 +1025,22 @@ async function run() {
         assert.ok(afterMob.closeRect && afterMob.closeRect.right <= vp.width + 0.5,
           `${vp.width}px coarse Close button clipped: ${JSON.stringify(afterMob.closeRect)}`);
       });
+      // A selected link brings Open link. Preview stays, and there is room for both.
+      const linkPt = await pointOnReaderRow(mPage, "https://example.test/a", false);
+      await mPage.mouse.click(linkPt.x + 8, linkPt.y, { clickCount: 3 });
+      await mPage.locator(".persea-unified-reader__open-link").waitFor();
+      const withLink = await mPage.evaluate(() => {
+        const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+        const controls = box(".persea-unified-reader__controls");
+        return {
+          inView: [".persea-unified-reader__open-link", ".persea-unified-reader__preview"].map((selector) => box(selector).width > 0 && box(selector).left >= controls.left - 0.5 && box(selector).right <= controls.right + 0.5),
+          barHeight: box(".persea-unified-reader__bar").height,
+          closeRight: box(".persea-unified-reader__close").right,
+        };
+      });
+      assert.deepEqual(withLink.inView, [true, true], `${vp.width}px: Open link and Preview are both in view: ${JSON.stringify(withLink)}`);
+      assert.ok(Math.abs(withLink.barHeight - beforeMob.barHeight) <= 0.5 && withLink.closeRight <= vp.width + 0.5, `${vp.width}px: the bar keeps its height and its Close button: ${JSON.stringify(withLink)}`);
+      if (process.env.PERSEA_SHOT) await mPage.screenshot({ path: `${process.env.PERSEA_SHOT}-${vp.width}.png` });
       await mPage.locator(".persea-unified-reader__close").click();
       await mPage.locator(".persea-unified-reader").waitFor({ state: "hidden" });
       const mobActiveIsXterm = await mPage.evaluate(() => document.activeElement?.classList?.contains("xterm-helper-textarea") === true);

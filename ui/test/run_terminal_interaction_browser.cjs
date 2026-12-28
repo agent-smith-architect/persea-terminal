@@ -811,7 +811,7 @@ async function main() {
       await openSheet(); assert(await tile("Help").isVisible(), `${shape.name}: Help absent`); await tile("Help").click();
       const help = page.locator(".persea-unified-explainer"); await help.waitFor({ state: "visible" });
       const helpTerms = await help.locator("dt").allTextContents();
-      assert(JSON.stringify(helpTerms) === JSON.stringify(["Copy", "Select", "Paste / Copy", "tmux Fit rows / cols", "Text size and tmux size", "tmux window size", "Sessions"]), `${shape.name}: Help incomplete: ${JSON.stringify(helpTerms)}`);
+      assert(JSON.stringify(helpTerms) === JSON.stringify(["Copy", "Select", "Paste / Copy", "Preview formatted", "tmux Fit rows / cols", "Text size and tmux size", "tmux window size", "Sessions"]), `${shape.name}: Help incomplete: ${JSON.stringify(helpTerms)}`);
       assert(await help.getByRole("button", { name: "Copy the recent input trace for a bug report" }).isVisible(), `${shape.name}: Help lacks the input trace copy`);
       // the trace is one local clipboard write of valid JSON with
       // the recorded event sequence — never a network request.

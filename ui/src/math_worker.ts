@@ -16,6 +16,8 @@ const COMMENT_RE = /(?<!\\)(?:\\\\)*%/;
 export interface MathWorkerRequest {
   id: number;
   tex: string;
+  /** Set for a formula inside a sentence, which TeX draws lower. */
+  inline?: boolean;
 }
 
 export interface MathWorkerResponse {
@@ -24,9 +26,9 @@ export interface MathWorkerResponse {
   error?: string;
 }
 
-function toMarkup(tex: string): string {
+function toMarkup(tex: string, displayMode: boolean): string {
   return temml.renderToString(tex, {
-    displayMode: true,
+    displayMode,
     throwOnError: true,
     trust: false,
     strict: false,
@@ -38,14 +40,14 @@ function toMarkup(tex: string): string {
   });
 }
 
-function renderMath(tex: string): string {
+function renderMath(tex: string, displayMode: boolean): string {
   if (new TextEncoder().encode(tex).byteLength > MAX_TEX_BYTES) throw new Error("size_limit");
   if (COMMENT_RE.test(tex)) throw new Error("comment");
   if (MACRO_DEFINITION_RE.test(tex)) throw new Error("macro_definition");
-  let markup = toMarkup(tex);
+  let markup = toMarkup(tex, displayMode);
   // Outside an environment Temml turns `\\` into an empty operator, which runs
   // two lines together (`x = 1 \\ y = 2` reads `x = 1y = 2`).
-  if (markup.includes("<mo></mo>")) markup = toMarkup(`\\begin{gathered}${tex}\\end{gathered}`);
+  if (markup.includes("<mo></mo>")) markup = toMarkup(`\\begin{gathered}${tex}\\end{gathered}`, displayMode);
   if (markup.length > MAX_MARKUP_CHARS) throw new Error("size_limit");
   return markup;
 }
@@ -59,7 +61,7 @@ workerScope.onmessage = (event: MessageEvent<MathWorkerRequest>) => {
   const msg = event.data;
   if (!msg || typeof msg.id !== "number" || typeof msg.tex !== "string") return;
   try {
-    workerScope.postMessage({ id: msg.id, markup: renderMath(msg.tex) });
+    workerScope.postMessage({ id: msg.id, markup: renderMath(msg.tex, msg.inline !== true) });
   } catch (err) {
     const detail = err instanceof Error ? err.message : "render_failed";
     workerScope.postMessage({ id: msg.id, error: detail.slice(0, 200) });

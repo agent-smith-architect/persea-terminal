@@ -268,11 +268,12 @@
 .persea-unified-fit-chip__action:focus-visible,
 .persea-unified-fit-chip__dismiss:focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 1px; }
 
-/* Subtle out-of-flow "↓ Bottom" pill shown only when scrolled meaningfully above live tail. */
-.persea-unified-scroll-bottom {
+/* Subtle out-of-flow pills: "↓ Bottom", shown only when scrolled meaningfully
+   above live tail, and "View formulas", shown while a formula is on screen. The
+   second one stays at the top: programs keep their prompt in the last rows. */
+:is(.persea-unified-scroll-bottom, .persea-unified-formula-chip) {
   position: absolute;
   right: 1.1rem;
-  bottom: 0.55rem;
   z-index: 6;
   box-sizing: border-box;
   display: inline-flex;
@@ -291,22 +292,27 @@
   user-select: none;
   cursor: pointer;
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-scroll-bottom {
+.persea-unified-scroll-bottom { bottom: 0.55rem; }
+.persea-unified-formula-chip { top: 0.55rem; }
+/* Beside or below Reader Split, it belongs to the live terminal. */
+.persea-unified-stage[data-reader-split="top"] > .persea-unified-formula-chip { grid-row: 3; }
+.persea-unified-stage[data-reader-split="left"] > .persea-unified-formula-chip { grid-column: 3; }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] :is(.persea-unified-scroll-bottom, .persea-unified-formula-chip) {
   box-shadow: 0 4px 12px rgba(87, 82, 121, 0.14);
 }
-.persea-unified-scroll-bottom[hidden] { display: none; }
+:is(.persea-unified-scroll-bottom, .persea-unified-formula-chip)[hidden] { display: none; }
 @media (hover: hover) {
-  .persea-unified-scroll-bottom:hover {
+  :is(.persea-unified-scroll-bottom, .persea-unified-formula-chip):hover {
     border-color: var(--persea-accent, #8fc7ff);
     background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
   }
 }
-.persea-unified-scroll-bottom:focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 2px; }
+:is(.persea-unified-scroll-bottom, .persea-unified-formula-chip):focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 2px; }
 .persea-unified-fit-chip:not([hidden]) ~ .persea-unified-scroll-bottom {
   bottom: 3.15rem;
 }
 @media (pointer: coarse) {
-  .persea-unified-scroll-bottom {
+  :is(.persea-unified-scroll-bottom, .persea-unified-formula-chip) {
     right: 0.55rem;
     min-height: 44px;
     padding: 0.25rem 0.85rem;
@@ -316,6 +322,10 @@
     bottom: 4.1rem;
   }
 }
+
+/* Find opens in the same corner, and on a narrow pane a lasting notice reaches it. */
+.persea-unified-notices:has(> .persea-unified-search:not([hidden])) ~ .persea-unified-stage > .persea-unified-formula-chip { visibility: hidden; }
+.persea-unified-notices:has(> :is(.persea-unified-paused:not([hidden]), .persea-unified-connection:not(:empty))) ~ .persea-unified-stage > .persea-unified-formula-chip { margin-top: 4.2rem; }
 
 /* The link bar is what the operator just asked for: the corner pills that it
    would cover step aside until it closes. */
