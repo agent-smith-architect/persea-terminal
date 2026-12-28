@@ -126,11 +126,13 @@ async function expectNoResize(origin, label) {
   assert.ok(state.attachments.every((item) => !item.resizes), `${label}: tmux keeps its size`);
 }
 
+const isXtermQueueWarning = (line) => line.startsWith("warning: task queue exceeded allotted deadline");
+
 // Takes the lines about answers that a case provoked on purpose off the list.
 function expectRefused(watched, status) {
   const own = (line) => line.startsWith(`${status} /api/ephemeral-shells`) || /Failed to load resource/.test(line);
   assert.ok(watched.some(own), `a ${status} answer was provoked`);
-  assert.deepEqual(watched.splice(0).filter((line) => !own(line)), []);
+  assert.deepEqual(watched.splice(0).filter((line) => !own(line) && !isXtermQueueWarning(line)), []);
 }
 
 const centre = async (page, selector) => {
@@ -208,7 +210,7 @@ async function runCases(title, all) {
         const watched = [];
         await run(browser, fixture, watched).catch((error) => { throw new Error(`${name}: ${error.message}`, { cause: error }); });
         // xterm.js notes slow frames of a loaded machine, as in other suites.
-        const reported = watched.filter((line) => !line.startsWith("warning: task queue exceeded allotted deadline"));
+        const reported = watched.filter((line) => !isXtermQueueWarning(line));
         assert.deepEqual(reported, [], `${name}: console, page errors and failed requests`);
         console.log(`ok - ${name}`);
       }

@@ -699,7 +699,7 @@ async function launches(browser, fixture, watched) {
     const birth = (await readState(origin)).ephemeralCreateLog.at(-1);
     const { height } = await (await paneOf(page, 4)).boundingBox();
     assert.ok(height < 500 && birth.rows * 10 < height, `${birth.rows} rows for a pane of ${height}px`);
-    assert.deepEqual(watched.splice(0).filter((line) => !/^503 \/api\/ephemeral-shells|Failed to load resource/.test(line)), []);
+    expectRefused(watched, 503);
     await expectNoResize(origin, "launches");
   } finally {
     await context.close();
@@ -729,7 +729,7 @@ async function launchLeft(browser, fixture, watched) {
       await expectLayout(page, "row(1 column(2 3*))", "and it stays");
       assert.equal(await page.locator(TABS).count(), 3);
     }
-    assert.deepEqual(watched.splice(0).filter((line) => !/^503 \/api\/ephemeral-shells|Failed to load resource/.test(line)), []);
+    expectRefused(watched, 503);
     await expectNoResize(origin, "launch left");
   } finally {
     await context.close();
