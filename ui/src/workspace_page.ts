@@ -116,7 +116,10 @@ export { stablePostureEnvironment };
 
 function applyWorkspaceTheme(theme: UnifiedThemeID): void {
   if (typeof document === "undefined" || !document.body) return;
+  // The --persea-* colours follow perseaTheme. Terminal panes set it too, but a
+  // drawer can open before the first pane does.
   document.body.dataset.wsTheme = theme;
+  document.body.dataset.perseaTheme = theme;
 }
 
 // --- The ephemeral arrangement. Written once at the trusted open.

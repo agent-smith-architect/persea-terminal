@@ -1441,6 +1441,110 @@ async function runRichTextCopy(cdp, report, failures) {
   report.richTextCopy = { plain: result.capturedPlain, htmlLength: result.capturedHtml.length };
 }
 
+// The browser lowers scrollTop by itself when the pane grows, and tells the page
+// only in the next frame. By then the pane can be shorter again, or back at its
+// old size, and a LIVE write can come first. Both orders are forced here.
+async function checkTailThroughLayout() {
+  const h = window.__harness;
+  await h.bootWithGeometry(200, 80, 24);
+  const p = window.__page;
+  const view = p.viewport;
+  const failures = [];
+  const end = () => view.scrollHeight - view.clientHeight;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const resize = (...heights) => {
+    for (const height of heights) {
+      view.style.height = height + "px";
+      void view.scrollTop;
+    }
+  };
+  // A line feed is parsed before the page decides where the write goes.
+  const live = async (text, whileParsing) => {
+    let pending = whileParsing;
+    const feed = p.terminal.onLineFeed(() => { pending?.(); pending = undefined; });
+    try { await h.live("\r\n" + text); } finally { feed.dispose(); }
+    if (pending) failures.push(text + ": the write had no line feed");
+  };
+  const orders = {
+    "scroll first": async (label, move) => {
+      move();
+      view.dispatchEvent(new Event("scroll"));
+      await live(label);
+    },
+    "LIVE first": (label, move) => live(label, move),
+  };
+  const start = async () => {
+    resize(400);
+    p.scrollToBottom();
+    await h.settleAndState();
+    // As if the last scroll input was long ago.
+    p.lastScrollInputAt = p.lastUserScrollAt = -Infinity;
+    if (!p.followingTail || view.scrollTop < end() - 2) failures.push("setup is not at the tail");
+  };
+  const tap = () => {
+    const at = { bubbles: true, clientX: 200, clientY: 200 };
+    const finger = [new Touch({ identifier: 1, target: view, clientX: 200, clientY: 200 })];
+    view.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: finger, changedTouches: finger }));
+    view.dispatchEvent(new PointerEvent("pointerdown", at));
+    view.dispatchEvent(new PointerEvent("pointerup", at));
+    view.dispatchEvent(new TouchEvent("touchend", { bubbles: true, changedTouches: finger }));
+  };
+  const clamps = (...heights) => () => {
+    const before = view.scrollTop;
+    resize(...heights);
+    if (before - view.scrollTop < 100) failures.push("the browser did not lower scrollTop");
+  };
+  const layouts = {
+    "shorter": [clamps(520, 380)],
+    "taller": [clamps(520)],
+    "same size": [clamps(520, 400)],
+    "tap, then shorter": [clamps(520, 380), tap],
+    "tap, then same size": [clamps(520, 400), tap],
+  };
+  for (const [order, run] of Object.entries(orders)) {
+    for (const [name, [move, press]] of Object.entries(layouts)) {
+      await start();
+      if (press) {
+        press();
+        await wait(200);
+      }
+      await run(name, move);
+      if (!p.followingTail || view.scrollTop < end() - 2) {
+        failures.push(`${order}, ${name}: left the tail: ${JSON.stringify({ top: view.scrollTop, end: end() })}`);
+      }
+    }
+  }
+  // The operator still leaves the tail, also when the pane moves meanwhile.
+  const up = (input, ...heights) => () => {
+    if (input) view.dispatchEvent(input());
+    resize(...heights);
+    view.scrollTop -= 200;
+  };
+  const wheel = () => new WheelEvent("wheel", { deltaY: -200, bubbles: true });
+  const steps = {
+    "wheel": up(wheel),
+    "touch": up(() => new TouchEvent("touchmove", { bubbles: true })),
+    "no input event": up(),
+    "wheel in a resize": up(wheel, 520, 380),
+    "further than the resize": up(undefined, 450, 400),
+    "further than a net shrink": up(undefined, 450, 380),
+  };
+  for (const [order, run] of Object.entries(orders)) {
+    for (const [name, move] of Object.entries(steps)) {
+      await start();
+      let kept;
+      await run(name, () => { move(); kept = view.scrollTop; });
+      if (p.followingTail || Math.abs(view.scrollTop - kept) > 2) {
+        failures.push(`${order}, ${name}: pulled the reader back: ${JSON.stringify({ kept, top: view.scrollTop, end: end() })}`);
+      }
+    }
+  }
+  view.style.height = "";
+  p.scrollToBottom();
+  await h.settleAndState();
+  return failures;
+}
+
 // Run in the page so the counters cover real parser callbacks and the later
 // xterm render. Count work directly rather than timing a headless browser.
 async function checkLiveProjection() {
@@ -2048,6 +2152,8 @@ async function main() {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     const projectionFailures = await evaluate(cdp, "(" + checkLiveProjection + ")()");
     assert(!projectionFailures.length, JSON.stringify(projectionFailures));
+    const tailFailures = await evaluate(cdp, "(" + checkTailThroughLayout + ")()");
+    assert(!tailFailures.length, JSON.stringify(tailFailures, null, 2));
     const evictionFailures = await evaluate(cdp, "(" + checkScrollbackEviction + ")()");
     assert(!evictionFailures.length, JSON.stringify(evictionFailures));
 

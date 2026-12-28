@@ -517,8 +517,10 @@ function startWorkspaceFixture(ui, options = {}) {
             }
           }
         }
+        // true ends every quick shell, a name only that one.
         if (input.killEphemeral) {
           for (const s of [...state.ephemeralShells.values()]) {
+            if (typeof input.killEphemeral === "string" && s.name !== input.killEphemeral) continue;
             for (const attachment of state.attachments) {
               if (attachment.session === s.name && attachment.socket && !attachment.socket.closed) {
                 attachment.close(1011, "stale_target");
@@ -660,6 +662,40 @@ function startWorkspaceFixture(ui, options = {}) {
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify({ items: state.agentRecords, counts: { live: 0, past: state.agentRecords.length, subagents: 0 } }));
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/api/agent-sessions/")) {
+      state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
+      const handle = decodeURIComponent(url.pathname.slice("/api/agent-sessions/".length));
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("Content-Type", "application/json");
+      const fromRecords = state.agentRecords.find((item) => item && item.handle === handle);
+      if (fromRecords) {
+        response.end(JSON.stringify(fromRecords));
+        return;
+      }
+      const liveSession = [...state.sessions.values(), ...state.ephemeralShells.values()].find((s) => s.agent && s.agent.handle === handle);
+      if (liveSession && liveSession.agent) {
+        const a = liveSession.agent;
+        response.end(JSON.stringify({
+          handle: a.handle,
+          kind: a.kind,
+          session_id: a.id || "",
+          alias: a.alias || "",
+          description: a.description || "",
+          revision: a.revision || 1,
+          state: a.state || "idle",
+          presence: a.presence || "reported",
+          launch_cwd: a.launch_cwd || liveSession.panePath || "/srv/project",
+          first_seen_at: a.first_seen_at || Math.floor(Date.now() / 1000) - 600,
+          last_active_at: a.last_active_at || Math.floor(Date.now() / 1000) - 5,
+          live: true,
+          terminal: { realm: REALM, server: SERVER, name: liveSession.name, alive: true, ephemeral: Boolean(liveSession.ephemeral) },
+        }));
+        return;
+      }
+      response.statusCode = 404;
+      response.end(JSON.stringify({ error: "not_found" }));
       return;
     }
     if ((request.method === "GET" || request.method === "POST") && url.pathname.startsWith("/api/files/")) {
@@ -1611,6 +1647,8 @@ function startWorkspaceFixture(ui, options = {}) {
         ephemeral: true,
         width: reqCols,
         height: reqRows,
+        columns: reqCols,
+        rows: reqRows,
         workspaceScope: reqScope,
         panePath: inheritedPath,
         busyCommand: "",

@@ -2,16 +2,25 @@
  * Harmonized 1..N single-row tab strip chrome with symmetrical 4-side docking,
  * viewport-aware Layout/Realm popovers, overlay Keep/Scrap bars, and phone takeover. */
 
+/* Neutral colours follow the active theme. The amber identity and the red of
+ * Scrap are the drawer's own. The text, line and ring colours lean on the
+ * foreground, which keeps text at 4.5:1 and lines and rings at 3:1 in every
+ * theme, on a pressed button or the selected tab too. */
 .persea-quick-shell {
-  --qs-bg: #11161f;
-  --qs-chrome: #161c27;
-  --qs-surface: #1b2230;
-  --qs-fg: #e2e8f0;
-  --qs-muted: #94a3b8;
-  --qs-border: rgba(148, 163, 184, 0.28);
+  --qs-bg: var(--persea-terminal-bg, #1c1e22);
+  --qs-chrome: var(--persea-chrome-bg, #24272e);
+  --qs-fg: var(--persea-chrome-fg, #e4e6ea);
+  --qs-muted: var(--persea-chrome-muted-fg, #c7c9ce);
+  --qs-accent: var(--persea-accent, #5a9eff);
+  --qs-surface: color-mix(in srgb, var(--qs-fg) 8%, var(--qs-chrome));
+  --qs-border: color-mix(in srgb, var(--qs-fg) 18%, var(--qs-chrome));
+  --qs-border-strong: color-mix(in srgb, var(--qs-fg) 34%, var(--qs-chrome));
   --qs-ephem-accent: #f59e0b;
+  --qs-ephem-text: color-mix(in srgb, var(--qs-ephem-accent) 70%, var(--qs-fg));
   --qs-danger: #f87171;
-  --qs-accent: #60a5fa;
+  --qs-danger-text: color-mix(in srgb, var(--qs-danger) 55%, var(--qs-fg));
+  --qs-line: color-mix(in srgb, var(--qs-fg) 50%, var(--qs-chrome));
+  --qs-ring: color-mix(in srgb, var(--qs-accent) 70%, var(--qs-fg));
 
   position: fixed;
   margin: 0;
@@ -21,20 +30,14 @@
   color: var(--qs-fg);
   overflow: visible;
   z-index: 62;
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 body[data-ws-theme="rose-pine-dawn"] .persea-quick-shell,
 body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
-  --qs-bg: #faf4ed;
-  --qs-chrome: #f2e9e1;
-  --qs-surface: #fffaf3;
-  --qs-fg: #1f2937;
-  --qs-muted: #475569;
-  --qs-border: rgba(71, 85, 105, 0.28);
   --qs-ephem-accent: #92400e;
   --qs-danger: #b91c1c;
-  --qs-accent: #1d4ed8;
+  --qs-line: color-mix(in srgb, var(--qs-fg) 68%, var(--qs-chrome));
 }
 
 .persea-quick-shell:popover-open,
@@ -176,6 +179,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: var(--qs-ephem-accent);
 }
 
+.persea-quick-shell__resize:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: -2px;
+}
+
 .persea-quick-shell__surface {
   flex: 1 1 auto;
   min-width: 0;
@@ -184,7 +192,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex-direction: column;
   background: var(--qs-bg);
   overflow: hidden;
-  container: qs-surface / inline-size;
+  container: qs-surface qs-fold / inline-size;
 }
 
 .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__surface {
@@ -215,7 +223,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   align-items: center;
   gap: 6px;
   min-block-size: 34px;
-  padding: 3px 8px;
+  padding: 2px 8px;
   background: var(--qs-chrome);
   border-bottom: 1px solid var(--qs-border);
 }
@@ -229,7 +237,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border-radius: 999px;
   border: 1px dashed color-mix(in srgb, var(--qs-ephem-accent) 70%, transparent);
   background: color-mix(in srgb, var(--qs-ephem-accent) 14%, transparent);
-  color: var(--qs-ephem-accent);
+  color: var(--qs-ephem-text);
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -273,9 +281,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  border-radius: 6px;
+  border-radius: var(--pc-r);
   border: 1px solid var(--qs-border);
-  background: var(--qs-surface);
   scroll-snap-align: start;
   max-width: 220px;
   position: relative;
@@ -283,7 +290,12 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 .persea-quick-shell__tab-item[data-active="true"] {
   border-color: color-mix(in srgb, var(--qs-ephem-accent) 72%, var(--qs-border));
-  background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-surface));
+  background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-chrome));
+}
+
+/* The other shell of a split: on screen, but not the active one. */
+.persea-quick-shell__tab-item[data-visible]:not([data-active="true"]) {
+  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
 }
 
 .persea-quick-shell__tab-item[data-state="dormant"]:not([data-active="true"]) {
@@ -300,19 +312,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   box-shadow: 0 0 0 1px var(--qs-danger);
 }
 
+/* As tall as the header buttons: the border of the item lies under the button. */
 .persea-quick-shell__tab {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  min-block-size: 24px;
-  padding: 2px 5px 2px 8px;
+  min-block-size: var(--pc-h);
+  margin-block: -1px;
+  padding: 0 5px 0 8px;
   border: 0;
   background: transparent;
   color: var(--qs-muted);
-  font-size: 0.74rem;
-  font-weight: 500;
+  font: var(--pc-font);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -324,19 +337,19 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__tab[aria-selected="true"]::after {
   content: "";
   position: absolute;
-  inset: auto 4px 0;
+  inset: auto 4px 1px;
   border-block-end: 2px solid var(--qs-ephem-accent);
 }
 
 .persea-quick-shell__tab-index {
   flex: 0 0 auto;
   font-weight: 700;
-  color: var(--qs-ephem-accent);
+  color: var(--qs-ephem-text);
 }
 
 .persea-quick-shell__tab-item[data-state="unreachable"] .persea-quick-shell__tab-index,
 .persea-quick-shell__tab-item[data-state="blocked"] .persea-quick-shell__tab-index {
-  color: var(--qs-danger);
+  color: var(--qs-danger-text);
 }
 
 .persea-quick-shell__tab-label {
@@ -346,21 +359,26 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   min-width: 0;
 }
 
+.persea-quick-shell__tab-icon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  display: block;
+}
+
 .persea-quick-shell__tab-scrap {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: 22px;
-  min-block-size: 22px;
-  padding: 0 4px;
-  margin-right: 2px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  margin-right: 1px;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--qs-muted);
-  font-size: 0.82rem;
-  line-height: 1;
   cursor: pointer;
 }
 
@@ -371,7 +389,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 @media (hover: hover) {
   .persea-quick-shell__tab-scrap:hover:not(:disabled) {
-    color: var(--qs-danger);
+    color: var(--qs-danger-text);
     background: color-mix(in srgb, var(--qs-danger) 16%, transparent);
   }
 }
@@ -404,21 +422,75 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   gap: 2px;
 }
 
+/* Header buttons are shared .persea-tool triggers (chrome_controls.css). Below is
+ * only what differs here. Rings sit inside: the header has no room around them. */
+.persea-quick-shell .persea-quick-shell__header button.persea-tool {
+  min-width: var(--qs-tool-w, var(--pc-h));
+}
+
+.persea-quick-shell .persea-quick-shell__header button:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: -2px;
+}
+
+.persea-quick-shell__header button.persea-tool:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.persea-quick-shell .persea-quick-shell__header :is(
+  .persea-quick-shell__btn--new,
+  .persea-quick-shell__btn--new-menu,
+  .persea-quick-shell__btn--split,
+  .persea-quick-shell__btn--dock,
+  .persea-quick-shell__btn--layout,
+  .persea-quick-shell__btn--minimize
+) {
+  padding: 0;
+}
+
+.persea-quick-shell .persea-quick-shell__header button.persea-quick-shell__btn--new-menu {
+  min-width: var(--qs-tool-w, 22px);
+}
+
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--preset {
+  padding: 0 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.persea-quick-shell__sep {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 16px;
+  margin-inline: 2px;
+  background: var(--qs-border-strong);
+}
+
+/* Minimize keeps the amber of the drawer. Red stays with Scrap. */
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--minimize,
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--minimize:hover:not(:disabled) {
+  color: var(--qs-ephem-accent);
+}
+
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--minimize:hover:not(:disabled) {
+  border-color: var(--qs-ephem-accent);
+  background: color-mix(in srgb, var(--qs-ephem-accent) 14%, var(--qs-chrome));
+}
+
+/* Buttons in the bars, panels and popovers: the same metrics with a visible edge. */
 .persea-quick-shell__btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-inline-size: 26px;
-  min-block-size: 26px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--qs-border);
+  min-inline-size: var(--pc-h);
+  min-block-size: var(--pc-h);
+  padding: 0 var(--pc-px);
+  border-radius: var(--pc-r);
+  border: 1px solid var(--qs-border-strong);
   background: var(--qs-surface);
   color: var(--qs-fg);
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1;
+  font: var(--pc-font);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -431,17 +503,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   .persea-quick-shell__btn:hover:not(:disabled),
   .persea-quick-shell__menu-item:hover:not(:disabled) {
     border-color: var(--qs-accent);
-    background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-surface));
+    background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-chrome));
+  }
+  .persea-quick-shell__menu-item:hover:not(:disabled) .persea-quick-shell__menu-item-meta {
+    color: var(--qs-fg);
   }
 }
 
 .persea-quick-shell__btn:focus-visible,
 .persea-quick-shell__input:focus-visible,
-.persea-quick-shell__tab:focus-visible,
-.persea-quick-shell__tab-scrap:focus-visible,
-.persea-quick-shell__menu-item:focus-visible {
-  outline: 2px solid var(--qs-accent);
-  outline-offset: 2px;
+.persea-quick-shell__menu-item:focus-visible,
+.persea-quick-shell__other-btn:focus-visible,
+.persea-quick-shell__swap:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: 1px;
 }
 
 .persea-quick-shell__btn:disabled {
@@ -449,73 +524,19 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   cursor: default;
 }
 
-.persea-quick-shell__btn--new {
-  padding: 2px 7px;
-  font-weight: 700;
-  color: var(--qs-ephem-accent);
-  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
-}
-
-.persea-quick-shell__new-group:has(.persea-quick-shell__btn--new-menu:not([hidden])) .persea-quick-shell__btn--new {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-  border-right-width: 0;
-}
-
-.persea-quick-shell__btn--new-menu {
-  min-inline-size: 20px;
-  padding: 2px 5px;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  color: var(--qs-ephem-accent);
-  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
-}
-
-.persea-quick-shell__btn--preset {
-  padding: 2px 6px;
-  font-size: 0.71rem;
-  color: var(--qs-muted);
-}
-
-.persea-quick-shell__btn--dock,
-.persea-quick-shell__btn--layout {
-  padding: 2px 5px;
-  color: var(--qs-muted);
-}
-
-.persea-quick-shell__btn--dock svg,
-.persea-quick-shell__btn--layout svg {
-  width: 13px;
-  height: 13px;
-  display: block;
-}
-
-.persea-quick-shell__btn--preset[aria-pressed="true"],
-.persea-quick-shell__btn--dock[aria-pressed="true"] {
-  border-color: var(--qs-ephem-accent);
-  color: var(--qs-fg);
-  background: color-mix(in srgb, var(--qs-ephem-accent) 18%, var(--qs-surface));
-}
-
-.persea-quick-shell__btn--keep[aria-expanded="true"],
-.persea-quick-shell__btn--layout[aria-expanded="true"],
-.persea-quick-shell__btn--new-menu[aria-expanded="true"] {
+.persea-quick-shell__btn[aria-pressed="true"] {
   border-color: var(--qs-accent);
-  background: color-mix(in srgb, var(--qs-accent) 18%, var(--qs-surface));
+  background: color-mix(in srgb, var(--qs-accent) 18%, var(--qs-chrome));
 }
 
 .persea-quick-shell__btn--danger {
   border-color: var(--qs-danger);
-  background: color-mix(in srgb, var(--qs-danger) 20%, var(--qs-surface));
-  color: var(--qs-danger);
-  font-weight: 600;
+  background: color-mix(in srgb, var(--qs-danger) 20%, var(--qs-chrome));
 }
 
 .persea-quick-shell__btn--primary {
   border-color: var(--qs-accent);
-  background: color-mix(in srgb, var(--qs-accent) 22%, var(--qs-surface));
-  color: var(--qs-fg);
-  font-weight: 600;
+  background: color-mix(in srgb, var(--qs-accent) 22%, var(--qs-chrome));
 }
 
 /* Visually hidden live region inside header */
@@ -599,18 +620,22 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   color: var(--qs-fg);
 }
 .persea-quick-shell__tab-agent[hidden] { display: none; }
-.persea-quick-shell__tab-agent[data-agent-tone="working"] { border-color: var(--agent-working-fg, #3fb950); color: var(--agent-working-fg, #3fb950); }
-.persea-quick-shell__tab-agent[data-agent-tone="attention"] { border-color: var(--agent-attention-fg, #e3b341); color: var(--agent-attention-fg, #e3b341); }
-.persea-quick-shell__tab-agent[data-agent-tone="idle"] { border-color: var(--agent-idle-fg, #8b949e); }
+.persea-quick-shell__tab-agent[data-agent-tone="working"] { border-color: var(--agent-working); color: color-mix(in srgb, var(--agent-working) 80%, var(--qs-fg)); }
+.persea-quick-shell__tab-agent[data-agent-tone="attention"] { border-color: var(--agent-attention); color: color-mix(in srgb, var(--agent-attention) 80%, var(--qs-fg)); }
+.persea-quick-shell__tab-agent[data-agent-tone="idle"] { border-color: var(--agent-idle); }
 
 .persea-quick-shell__tab-lineage {
   appearance: none;
   border: 0;
   background: transparent;
   color: var(--qs-accent);
-  font-size: 0.78rem;
-  line-height: 1;
-  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  border-radius: 4px;
   cursor: pointer;
   flex: 0 0 auto;
 }
@@ -632,8 +657,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   gap: 8px;
   padding: 4px 6px;
   border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--qs-border) 75%, transparent);
-  background: color-mix(in srgb, var(--qs-surface) 75%, transparent);
+  border: 1px solid var(--qs-border);
+  background: var(--qs-chrome);
 }
 
 .persea-quick-shell__other-info {
@@ -669,26 +694,25 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__other-btn {
-  min-height: 24px;
-  padding: 2px 7px;
+  min-height: var(--pc-h-sm);
+  padding: 0 7px;
   border-radius: 5px;
-  border: 1px solid var(--qs-border);
+  border: 1px solid var(--qs-border-strong);
   background: var(--qs-chrome);
   color: var(--qs-fg);
-  font-size: 0.7rem;
-  font-weight: 500;
+  font: 550 11.5px/1 Inter, ui-sans-serif, system-ui, sans-serif;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .persea-quick-shell__other-btn:hover:not(:disabled) {
   border-color: var(--qs-accent);
-  color: var(--qs-accent);
+  background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-chrome));
 }
 
 .persea-quick-shell__other-btn--danger:hover:not(:disabled) {
   border-color: var(--qs-danger);
-  color: var(--qs-danger);
+  background: color-mix(in srgb, var(--qs-danger) 14%, var(--qs-chrome));
 }
 
 .persea-quick-shell__other-btn:disabled {
@@ -717,6 +741,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border-radius: 6px;
   background: transparent;
   color: var(--qs-fg);
+  font: inherit;
   font-size: 0.78rem;
   text-align: left;
   cursor: pointer;
@@ -775,7 +800,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   align-items: center;
   gap: 6px 8px;
   padding: 6px 10px;
-  background: color-mix(in srgb, var(--qs-chrome) 96%, var(--qs-surface));
+  background: var(--qs-chrome);
   border-bottom: 1px solid var(--qs-border);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   font-size: 0.78rem;
@@ -796,7 +821,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--qs-ephem-accent) 60%, transparent);
   background: color-mix(in srgb, var(--qs-ephem-accent) 14%, transparent);
-  color: var(--qs-ephem-accent);
+  color: var(--qs-ephem-text);
   font-size: 0.72rem;
   font-weight: 600;
   white-space: nowrap;
@@ -808,7 +833,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__bar-err {
-  color: var(--qs-danger);
+  color: var(--qs-danger-text);
   font-size: 0.75rem;
 }
 
@@ -820,12 +845,13 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__input {
   min-width: 140px;
   max-width: 240px;
-  min-height: 26px;
+  min-height: var(--pc-h);
   padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--qs-border);
+  border-radius: var(--pc-r);
+  border: 1px solid var(--qs-border-strong);
   background: var(--qs-bg);
   color: var(--qs-fg);
+  font: inherit;
   font-size: 0.78rem;
 }
 
@@ -886,7 +912,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-view-popover,
 .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-explainer {
   z-index: 20;
-  max-height: min(16.25rem, var(--qs-body-h-unfolded, 16.25rem), calc(100dvh - 5rem));
+  /* 100% is the toolbar, which can wrap; 8px are the gaps above and below. */
+  max-height: min(16.25rem, calc(var(--qs-pane-h, 100dvh) - 100% - 8px), calc(100dvh - 5rem));
 }
 
 .persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-toolbar-paste {
@@ -896,6 +923,163 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 .persea-quick-shell__pane .persea-unified-toolbar__controls {
   margin-left: auto;
+}
+
+/* Split view. Both panes stay where they are in the DOM; order and flex place them.
+ * The qs-fold container name goes away, so each toolbar stays in its own slot
+ * instead of folding into the one header. */
+.persea-quick-shell[data-split] .persea-quick-shell__surface {
+  container-name: qs-surface;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__terminal-host {
+  position: relative;
+}
+
+.persea-quick-shell[data-split="row"] .persea-quick-shell__terminal-host {
+  flex-direction: row;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane {
+  position: relative;
+  flex: var(--qs-split, 50) 1 0px;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot="1"] {
+  order: 2;
+  flex-grow: calc(100 - var(--qs-split, 50));
+}
+
+/* Overlays, so that changing the active slot moves nothing. */
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot-active]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 14;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px var(--qs-ephem-accent);
+}
+
+/* The slot's name leads its toolbar, where it gives way to the controls. A paused
+ * shell has no toolbar, so its panel shows the name in the same corner. */
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
+  content: var(--qs-slot-label);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  color: var(--qs-muted);
+  font: var(--pc-font);
+  line-height: var(--pc-h);
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot-active] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
+  color: var(--qs-ephem-text);
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane-state {
+  position: relative;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane-state::before {
+  position: absolute;
+  top: 2px;
+  left: 6px;
+  max-width: calc(100% - 12px);
+}
+
+/* Room for the Swap button, which leads the second slot. */
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot="1"] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
+  margin-inline-start: calc(var(--pc-h) + 4px);
+}
+
+/* A narrow slot leaves out Select, like the folded toolbar, to keep its name. */
+@media (pointer: fine), (pointer: none) {
+  @container (max-width: 420px) {
+    .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
+      display: none;
+    }
+  }
+}
+
+.persea-quick-shell__divider {
+  position: relative;
+  order: 1;
+  flex: 0 0 8px;
+  background: var(--qs-chrome);
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.persea-quick-shell[data-split="row"] .persea-quick-shell__divider {
+  cursor: col-resize;
+}
+
+.persea-quick-shell__divider[hidden],
+.persea-quick-shell__swap[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__divider::before {
+  content: "";
+  position: absolute;
+  inset: 3px 0;
+  background: var(--qs-line);
+}
+
+.persea-quick-shell[data-split="row"] .persea-quick-shell__divider::before {
+  inset: 0 3px;
+}
+
+.persea-quick-shell__divider:hover::before,
+.persea-quick-shell__divider:focus-visible::before,
+.persea-quick-shell__divider[data-dragging="true"]::before {
+  background: var(--qs-ephem-accent);
+}
+
+.persea-quick-shell__divider:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: -2px;
+}
+
+/* Beside the divider, in the empty start of the second slot's toolbar. */
+.persea-quick-shell__swap {
+  position: absolute;
+  z-index: 13;
+  top: calc((100% - 8px) * var(--qs-split, 50) / 100 + 10px);
+  left: 6px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--pc-h);
+  height: var(--pc-h);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--pc-r);
+  background: transparent;
+  color: var(--qs-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.persea-quick-shell[data-split="row"] .persea-quick-shell__swap {
+  top: 2px;
+  left: calc((100% - 8px) * var(--qs-split, 50) / 100 + 14px);
+}
+
+/* The arrows point the way the shells move. */
+.persea-quick-shell[data-split="column"] .persea-quick-shell__swap svg {
+  transform: rotate(90deg);
+}
+
+.persea-quick-shell__swap:hover {
+  border-color: var(--qs-border-strong);
+  background: var(--qs-surface);
+  color: var(--qs-fg);
 }
 
 .persea-quick-shell__empty,
@@ -939,7 +1123,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   padding: 6px 12px;
   border-radius: 10px;
   border: 1px solid var(--qs-border);
-  background: color-mix(in srgb, var(--qs-chrome) 96%, var(--qs-surface));
+  background: var(--qs-chrome);
   color: var(--qs-fg);
   font-size: 0.78rem;
   line-height: 1.35;
@@ -970,7 +1154,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
  * - Wide fine pointer (>= 860px): inline presets & docks, Layout button hidden.
  * - Narrow/medium side-dock (< 860px) OR coarse tablet: compact Layout popover button.
  * - Phone (data-phone="true"): neither inline nor Layout button shown. */
-.persea-quick-shell__btn--layout {
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--layout {
   display: none;
 }
 
@@ -979,13 +1163,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   .persea-quick-shell__docks {
     display: none;
   }
-  .persea-quick-shell__btn--layout {
+  .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--layout {
     display: inline-flex;
   }
 }
 
-/* Compact amber dot only on narrow containers (< 380px) to maximize tab space */
+/* Below 380px the tabs need the room: the mark shrinks to its dot, and Split goes
+ * unless it is on. */
 @container qs-surface (max-width: 379px) {
+  .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--split[aria-pressed="false"] {
+    display: none;
+  }
   .persea-quick-shell__mark {
     padding: 3px 5px;
     border-style: solid;
@@ -995,7 +1183,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     display: none;
   }
   .persea-quick-shell__header {
-    padding: 3px 6px;
+    padding: 2px 6px;
     gap: 4px;
   }
 }
@@ -1006,38 +1194,52 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   .persea-quick-shell__docks {
     display: none;
   }
-  .persea-quick-shell__btn--layout {
+  .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--layout {
     display: inline-flex;
   }
   .persea-quick-shell__header {
+    --qs-tool-w: 40px;
     min-block-size: 44px;
   }
-  .persea-quick-shell__btn,
-  .persea-quick-shell__input,
-  .persea-quick-shell__tab {
-    min-inline-size: 40px;
-    min-block-size: 40px;
-  }
-  .persea-quick-shell__btn--new-menu {
-    min-inline-size: 32px;
-  }
+  .persea-quick-shell__tab,
+  .persea-quick-shell__tab-lineage,
   .persea-quick-shell__tab-scrap {
-    min-inline-size: 34px;
-    min-block-size: 34px;
+    min-inline-size: 40px;
+    min-block-size: var(--pc-h);
+    margin-block: -1px;
+  }
+  .persea-quick-shell__input {
+    font-size: 16px;
   }
   .persea-quick-shell__menu-item {
-    min-block-size: 40px;
+    min-block-size: 44px;
   }
   .persea-quick-shell__other-actions {
     gap: 8px;
   }
   .persea-quick-shell__other-btn {
-    min-block-size: 38px;
-    padding: 4px 10px;
-    font-size: 0.78rem;
+    padding: 0 10px;
+    font-size: 12.5px;
   }
   .persea-quick-shell__pane .persea-unified-toolbar {
     min-height: 38px;
+  }
+  @container qs-surface (max-width: 479px) {
+    .persea-quick-shell__header {
+      padding-inline: 6px;
+      gap: 4px;
+    }
+    .persea-quick-shell__mark {
+      padding: 3px 5px;
+      border-style: solid;
+      gap: 0;
+    }
+    .persea-quick-shell__mark-text {
+      display: none;
+    }
+    .persea-quick-shell .persea-quick-shell__header button.persea-quick-shell__btn--keep {
+      padding: 0 6px;
+    }
   }
   /* Narrow coarse surfaces (< 480px): inactive tabs collapse to compact number pills
    * without × to prevent accidental scraps while active tab shows label + ×. */
@@ -1052,20 +1254,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     }
     .persea-quick-shell__tab-item[data-active="true"] {
       max-width: 170px;
-    }
-  }
-  @container qs-surface (max-width: 350px) {
-    .persea-quick-shell__btn {
-      min-inline-size: 34px;
-      padding: 2px 5px;
-    }
-    .persea-quick-shell__tab {
-      min-inline-size: 34px;
-      padding: 2px 5px;
-    }
-    .persea-quick-shell__tab-scrap {
-      min-inline-size: 28px;
-      min-block-size: 32px;
     }
   }
   .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize {
@@ -1113,6 +1301,16 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex-direction: column;
 }
 
+/* Phones keep 44px targets whatever pointer they report. */
+.persea-quick-shell[data-phone="true"] {
+  --pc-h: 44px;
+  --pc-h-sm: 44px;
+  --pc-r: 8px;
+  --pc-px: 10px;
+  --pc-icon: 18px;
+  --pc-font: 550 14px/1 Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__resize,
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__presets,
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__docks,
@@ -1127,38 +1325,21 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__header {
+  --qs-tool-w: 40px;
   flex-wrap: nowrap;
   gap: 4px;
   min-block-size: 44px;
-  padding: max(3px, env(safe-area-inset-top, 0px)) max(6px, env(safe-area-inset-right, 0px)) 3px max(6px, env(safe-area-inset-left, 0px));
+  padding: max(0px, env(safe-area-inset-top, 0px)) max(6px, env(safe-area-inset-right, 0px)) 0 max(6px, env(safe-area-inset-left, 0px));
 }
 
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn {
-  min-inline-size: 38px;
-  min-block-size: 38px;
-  padding: 2px 7px;
-  font-size: 0.78rem;
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--new,
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--minimize {
-  padding: 2px 6px;
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__tab {
-  min-block-size: 36px;
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__tab-scrap {
-  min-inline-size: 30px;
-  min-block-size: 34px;
-}
-
-@container qs-surface (max-width: 350px) {
-  .persea-quick-shell[data-phone="true"] .persea-quick-shell__btn {
-    min-inline-size: 34px;
-    padding: 2px 5px;
-  }
+.persea-quick-shell[data-phone="true"] :is(
+  .persea-quick-shell__tab,
+  .persea-quick-shell__tab-lineage,
+  .persea-quick-shell__tab-scrap
+) {
+  min-inline-size: 40px;
+  min-block-size: var(--pc-h);
+  margin-block: -1px;
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__bar {
@@ -1178,7 +1359,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
  * (Paste, WxH View & size, |||, Composer) into the Quick Shell strip so wide docks take
  * only 34px total chrome while keeping the View & size popover completely unclipped. */
 @media (pointer: fine), (pointer: none) {
-  @container qs-surface (min-width: 760px) {
+  @container qs-fold (min-width: 760px) {
     .persea-quick-shell__header {
       --qs-bar-h: 34px;
       height: var(--qs-bar-h);
@@ -1244,8 +1425,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     }
     .persea-quick-shell__pane .persea-unified-toolbar__controls > button {
       box-sizing: border-box;
-      min-height: 26px;
-      height: 26px;
+      /* The toolbar's own minimum is !important too. */
+      min-height: 28px !important;
+      height: 28px;
       padding: 2px 4px;
     }
     .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-toolbar-paste {
@@ -1276,9 +1458,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     }
     .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-quick-actions,
     .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-composer-toggle {
-      inline-size: 26px;
-      min-width: 26px;
-      max-width: 26px;
+      inline-size: 28px;
+      min-width: 28px;
+      max-width: 28px;
       padding: 2px;
     }
     .persea-quick-shell__pane .persea-unified-identity {
@@ -1287,19 +1469,19 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
 }
 
+/* Rows matter more than large targets when the keyboard leaves this little height. */
+.persea-quick-shell[data-short="true"] :is(.persea-quick-shell__header, .persea-quick-shell__bar) {
+  --pc-h: 28px;
+  --pc-r: 6px;
+  --pc-px: 8px;
+  --pc-icon: 14px;
+  --pc-font: 550 12.5px/1 Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
 .persea-quick-shell[data-short="true"] .persea-quick-shell__header {
   min-block-size: 34px;
   padding-top: 2px;
   padding-bottom: 2px;
-}
-
-.persea-quick-shell[data-short="true"] .persea-quick-shell__btn,
-.persea-quick-shell[data-short="true"] .persea-quick-shell__tab {
-  min-block-size: 28px;
-}
-
-.persea-quick-shell[data-short="true"] .persea-quick-shell__tab-scrap {
-  min-block-size: 26px;
 }
 
 .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
@@ -1326,7 +1508,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 /* Wide short drawer (e.g. 667x375 landscape phone with keyboard, or short bottom dock):
  * fold inner toolbar into the single 34px Quick Shell header row while keeping the View
  * & size popover completely unclipped! */
-@container qs-surface (min-width: 560px) {
+@container qs-fold (min-width: 560px) {
   .persea-quick-shell[data-short="true"] .persea-quick-shell__header {
     height: auto;
     min-block-size: 34px;
@@ -1403,7 +1585,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
   .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar__controls > button {
     box-sizing: border-box;
-    min-height: 28px;
+    /* The toolbar's own minimum is !important too. */
+    min-height: 28px !important;
     height: 28px;
     padding: 2px 4px;
   }

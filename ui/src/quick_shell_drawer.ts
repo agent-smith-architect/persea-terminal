@@ -11,23 +11,28 @@ import {
   QUICK_SHELL_DEFAULT_BOTTOM_PCT,
   QUICK_SHELL_DEFAULT_COLS,
   QUICK_SHELL_DEFAULT_RIGHT_PCT,
+  QUICK_SHELL_DEFAULT_SPLIT_PCT,
   QUICK_SHELL_DOCKS,
   QUICK_SHELL_MAX_BOTTOM_PCT,
   QUICK_SHELL_MAX_COLS,
   QUICK_SHELL_MAX_RIGHT_PCT,
+  QUICK_SHELL_MAX_SPLIT_PCT,
   QUICK_SHELL_MIN_BOTTOM_PCT,
   QUICK_SHELL_MIN_COLS,
   QUICK_SHELL_MIN_RIGHT_PCT,
+  QUICK_SHELL_MIN_SPLIT_PCT,
   QUICK_SHELL_PREFS_KEY,
   QUICK_SHELL_SIZE_PRESETS,
   clampQuickShellCols,
   clampQuickShellSize,
+  clampQuickShellSplit,
   isQuickShellBirthSize,
   isQuickShellDock,
   isVerticalEdgeDock,
   parseQuickShellPrefs,
   readQuickShellPrefs,
   resetQuickShellLayout,
+  withQuickShellSplit,
   writeQuickShellPrefs,
   type QuickShellBirthSize,
   type QuickShellDock,
@@ -39,23 +44,28 @@ export {
   QUICK_SHELL_DEFAULT_BOTTOM_PCT,
   QUICK_SHELL_DEFAULT_COLS,
   QUICK_SHELL_DEFAULT_RIGHT_PCT,
+  QUICK_SHELL_DEFAULT_SPLIT_PCT,
   QUICK_SHELL_DOCKS,
   QUICK_SHELL_MAX_BOTTOM_PCT,
   QUICK_SHELL_MAX_COLS,
   QUICK_SHELL_MAX_RIGHT_PCT,
+  QUICK_SHELL_MAX_SPLIT_PCT,
   QUICK_SHELL_MIN_BOTTOM_PCT,
   QUICK_SHELL_MIN_COLS,
   QUICK_SHELL_MIN_RIGHT_PCT,
+  QUICK_SHELL_MIN_SPLIT_PCT,
   QUICK_SHELL_PREFS_KEY,
   QUICK_SHELL_SIZE_PRESETS,
   clampQuickShellCols,
   clampQuickShellSize,
+  clampQuickShellSplit,
   isQuickShellBirthSize,
   isQuickShellDock,
   isVerticalEdgeDock,
   parseQuickShellPrefs,
   readQuickShellPrefs,
   resetQuickShellLayout,
+  withQuickShellSplit,
   writeQuickShellPrefs,
   type QuickShellBirthSize,
   type QuickShellDock,
@@ -109,6 +119,7 @@ import {
   type AgentPreferences,
 } from "./agent_preferences";
 import { fetchInventory, UnifiedPaneController, type InventorySnapshot } from "./unified_pane_controller";
+import { chevronDownIcon, closeIcon, minimizeIcon, plusIcon, spawnIcon, splitBelowIcon, splitRightIcon, swapIcon } from "./workspace_icons";
 
 export const QUICK_SHELL_HINT_KEY = "persea-quick-shell-hint-v1";
 export const QUICK_SHELL_TAB_STATE_KEY = "persea-quick-shell-tab-v1";
@@ -117,6 +128,14 @@ export const QUICK_SHELL_SYNC_CHANNEL = "persea-quick-shell-sync-v1";
 
 const SHORT_ENTER_PX = 250;
 const SHORT_LEAVE_PX = 270;
+
+// Split view: two shells side by side on top/bottom docks, stacked on left/right
+// docks. Below the minimum slot size only the active shell shows.
+const SPLIT_MIN_SLOT_HEIGHT_PX = 180;
+const SPLIT_MIN_SLOT_WIDTH_PX = 320;
+const SPLIT_HYSTERESIS_PX = 20;
+const SPLIT_DIVIDER_PX = 8;
+const SPLIT_KEY_STEP_PCT = 5;
 
 export type QuickShellStateChange = Readonly<{
   open: boolean;
@@ -216,6 +235,9 @@ type CloseWatcherLike = {
 };
 type CloseWatcherConstructor = new () => CloseWatcherLike;
 
+type QuickShellPair = readonly [string, string];
+type QuickShellSplitAxis = "column" | "row";
+
 type QuickShellEntryState = "starting" | "dormant" | "connecting" | "live" | "unreachable" | "blocked";
 
 type QuickShellAttached = {
@@ -237,6 +259,8 @@ type QuickShellEntry = {
   summary?: EphemeralShellSummary;
   state: QuickShellEntryState;
   blockedReason?: string;
+  /** While starting: the shell whose split slot it took. */
+  replacedId?: string;
   controlReady?: boolean;
   instance?: QuickShellAttached;
   pendingControlAutoSend?: QuickShellPendingAutoSend;
@@ -355,6 +379,7 @@ function writeActiveHints(win: Window, hints: ReadonlyMap<string, string>): void
 function createDockIcon(doc: Document, dock: QuickShellDock): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = doc.createElementNS(ns, "svg");
+  svg.setAttribute("class", "persea-tool__icon");
   svg.setAttribute("viewBox", "0 0 14 14");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
@@ -514,7 +539,7 @@ function compareEntries(a: QuickShellEntry, b: QuickShellEntry): number {
  *   without minting control handles or opening WebSockets, avoiding cross-tab
  *   or cross-device lease stealing.
  * - Harmonized 1..N chrome: one always-present single-row tab strip where `+`,
- *   per-tab `×`, `Keep`, layout controls, and `—` never jump rows or swap homes
+ *   per-tab `×`, `Keep`, layout controls, and `_` never jump rows or swap homes
  *   between 1 shell and multiple shells.
  */
 export class QuickShellDrawer {
@@ -534,6 +559,9 @@ export class QuickShellDrawer {
   private readonly realmMenuEl: HTMLDivElement;
   private readonly realmMenuItems = new Map<string, { btn: HTMLButtonElement; nameEl: HTMLSpanElement; metaEl: HTMLSpanElement; target: EphemeralTarget }>();
   private readonly keepBtn: HTMLButtonElement;
+  private readonly splitBtn: HTMLButtonElement;
+  private readonly splitDivider: HTMLDivElement;
+  private readonly splitSwapBtn: HTMLButtonElement;
   private readonly layoutBtn: HTMLButtonElement;
   private readonly layoutMenuEl: HTMLDivElement;
   private readonly dockBtns = new Map<QuickShellDock, HTMLButtonElement[]>();
@@ -575,6 +603,8 @@ export class QuickShellDrawer {
   private readonly parkedIdleMs: number;
   private readonly openByScope = new Map<string, boolean>();
   private readonly activeIdByScope = new Map<string, string>();
+  /** Dormant shells previewed with an Attach button; survives parked-scope eviction. */
+  private readonly previewedIds = new Set<string>();
   private realmMenuAgentHeading?: HTMLDivElement;
   private realmMenuAgentList?: HTMLDivElement;
   private realmMenuAgentSig = "";
@@ -585,6 +615,12 @@ export class QuickShellDrawer {
   private realmMenuOtherList?: HTMLDivElement;
   private realmMenuOtherSig = "";
   private activeId?: string;
+  /** Shells on screen, in slot order: top or left first. `activeId` is one of them. */
+  private split?: QuickShellPair;
+  private splitFits = false;
+  /** Kept in memory only: restoring a pair after a reload would attach a shell unasked. */
+  private readonly splitByScope = new Map<string, QuickShellPair>();
+  private splitDrag?: Readonly<{ pointerId: number; grabPx: number }>;
   private lastScrolledActiveId?: string;
   private readonly hintActiveByScope: Map<string, string>;
   private nextDomSeq = 1;
@@ -659,7 +695,7 @@ export class QuickShellDrawer {
     const surface = doc.createElement("div");
     surface.className = "persea-quick-shell__surface";
 
-    // Harmonized single-row header: identity mark | [tablist] [+ ▾] | Keep · presets · docks / Layout · —
+    // Harmonized single-row header: identity mark | [tablist] [+ ▾] | Keep · Split · presets · docks / Layout | _
     const header = doc.createElement("header");
     header.className = "persea-quick-shell__header";
 
@@ -687,8 +723,8 @@ export class QuickShellDrawer {
 
     const newBtn = doc.createElement("button");
     newBtn.type = "button";
-    newBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--new";
-    newBtn.textContent = "+";
+    newBtn.className = "persea-tool persea-quick-shell__btn--new";
+    newBtn.append(plusIcon("persea-tool__icon", doc));
     newBtn.setAttribute("aria-label", "New quick shell");
     newBtn.title = "Open a new quick shell";
     newBtn.addEventListener("click", () => {
@@ -698,8 +734,8 @@ export class QuickShellDrawer {
 
     const newMenuBtn = doc.createElement("button");
     newMenuBtn.type = "button";
-    newMenuBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--new-menu";
-    newMenuBtn.textContent = "\u25be";
+    newMenuBtn.className = "persea-tool persea-quick-shell__btn--new-menu";
+    newMenuBtn.append(chevronDownIcon("persea-tool__caret", doc));
     newMenuBtn.setAttribute("aria-label", "Choose realm for new quick shell");
     newMenuBtn.title = "Choose realm for new quick shell";
     newMenuBtn.setAttribute("aria-haspopup", "menu");
@@ -718,13 +754,24 @@ export class QuickShellDrawer {
 
     const keepBtn = doc.createElement("button");
     keepBtn.type = "button";
-    keepBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--keep";
+    keepBtn.className = "persea-tool persea-quick-shell__btn--keep";
     keepBtn.textContent = "Keep";
     keepBtn.title = "Promote active quick shell to a permanent tmux session";
     keepBtn.setAttribute("aria-expanded", "false");
     keepBtn.addEventListener("click", () => {
       this.closePopovers();
       this.toggleKeepBar();
+    });
+
+    const splitBtn = doc.createElement("button");
+    splitBtn.type = "button";
+    splitBtn.className = "persea-tool persea-quick-shell__btn--split";
+    splitBtn.setAttribute("aria-label", "Split view: two quick shells");
+    splitBtn.setAttribute("aria-pressed", "false");
+    splitBtn.hidden = this.phoneFullScreen;
+    splitBtn.addEventListener("click", () => {
+      this.closePopovers();
+      this.toggleSplit();
     });
 
     const registerPresetBtn = (pct: number, btn: HTMLButtonElement): void => {
@@ -747,7 +794,7 @@ export class QuickShellDrawer {
       for (const pct of QUICK_SHELL_SIZE_PRESETS) {
         const btn = doc.createElement("button");
         btn.type = "button";
-        btn.className = "persea-quick-shell__btn persea-quick-shell__btn--preset";
+        btn.className = `${inPopover ? "persea-quick-shell__btn" : "persea-tool"} persea-quick-shell__btn--preset`;
         btn.textContent = `${pct}%`;
         btn.dataset.sizePct = String(pct);
         btn.setAttribute("aria-label", `Set quick shell size to ${pct} percent`);
@@ -770,7 +817,7 @@ export class QuickShellDrawer {
       for (const dock of QUICK_SHELL_DOCKS) {
         const btn = doc.createElement("button");
         btn.type = "button";
-        btn.className = "persea-quick-shell__btn persea-quick-shell__btn--dock";
+        btn.className = `${inPopover ? "persea-quick-shell__btn" : "persea-tool"} persea-quick-shell__btn--dock`;
         btn.dataset.dockTarget = dock;
         const label = dockAccessibleLabel(dock);
         btn.setAttribute("aria-label", label);
@@ -792,7 +839,7 @@ export class QuickShellDrawer {
 
     const layoutBtn = doc.createElement("button");
     layoutBtn.type = "button";
-    layoutBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--layout";
+    layoutBtn.className = "persea-tool persea-quick-shell__btn--layout";
     layoutBtn.setAttribute("aria-label", "Quick shell dock and size");
     layoutBtn.title = "Quick shell dock and size";
     layoutBtn.setAttribute("aria-expanded", "false");
@@ -805,8 +852,8 @@ export class QuickShellDrawer {
 
     const minimizeBtn = doc.createElement("button");
     minimizeBtn.type = "button";
-    minimizeBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--minimize";
-    minimizeBtn.textContent = "\u2014";
+    minimizeBtn.className = "persea-tool persea-quick-shell__btn--minimize";
+    minimizeBtn.append(minimizeIcon("persea-tool__icon", doc));
     minimizeBtn.setAttribute("aria-label", "Minimize quick shell");
     minimizeBtn.title = "Minimize quick shell (keeps shells running)";
     minimizeBtn.addEventListener("click", () => {
@@ -823,7 +870,12 @@ export class QuickShellDrawer {
     paneToolsSlot.className = "persea-quick-shell__pane-tools-slot";
     paneToolsSlot.setAttribute("aria-hidden", "true");
 
-    actions.append(keepBtn, presets, docksGroup, layoutBtn, paneToolsSlot, minimizeBtn);
+    // Sets Minimize, which acts on the drawer, apart from the shell controls.
+    const minimizeSep = doc.createElement("span");
+    minimizeSep.className = "persea-quick-shell__sep";
+    minimizeSep.setAttribute("aria-hidden", "true");
+
+    actions.append(keepBtn, splitBtn, presets, docksGroup, layoutBtn, paneToolsSlot, minimizeSep, minimizeBtn);
     header.append(mark, tabsWrap, actions, srStatusEl);
 
     // Popover: multi-realm target picker (anchored to ▾ button)
@@ -915,6 +967,12 @@ export class QuickShellDrawer {
       event.stopPropagation();
       const targetTab = tabs[nextIdx];
       const targetId = targetTab?.dataset.shellId;
+      if (this.split) {
+        // Selecting while passing over a tab would replace a slot each time.
+        targetTab?.focus({ preventScroll: true });
+        targetTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return;
+      }
       if (targetId) {
         this.focusPreviewEntry(targetId);
         const freshTab = tablistEl.querySelector<HTMLButtonElement>(`button[role="tab"][data-shell-id="${CSS.escape(targetId)}"]`);
@@ -1010,6 +1068,22 @@ export class QuickShellDrawer {
     bodyEl.className = "persea-quick-shell__body";
     const terminalHost = doc.createElement("div");
     terminalHost.className = "persea-quick-shell__terminal-host";
+    const splitDivider = doc.createElement("div");
+    splitDivider.className = "persea-quick-shell__divider";
+    splitDivider.setAttribute("role", "separator");
+    splitDivider.setAttribute("aria-label", "Resize split quick shells");
+    splitDivider.title = "Drag to resize. Double-click for equal sizes.";
+    splitDivider.tabIndex = 0;
+    splitDivider.hidden = true;
+    const splitSwapBtn = doc.createElement("button");
+    splitSwapBtn.type = "button";
+    splitSwapBtn.className = "persea-quick-shell__swap";
+    splitSwapBtn.setAttribute("aria-label", "Swap split quick shells");
+    splitSwapBtn.title = "Swap the two quick shells";
+    splitSwapBtn.hidden = true;
+    splitSwapBtn.append(swapIcon("persea-tool__icon", doc));
+    splitSwapBtn.addEventListener("click", () => this.swapSplit());
+    terminalHost.append(splitDivider, splitSwapBtn);
     const emptyPanel = doc.createElement("div");
     emptyPanel.className = "persea-quick-shell__empty";
     emptyPanel.hidden = true;
@@ -1039,6 +1113,9 @@ export class QuickShellDrawer {
     this.newMenuBtn = newMenuBtn;
     this.realmMenuEl = realmMenuEl;
     this.keepBtn = keepBtn;
+    this.splitBtn = splitBtn;
+    this.splitDivider = splitDivider;
+    this.splitSwapBtn = splitSwapBtn;
     this.layoutBtn = layoutBtn;
     this.layoutMenuEl = layoutMenuEl;
     this.paneToolsSlot = paneToolsSlot;
@@ -1103,7 +1180,7 @@ export class QuickShellDrawer {
           if (!this.isCoarsePointer()) this.focusTerminal();
           return;
         }
-        if (!terminalHost.contains(active)) {
+        if (!terminalHost.contains(active) || active === splitDivider || active === splitSwapBtn) {
           event.preventDefault();
           event.stopPropagation();
           this.closeOrMinimize();
@@ -1156,6 +1233,7 @@ export class QuickShellDrawer {
       if (!this.disposed) {
         this.applyViewportInsets();
         this.updateShortState();
+        this.updateSplitFit();
         this.syncPaneToolsSlotGeometry();
         if (this.realmMenuOpen) this.positionPopover(this.newMenuBtn, this.realmMenuEl);
         if (this.layoutMenuOpen) this.positionPopover(this.layoutBtn, this.layoutMenuEl);
@@ -1203,6 +1281,7 @@ export class QuickShellDrawer {
           resizeFrame = undefined;
           if (!this.disposed && this.openState) {
             this.updateShortState();
+            this.updateSplitFit();
             this.syncPaneToolsSlotGeometry();
           }
         });
@@ -1320,6 +1399,62 @@ export class QuickShellDrawer {
     resizeHandle.addEventListener("pointercancel", finishDrag);
     resizeHandle.addEventListener("keydown", onHandleKeyDown);
 
+    // Split divider: drag, arrow keys and double-click move the first slot's share.
+    const onDividerPointerDown = (event: PointerEvent) => {
+      if (!event.isPrimary || event.button !== 0 || this.disposed) return;
+      event.preventDefault();
+      this.closePopovers();
+      const rect = splitDivider.getBoundingClientRect();
+      const grabPx = this.splitAxis() === "column" ? event.clientY - rect.top : event.clientX - rect.left;
+      this.splitDrag = Object.freeze({ pointerId: event.pointerId, grabPx });
+      splitDivider.dataset.dragging = "true";
+      try { splitDivider.setPointerCapture(event.pointerId); } catch { /* synthetic events may omit capture */ }
+    };
+    const finishSplitDrag = (event: PointerEvent) => {
+      if (event.pointerId !== this.splitDrag?.pointerId) return;
+      this.splitDrag = undefined;
+      delete splitDivider.dataset.dragging;
+      this.savePrefs();
+    };
+    const onDividerPointerMove = (event: PointerEvent) => {
+      if (event.pointerId !== this.splitDrag?.pointerId) return;
+      const host = terminalHost.getBoundingClientRect();
+      const column = this.splitAxis() === "column";
+      const extent = (column ? host.height : host.width) - SPLIT_DIVIDER_PX;
+      if (!(extent > 0)) return;
+      const firstPx = (column ? event.clientY - host.top : event.clientX - host.left) - this.splitDrag.grabPx;
+      this.setSplitPct((firstPx / extent) * 100, false);
+    };
+    const onDividerKeyDown = (event: KeyboardEvent) => {
+      const { min, max, pct } = this.splitRatio();
+      const column = this.splitAxis() === "column";
+      const next = event.key === (column ? "ArrowUp" : "ArrowLeft") ? pct - SPLIT_KEY_STEP_PCT
+        : event.key === (column ? "ArrowDown" : "ArrowRight") ? pct + SPLIT_KEY_STEP_PCT
+          : event.key === "Home" ? min
+            : event.key === "End" ? max
+              : undefined;
+      if (next === undefined) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.setSplitPct(next, true);
+    };
+    const onDividerDoubleClick = () => this.setSplitPct(QUICK_SHELL_DEFAULT_SPLIT_PCT, true);
+    // The slot that takes the focus becomes the active one, as in workspaces.
+    // A pointer press alone does not, so scrolling a sibling keeps dictation on.
+    const onSlotFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      const entry = this.visibleEntries().find((candidate) => candidate.paneHost.contains(target));
+      if (entry) this.designate(entry.id);
+    };
+    splitDivider.addEventListener("pointerdown", onDividerPointerDown);
+    splitDivider.addEventListener("pointermove", onDividerPointerMove);
+    splitDivider.addEventListener("pointerup", finishSplitDrag);
+    splitDivider.addEventListener("pointercancel", finishSplitDrag);
+    splitDivider.addEventListener("keydown", onDividerKeyDown);
+    splitDivider.addEventListener("dblclick", onDividerDoubleClick);
+    terminalHost.addEventListener("focusin", onSlotFocusIn);
+
     const unsubAgentPrefs = subscribeAgentPreferences((next) => {
       this.agentPrefs = next;
       if (this.disposed) return;
@@ -1351,6 +1486,13 @@ export class QuickShellDrawer {
       () => resizeHandle.removeEventListener("pointerup", finishDrag),
       () => resizeHandle.removeEventListener("pointercancel", finishDrag),
       () => resizeHandle.removeEventListener("keydown", onHandleKeyDown),
+      () => splitDivider.removeEventListener("pointerdown", onDividerPointerDown),
+      () => splitDivider.removeEventListener("pointermove", onDividerPointerMove),
+      () => splitDivider.removeEventListener("pointerup", finishSplitDrag),
+      () => splitDivider.removeEventListener("pointercancel", finishSplitDrag),
+      () => splitDivider.removeEventListener("keydown", onDividerKeyDown),
+      () => splitDivider.removeEventListener("dblclick", onDividerDoubleClick),
+      () => terminalHost.removeEventListener("focusin", onSlotFocusIn),
     );
   }
 
@@ -1683,7 +1825,7 @@ export class QuickShellDrawer {
     if (matchingEntry) {
       capturedEntryId = matchingEntry.id;
       if (matchingEntry.instance && !matchingEntry.instance.controller.state().disposed) {
-        this.activeId = matchingEntry.id;
+        this.activate(matchingEntry.id);
         this.claimUnscopedEntriesForCurrentScope();
         this.emptyPanel.hidden = true;
         this.applyActiveEntryPresentation(false);
@@ -1704,10 +1846,12 @@ export class QuickShellDrawer {
     }
     const currentDraft = ready.paneHost.querySelector<HTMLTextAreaElement>(".attachment-page__composer-textarea")?.value ?? "";
     if (currentDraft.trim() !== "") return "failed";
-    this.activeId = ready.id;
-    this.applyActiveEntryPresentation(false);
-    this.renderTabs();
-    const staged = ready.instance.controller.stageComposerText(command, { focus: true });
+    const stillFocusedHere = this.openState && this.entries.includes(ready) && this.activeId === ready.id;
+    if (stillFocusedHere) {
+      this.applyActiveEntryPresentation(false);
+      this.renderTabs();
+    }
+    const staged = ready.instance.controller.stageComposerText(command, { focus: stillFocusedHere });
     return staged === "staged_durable" || staged === "staged_ephemeral" ? "staged" : "failed";
   }
 
@@ -1913,6 +2057,196 @@ export class QuickShellDrawer {
     return this.entries[0];
   }
 
+  private isAttached(entry: QuickShellEntry): boolean {
+    return Boolean(entry.instance && !entry.instance.controller.state().disposed);
+  }
+
+  private splitAxis(): QuickShellSplitAxis {
+    return isVerticalEdgeDock(this.activeDock) ? "row" : "column";
+  }
+
+  private splitShown(): boolean {
+    return Boolean(this.split && this.splitFits && !this.phoneFullScreen);
+  }
+
+  /** The shells on screen while the drawer is open, in slot order. */
+  private visibleEntries(): QuickShellEntry[] {
+    const active = this.activeEntry();
+    if (!active) return [];
+    if (!this.split || !this.splitShown()) return [active];
+    const pair = this.split.map((id) => this.entries.find((entry) => entry.id === id));
+    return pair[0] && pair[1] ? [pair[0], pair[1]] : [active];
+  }
+
+  /**
+   * Makes a shell the active one. While split, a shell that is not in the pair
+   * takes the active slot, whichever way it was opened.
+   */
+  private activate(id: string): void {
+    if (this.split && !this.split.includes(id)) {
+      const [first, second] = this.split;
+      const starting = this.entries.find((entry) => entry.id === id && entry.provisional);
+      if (starting) starting.replacedId = this.activeId;
+      this.split = this.activeId === first ? [id, second] : [first, id];
+    }
+    this.activeId = id;
+  }
+
+  private replaceInSplit(id: string, by: string): void {
+    if (this.split) this.split = [this.split[0] === id ? by : this.split[0], this.split[1] === id ? by : this.split[1]];
+  }
+
+  /** Ends the split when a member is gone. The other member keeps the screen. */
+  private normalizeSplit(): void {
+    if (!this.split) return;
+    const [first, second] = this.split;
+    const listed = (id: string | undefined): id is string => id !== undefined && this.entries.some((entry) => entry.id === id);
+    if (first !== second && listed(first) && listed(second) && (this.activeId === first || this.activeId === second)) return;
+    this.split = undefined;
+    if (listed(this.activeId)) return;
+    const survivor = [first, second].find(listed);
+    if (!survivor) return;
+    this.closeKeepBar();
+    this.activeId = survivor;
+    this.setActiveHintForScope(survivor);
+  }
+
+  /**
+   * Moves the designation to the slot that has the focus. Never moves the focus
+   * itself: the dictation bar calls this before it places its own.
+   */
+  private designate(id: string): void {
+    if (this.activeId === id || !this.splitShown() || !this.split?.includes(id)) return;
+    this.closeKeepBar();
+    this.activeId = id;
+    if (!this.activeEntry()?.provisional) this.setActiveHintForScope(id);
+    this.syncSplitLayout();
+    this.cancelSiblingDictation();
+    this.renderTabs();
+    this.syncControls();
+    this.emitState();
+  }
+
+  private cancelSiblingDictation(): void {
+    const active = this.activeEntry();
+    for (const entry of this.visibleEntries()) {
+      if (entry !== active) entry.instance?.controller.cancelDictation();
+    }
+  }
+
+  private toggleSplit(): void {
+    const active = this.activeEntry();
+    if (!active) return;
+    if (this.split) {
+      this.split = undefined;
+    } else {
+      // An attached shell shows at once. A paused one offers Attach instead of
+      // taking its session over from another tab or device.
+      const from = this.entries.indexOf(active);
+      const others = [...this.entries.slice(from + 1), ...this.entries.slice(0, from)].filter((entry) => !entry.provisional);
+      const partner = others.find((entry) => this.isAttached(entry)) ?? others[0];
+      if (active.provisional || !partner || !this.splitFits) return;
+      this.split = [active.id, partner.id];
+      this.activeId = partner.id;
+      if (this.isAttached(partner)) this.previewedIds.delete(partner.id);
+      else this.previewedIds.add(partner.id);
+      this.setActiveHintForScope(partner.id);
+      this.ensureUnattachedPaneState(partner);
+    }
+    this.closeKeepBar();
+    this.applyActiveEntryPresentation(this.shouldAutoFocusTerminal());
+    this.renderTabs();
+    this.syncControls();
+    this.emitState();
+  }
+
+  private swapSplit(): void {
+    if (!this.split || !this.splitShown()) return;
+    this.split = [this.split[1], this.split[0]];
+    this.syncSplitLayout();
+  }
+
+  /** The first slot's share, held where both slots keep their minimum size. */
+  private splitRatio(): Readonly<{ min: number; max: number; pct: number; host: DOMRect; extent: number }> {
+    const host = this.terminalHost.getBoundingClientRect();
+    const column = this.splitAxis() === "column";
+    const extent = Math.max(0, (column ? host.height : host.width) - SPLIT_DIVIDER_PX);
+    const minSlot = column ? SPLIT_MIN_SLOT_HEIGHT_PX : SPLIT_MIN_SLOT_WIDTH_PX;
+    const floor = extent > 0 ? (minSlot / extent) * 100 : QUICK_SHELL_MIN_SPLIT_PCT;
+    const min = Math.min(QUICK_SHELL_DEFAULT_SPLIT_PCT, Math.max(QUICK_SHELL_MIN_SPLIT_PCT, Math.ceil(floor * 10) / 10));
+    const max = 100 - min;
+    const pct = Math.max(min, Math.min(max, this.prefs.splitPct ?? QUICK_SHELL_DEFAULT_SPLIT_PCT));
+    return { min, max, pct, host, extent };
+  }
+
+  private setSplitPct(raw: number, persist: boolean): void {
+    const { min, max } = this.splitRatio();
+    this.prefs = withQuickShellSplit(this.prefs, Math.max(min, Math.min(max, raw)));
+    this.applySplitRatio();
+    if (persist) this.savePrefs();
+  }
+
+  private applySplitRatio(): void {
+    const { min, max, pct, host, extent } = this.splitRatio();
+    if (!(extent > 0)) return;
+    const column = this.splitAxis() === "column";
+    this.terminalHost.style.setProperty("--qs-split", String(pct));
+    this.splitDivider.setAttribute("aria-orientation", column ? "horizontal" : "vertical");
+    this.splitDivider.setAttribute("aria-valuemin", String(Math.round(min)));
+    this.splitDivider.setAttribute("aria-valuemax", String(Math.round(max)));
+    this.splitDivider.setAttribute("aria-valuenow", String(Math.round(pct)));
+    // Limits the slot's View popover, which its edge would cut off otherwise.
+    this.visibleEntries().forEach((entry, slot) => {
+      const height = column ? (extent * (slot === 0 ? pct : 100 - pct)) / 100 : host.height;
+      entry.paneHost.style.setProperty("--qs-pane-h", `${Math.floor(height)}px`);
+    });
+  }
+
+  /** Writes the split to the DOM. Panes never move in it: slots are CSS order. */
+  private syncSplitLayout(): void {
+    const visible = this.visibleEntries();
+    const shown = visible.length === 2;
+    if (shown) this.element.dataset.split = this.splitAxis();
+    else delete this.element.dataset.split;
+    this.splitDivider.hidden = !shown;
+    this.splitSwapBtn.hidden = !shown;
+    for (const entry of this.entries) {
+      const slot = shown ? visible.indexOf(entry) : -1;
+      if (slot >= 0) {
+        entry.paneHost.dataset.slot = String(slot);
+        entry.paneHost.toggleAttribute("data-slot-active", entry.id === this.activeId);
+      } else {
+        delete entry.paneHost.dataset.slot;
+        entry.paneHost.removeAttribute("data-slot-active");
+        entry.paneHost.style.removeProperty("--qs-pane-h");
+      }
+    }
+    if (!shown) return;
+    this.splitDivider.setAttribute("aria-controls", visible[0]!.paneHost.id);
+    this.applySplitRatio();
+  }
+
+  /** Falls back to the active shell when a slot would get too small, and back. */
+  private updateSplitFit(): void {
+    if (!this.openState || this.phoneFullScreen) return;
+    const host = this.terminalHost.getBoundingClientRect();
+    const column = this.splitAxis() === "column";
+    const extent = column ? host.height : host.width;
+    if (!(extent > 0)) return;
+    const need = 2 * (column ? SPLIT_MIN_SLOT_HEIGHT_PX : SPLIT_MIN_SLOT_WIDTH_PX) + SPLIT_DIVIDER_PX;
+    const fits = extent >= need + (this.splitFits ? 0 : SPLIT_HYSTERESIS_PX);
+    if (fits === this.splitFits) {
+      this.syncSplitLayout();
+      return;
+    }
+    this.splitFits = fits;
+    if (this.split) {
+      this.applyActiveEntryPresentation(false);
+      this.renderTabs();
+    }
+    this.syncControls();
+  }
+
   private entryNumber(id: string): number {
     const idx = this.entries.findIndex((e) => e.id === id);
     return idx >= 0 ? idx + 1 : 1;
@@ -2077,6 +2411,8 @@ export class QuickShellDrawer {
   }
 
   private setActiveHintForScope(draftScope: string | undefined, scopeKey = this.currentScopeKey()): void {
+    // The page attaches the remembered shell when it opens the drawer next.
+    if (draftScope && this.previewedIds.has(draftScope)) return;
     if (draftScope) {
       this.hintActiveByScope.delete(scopeKey);
       this.hintActiveByScope.set(scopeKey, draftScope);
@@ -2190,6 +2526,8 @@ export class QuickShellDrawer {
     if (prevScope) {
       this.openByScope.set(prevScope, this.openState);
       if (this.activeId) this.activeIdByScope.set(prevScope, this.activeId);
+      if (this.split) this.splitByScope.set(prevScope, this.split);
+      else this.splitByScope.delete(prevScope);
     }
 
     // Park live entries from the departing scope BEFORE hiding surface so
@@ -2224,6 +2562,7 @@ export class QuickShellDrawer {
 
     this.entries = [];
     this.activeId = undefined;
+    this.split = undefined;
     this.lastScrolledActiveId = undefined;
     this.emptyPanel.hidden = true;
     this.hideSurface();
@@ -2248,21 +2587,19 @@ export class QuickShellDrawer {
 
     const rememberedActive = nextScope ? this.activeIdByScope.get(nextScope) : undefined;
     const preferredHint = this.getActiveHintForScope();
-    if (rememberedActive && this.entries.some((e) => e.id === rememberedActive)) {
-      this.activeId = rememberedActive;
-    } else if (preferredHint && this.entries.some((e) => e.id === preferredHint)) {
-      this.activeId = preferredHint;
-    } else {
-      this.activeId = this.entries[0]?.id;
+    this.activeId = rememberedActive;
+    // Ends at once if a member has gone since, or its launch never finished. The
+    // other member then comes before the shells below.
+    this.split = nextScope ? this.splitByScope.get(nextScope) : undefined;
+    this.normalizeSplit();
+    if (!this.entries.some((e) => e.id === this.activeId)) {
+      this.activeId = this.entries.find((e) => e.id === preferredHint)?.id ?? this.entries[0]?.id;
     }
 
     const shouldReopen = Boolean(nextScope && this.openByScope.get(nextScope) === true && this.entries.length > 0);
     if (shouldReopen) {
       this.showSurface();
-      const active = this.activeEntry();
-      if (active && !active.instance && !active.provisional) {
-        this.ensureUnattachedPaneState(active);
-      }
+      for (const shown of this.visibleEntries()) this.ensureUnattachedPaneState(shown);
       this.applyActiveEntryPresentation(false);
     }
 
@@ -2286,6 +2623,11 @@ export class QuickShellDrawer {
     if (this.activeIdByScope.has(fromScope)) {
       this.activeIdByScope.set(toScope, this.activeIdByScope.get(fromScope)!);
       this.activeIdByScope.delete(fromScope);
+    }
+    const pair = this.splitByScope.get(fromScope);
+    if (pair) {
+      this.splitByScope.set(toScope, pair);
+      this.splitByScope.delete(fromScope);
     }
     const oldHint = this.hintActiveByScope.get(fromScope);
     if (oldHint) {
@@ -2567,6 +2909,12 @@ export class QuickShellDrawer {
       }
     }
 
+    if (!hasFault && !opts.fromCache) {
+      for (const id of Array.from(this.previewedIds)) {
+        if (!allLiveByScope.has(id)) this.previewedIds.delete(id);
+      }
+    }
+
     for (const shell of currentByScope.values()) {
       if (seenScopes.has(shell.draftScope) || this.isTombstoned(shell.draftScope)) continue;
       const entry = this.createEntryShell({
@@ -2587,6 +2935,8 @@ export class QuickShellDrawer {
     nextEntries.sort(compareEntries);
     this.entries = nextEntries;
 
+    // Before the remembered tab below: the other half of a split comes first.
+    this.normalizeSplit();
     if (this.activeId && !this.entries.some((e) => e.id === this.activeId)) {
       this.activeId = undefined;
       this.closeKeepBar();
@@ -2620,10 +2970,7 @@ export class QuickShellDrawer {
       this.renderTabs();
       this.renderRealmMenu();
       if (this.openState && this.entries.length > 0) {
-        const active = this.activeEntry();
-        if (active && !active.instance && !active.provisional) {
-          this.ensureUnattachedPaneState(active);
-        }
+        for (const shown of this.visibleEntries()) this.ensureUnattachedPaneState(shown);
         this.applyActiveEntryPresentation(false);
       }
       this.syncControls();
@@ -2693,7 +3040,7 @@ export class QuickShellDrawer {
     tabLineageEl.className = "persea-quick-shell__tab-lineage";
     tabLineageEl.tabIndex = -1;
     tabLineageEl.hidden = true;
-    tabLineageEl.textContent = "\u21b3";
+    tabLineageEl.append(spawnIcon("persea-quick-shell__tab-icon", doc));
     tabLineageEl.setAttribute("aria-label", "View agent lineage");
     tabLineageEl.title = "View agent lineage";
 
@@ -2701,7 +3048,7 @@ export class QuickShellDrawer {
     tabScrapEl.type = "button";
     tabScrapEl.className = "persea-quick-shell__tab-scrap";
     tabScrapEl.tabIndex = -1;
-    tabScrapEl.textContent = "\u00d7";
+    tabScrapEl.append(closeIcon("persea-quick-shell__tab-icon", doc));
     tabScrapEl.dataset.shellId = opts.id;
 
     const entry: QuickShellEntry = {
@@ -2798,12 +3145,14 @@ export class QuickShellDrawer {
       this.openByScope.set(this.workspaceScope, true);
     }
 
-    // Fast path: active shell is already attached in this tab.
+    // Fast path: a shell on screen is already attached in this tab, or the active
+    // one waits for its Attach button.
     const current = this.activeEntry();
-    if (current && current.instance && !current.instance.controller.state().disposed) {
+    if (current && (this.previewedIds.has(current.id) || this.visibleEntries().some((shown) => this.isAttached(shown)))) {
       this.activeId = current.id;
       this.claimUnscopedEntriesForCurrentScope();
       this.emptyPanel.hidden = true;
+      for (const shown of this.visibleEntries()) this.ensureUnattachedPaneState(shown);
       this.applyActiveEntryPresentation(allowFocus);
       this.renderTabs();
       this.syncControls();
@@ -2861,7 +3210,12 @@ export class QuickShellDrawer {
     if (targetEntry && !targetEntry.provisional) {
       this.emptyPanel.hidden = true;
       const freshRecord = listed.shells.find((s) => s.draftScope === targetEntry.id);
-      if (freshRecord) {
+      if (this.previewedIds.has(targetEntry.id)) {
+        for (const shown of this.visibleEntries()) this.ensureUnattachedPaneState(shown);
+        this.applyActiveEntryPresentation(false);
+        this.renderTabs();
+        this.syncControls();
+      } else if (freshRecord) {
         await this.attachEntryWithRecord(targetEntry, freshRecord, allowFocus, abort.signal);
       } else {
         targetEntry.state = "unreachable";
@@ -2920,13 +3274,13 @@ export class QuickShellDrawer {
 
   suspend(): void {
     if (this.disposed) return;
-    const active = this.activeEntry();
+    const visible = this.visibleEntries();
     for (const entry of this.entries) {
       if (!entry.instance) continue;
-      if (active && entry.id === active.id) {
+      if (visible.includes(entry)) {
         entry.instance.controller.suspend();
       } else {
-        // After page hide, keep at most the active tab suspended; other tabs
+        // After page hide, keep only the shells on screen suspended; other tabs
         // return to dormant and reattach lazily when selected.
         entry.instance.controller.dispose("page_hidden");
         entry.instance = undefined;
@@ -2951,9 +3305,10 @@ export class QuickShellDrawer {
 
   resume(skipSourceRemint: boolean): void {
     if (this.disposed) return;
-    const active = this.activeEntry();
-    if (active?.instance && active.instance.controller.isSuspended()) {
-      active.instance.controller.resume({ quiet: true, skipSourceRemint });
+    for (const entry of this.visibleEntries()) {
+      if (entry.instance?.controller.isSuspended()) {
+        entry.instance.controller.resume({ quiet: true, skipSourceRemint });
+      }
     }
     this.scheduleDiscoveryRefresh(150);
   }
@@ -3069,6 +3424,8 @@ export class QuickShellDrawer {
     this.parkedAtByScope.clear();
     this.openByScope.clear();
     this.activeIdByScope.clear();
+    this.splitByScope.clear();
+    this.split = undefined;
     this.otherScopeShells = [];
     this.entries = [];
     this.activeId = undefined;
@@ -3110,7 +3467,9 @@ export class QuickShellDrawer {
         ? QUICK_SHELL_DEFAULT_COLS
         : undefined;
     const fallback = Object.freeze({ columns: targetCols ?? QUICK_SHELL_DEFAULT_COLS, rows: 36 });
-    const hostRect = this.terminalHost.getBoundingClientRect();
+    // While split the new shell opens in the active slot, not the whole drawer.
+    const slot = this.splitShown() ? this.activeEntry()?.paneHost : undefined;
+    const hostRect = (slot ?? this.terminalHost).getBoundingClientRect();
     const surfaceRect = this.surface.getBoundingClientRect();
     const availW = hostRect.width > 120 ? hostRect.width : surfaceRect.width;
     const availH = hostRect.height > 80 ? hostRect.height : Math.max(0, surfaceRect.height - 40);
@@ -3132,7 +3491,7 @@ export class QuickShellDrawer {
     const cell = measureTerminalCell(fontSize, fontChoice);
     const cellW = cell.width;
     const cellH = cell.height;
-    const folded = !this.isCoarsePointer() && (surfaceRect.width >= 760 || (this.shortState && surfaceRect.width >= 560));
+    const folded = !slot && !this.isCoarsePointer() && (surfaceRect.width >= 760 || (this.shortState && surfaceRect.width >= 560));
     const innerToolbarH = folded ? 0 : 32;
     const rawCols = Math.floor((availW - 24) / cellW);
     const rawRows = Math.floor((availH - innerToolbarH - 12) / cellH);
@@ -3237,7 +3596,7 @@ export class QuickShellDrawer {
       state: "starting",
     });
     this.entries.push(provisional);
-    this.activeId = provisional.id;
+    this.activate(provisional.id);
     this.renderPaneState(provisional, "Starting quick shell\u2026");
     this.applyActiveEntryPresentation(false);
     this.renderTabs();
@@ -3251,11 +3610,15 @@ export class QuickShellDrawer {
       if (idx >= 0) this.entries.splice(idx, 1);
       provisional.paneHost.remove();
       provisional.tabItemEl.remove();
+      // The shell that the launch replaced gets its slot back, if the slot is
+      // still the launch's.
+      const { replacedId } = provisional;
+      if (replacedId) this.replaceInSplit(provisional.id, replacedId);
       if (this.activeId === provisional.id) {
-        this.activeId = prevActiveId && this.entries.some((e) => e.id === prevActiveId)
-          ? prevActiveId
-          : this.entries[0]?.id;
+        this.activeId = [replacedId, prevActiveId, ...(this.split ?? [])].find((id) => id && this.entries.some((e) => e.id === id))
+          ?? this.entries[0]?.id;
       }
+      this.normalizeSplit();
     };
 
     try {
@@ -3315,6 +3678,10 @@ export class QuickShellDrawer {
           this.entries.splice(i, 1);
         }
       }
+      // The operator may have moved on to another shell in the meantime.
+      const stillActive = this.activeId === provisional.id;
+      this.replaceInSplit(provisional.id, shell.draftScope);
+      if (stillActive) this.activeId = shell.draftScope;
       provisional.id = shell.draftScope;
       provisional.provisional = false;
       provisional.targetRealm = shell.realm;
@@ -3326,8 +3693,7 @@ export class QuickShellDrawer {
       provisional.tabScrapEl.dataset.shellId = shell.draftScope;
 
       this.entries.sort(compareEntries);
-      this.activeId = provisional.id;
-      this.setActiveHintForScope(provisional.id);
+      if (stillActive) this.setActiveHintForScope(provisional.id);
       this.patchCachedServerShells((shells) => [...shells.filter((s) => s.draftScope !== shell.draftScope), shell]);
 
       this.mountControllerOnEntry(provisional, shell, allowFocus);
@@ -3431,16 +3797,18 @@ export class QuickShellDrawer {
       return;
     }
 
-    const willShowNow = this.openState && this.activeId === entry.id;
+    const visible = this.visibleEntries();
+    const willShowNow = this.openState && visible.includes(entry);
     if (willShowNow) {
       // Park outgoing panes BEFORE showing incoming paneHost, and unhide incoming
       // paneHost BEFORE Terminal.open() so xterm DomRenderer never measures width=0.
       for (const other of this.entries) {
-        if (other.id !== entry.id) {
+        if (!visible.includes(other)) {
           other.instance?.controller.setPresented(false);
           other.paneHost.hidden = true;
         }
       }
+      this.syncSplitLayout();
     }
     entry.paneHost.replaceChildren();
     entry.paneHost.hidden = !willShowNow;
@@ -3492,6 +3860,8 @@ export class QuickShellDrawer {
       ...(this.options.snippets ? { snippets: this.options.snippets } : {}),
       ...(this.options.preferences ? { preferences: this.options.preferences } : {}),
       workspaceCell: true,
+      isDesignatedPane: () => !this.splitShown() || this.activeEntry() === entry,
+      designatePane: () => this.designate(entry.id),
       speechToText: this.options.speechToText,
       ...(this.options.filePreviewUrl ? { filePreviewUrl: this.options.filePreviewUrl } : {}),
       ...(this.options.fileBrowserRealms ? { fileBrowserRealms: this.options.fileBrowserRealms } : {}),
@@ -3568,6 +3938,7 @@ export class QuickShellDrawer {
     });
 
     entry.instance = { controller };
+    this.previewedIds.delete(entry.id);
     entry.state = "live";
     this.emptyPanel.hidden = true;
     if (!willShowNow) {
@@ -3578,7 +3949,8 @@ export class QuickShellDrawer {
       if (willShowNow) controller.notePendingHumanInputDropped();
     }
     controller.connect();
-    this.applyActiveEntryPresentation(this.openState && (allowFocus || this.pendingInitialFocus));
+    // A slot that finishes attaching must not pull the focus out of its sibling.
+    this.applyActiveEntryPresentation(this.openState && this.activeEntry() === entry && (allowFocus || this.pendingInitialFocus));
     this.renderTabs();
     this.renderRealmMenu();
     this.syncControls();
@@ -3588,7 +3960,7 @@ export class QuickShellDrawer {
   private focusPreviewEntry(id: string): void {
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return;
-    if (entry.instance && !entry.instance.controller.state().disposed) {
+    if (this.isAttached(entry)) {
       void this.selectEntry(id, false);
       return;
     }
@@ -3602,10 +3974,8 @@ export class QuickShellDrawer {
     if (this.activeId !== id) {
       this.closeKeepBar();
     }
-    this.activeId = id;
-    if (!entry.provisional) {
-      this.setActiveHintForScope(id);
-    }
+    this.activate(id);
+    if (!entry.provisional) this.previewedIds.add(entry.id);
     this.emptyPanel.hidden = true;
     if (!entry.provisional) {
       this.ensureUnattachedPaneState(entry);
@@ -3659,14 +4029,15 @@ export class QuickShellDrawer {
     if (this.activeId !== id) {
       this.closeKeepBar();
     }
-    this.activeId = id;
+    this.activate(id);
+    this.previewedIds.delete(entry.id);
     if (!entry.provisional) {
       this.setActiveHintForScope(id);
     }
     this.emptyPanel.hidden = true;
 
     // Fast path: already attached in this browser tab.
-    if (entry.instance && !entry.instance.controller.state().disposed) {
+    if (this.isAttached(entry)) {
       this.applyActiveEntryPresentation(focusXterm);
       this.renderTabs();
       this.syncControls();
@@ -3800,26 +4171,30 @@ export class QuickShellDrawer {
   }
 
   private applyActiveEntryPresentation(focusActive: boolean): void {
+    this.normalizeSplit();
     const active = this.activeEntry();
+    const visible = this.visibleEntries();
     // Pass 1: park outgoing panes BEFORE setting hidden=true so saveScrollAnchor()
     // sees live nonzero layout bounds and preserves scrollback reading position.
     for (const entry of this.entries) {
-      const isActive = Boolean(active && entry.id === active.id);
-      if (!(this.openState && isActive)) {
+      const onScreen = visible.includes(entry);
+      if (!(this.openState && onScreen)) {
         entry.instance?.controller.setPresented(false);
-        entry.paneHost.hidden = !isActive;
+        entry.paneHost.hidden = !onScreen;
       }
     }
-    // Pass 2: un-hide incoming active pane BEFORE setPresented(true) so
+    // Slots get their size here, so that no pane is measured at a wrong one.
+    this.syncSplitLayout();
+    // Pass 2: un-hide incoming panes BEFORE setPresented(true) so
     // restoreScrollAnchor() and renderer refresh measure live layout bounds.
-    if (active) {
-      active.paneHost.hidden = false;
-      if (this.openState && active.instance) {
-        active.instance.controller.setPresented(true);
-      }
-      if (this.openState && focusActive && active.instance) {
-        this.focusTerminal();
-      }
+    for (const entry of visible) {
+      if (entry.paneHost.childElementCount === 0) this.ensureUnattachedPaneState(entry);
+      entry.paneHost.hidden = false;
+      if (this.openState) entry.instance?.controller.setPresented(true);
+    }
+    this.cancelSiblingDictation();
+    if (this.openState && focusActive && active?.instance) {
+      this.focusTerminal();
     }
   }
 
@@ -3830,6 +4205,7 @@ export class QuickShellDrawer {
       this.attachAbort?.abort();
       this.attachTargetId = undefined;
     }
+    this.previewedIds.delete(id);
     const [removed] = this.entries.splice(idx, 1);
     if (removed) {
       this.cancelPendingAutoSend(removed);
@@ -3850,6 +4226,7 @@ export class QuickShellDrawer {
       this.attachAbort?.abort();
       this.attachTargetId = undefined;
       this.activeId = undefined;
+      this.split = undefined;
       this.lastScrolledActiveId = undefined;
       this.setActiveHintForScope(undefined);
       if (this.workspaceScope) {
@@ -3861,9 +4238,14 @@ export class QuickShellDrawer {
       this.closeAndReset(allowFocusRestore ? undefined : false);
       return;
     }
+    // A split ends on the other shell of the pair. No third one is pulled in.
+    const sibling = this.split?.includes(id) ? this.split.find((other) => other !== id) : undefined;
+    if (sibling) this.split = undefined;
     const switched = this.activeId === id;
     if (switched) {
-      const next = this.entries[Math.min(idx, this.entries.length - 1)] ?? this.entries[0];
+      const next = this.entries.find((e) => e.id === sibling)
+        ?? this.entries[Math.min(idx, this.entries.length - 1)]
+        ?? this.entries[0];
       this.activeId = next?.id;
       if (next && !next.provisional) {
         this.setActiveHintForScope(next.id);
@@ -3878,7 +4260,9 @@ export class QuickShellDrawer {
       // render its dormant pane panel with an explicit "Attach shell" button instead.
       this.ensureUnattachedPaneState(active);
     }
-    this.applyActiveEntryPresentation(this.openState && allowFocusRestore);
+    // Typing in the shell that stays, its Composer included, goes on undisturbed.
+    const keepsFocus = !switched && Boolean(active?.paneHost.contains(this.win.document.activeElement));
+    this.applyActiveEntryPresentation(this.openState && allowFocusRestore && !keepsFocus);
     this.syncControls();
     this.emitState();
   }
@@ -4472,6 +4856,7 @@ export class QuickShellDrawer {
 
   private renderTabs(): void {
     const active = this.activeEntry();
+    const slots = this.splitShown() ? this.visibleEntries() : [];
     const showRealm = this.showRealmInLabels();
     const desiredNodes: HTMLDivElement[] = [];
     let selectedItemEl: HTMLDivElement | undefined;
@@ -4484,6 +4869,7 @@ export class QuickShellDrawer {
       entry.tabItemEl.dataset.state = entry.state;
       if (isActive) entry.tabItemEl.dataset.active = "true";
       else delete entry.tabItemEl.dataset.active;
+      entry.tabItemEl.toggleAttribute("data-visible", slots.includes(entry));
       if (this.pendingScrapId === entry.id) entry.tabItemEl.dataset.scrapTarget = "true";
       else delete entry.tabItemEl.dataset.scrapTarget;
 
@@ -4538,7 +4924,8 @@ export class QuickShellDrawer {
               : entry.state === "blocked"
                 ? " (unavailable)"
                 : "";
-        entry.tabBtnEl.setAttribute("aria-label", `Quick shell ${num}: ${label}${stateNote}`);
+        const slotNote = !isActive && slots.includes(entry) ? " (also on screen)" : "";
+        entry.tabBtnEl.setAttribute("aria-label", `Quick shell ${num}: ${label}${stateNote}${slotNote}`);
         entry.tabBtnEl.setAttribute("aria-keyshortcuts", "Delete");
         const pathTitle = entry.summary.panePath
           ? `${entry.summary.realm} \u00b7 ${entry.summary.panePath}`
@@ -4552,6 +4939,9 @@ export class QuickShellDrawer {
               : pathTitle;
       }
 
+      // Names the slot in split view, where the pane's own name tag is hidden.
+      const slotLabel = entry.provisional ? "Starting\u2026" : `${num} \u00b7 ${entry.tabLabelEl.textContent ?? ""}`;
+      entry.paneHost.style.setProperty("--qs-slot-label", JSON.stringify(slotLabel));
       entry.tabLineageEl.tabIndex = (isActive && !entry.tabLineageEl.hidden && !entry.provisional && !this.busyAction) ? 0 : -1;
       entry.tabScrapEl.dataset.shellId = entry.id;
       entry.tabScrapEl.disabled = this.busyAction || entry.provisional;
@@ -4848,7 +5238,7 @@ export class QuickShellDrawer {
 
   private focusTerminal(): void {
     const active = this.activeEntry();
-    if (!this.openState || !active?.instance) return;
+    if (!this.openState || !active?.instance || active.instance.controller.composerKeepsFocus()) return;
     const textarea = active.paneHost.querySelector<HTMLElement>(".xterm-helper-textarea");
     if (textarea) { textarea.focus({ preventScroll: true }); return; }
     const host = active.paneHost.querySelector<HTMLElement>(".persea-unified-xterm");
@@ -4908,19 +5298,17 @@ export class QuickShellDrawer {
       this.surface.style.removeProperty("--qs-surface-w");
     }
     if (hostRect.height > 0) {
-      const bodyMaxH = Math.max(120, Math.round(hostRect.height - 10));
-      const unfoldedMaxH = Math.max(120, Math.round(hostRect.height - 44));
-      this.surface.style.setProperty("--qs-body-h", `${bodyMaxH}px`);
-      this.surface.style.setProperty("--qs-body-h-unfolded", `${unfoldedMaxH}px`);
+      this.surface.style.setProperty("--qs-body-h", `${Math.round(hostRect.height - 10)}px`);
+      this.surface.style.setProperty("--qs-pane-h", `${Math.floor(hostRect.height)}px`);
     } else {
       this.surface.style.removeProperty("--qs-body-h");
-      this.surface.style.removeProperty("--qs-body-h-unfolded");
+      this.surface.style.removeProperty("--qs-pane-h");
     }
     if (slotRect.width > 0 && surfaceRect.width > 0 && hostRect.top >= surfaceRect.top) {
       const rightPx = Math.max(0, Math.round(surfaceRect.right - slotRect.right));
       const widthPx = Math.round(slotRect.width);
       const topPx = Math.round(slotRect.top - hostRect.top);
-      const heightPx = Math.max(26, Math.round(slotRect.height));
+      const heightPx = Math.max(28, Math.round(slotRect.height));
       this.surface.style.setProperty("--qs-slot-right", `${rightPx}px`);
       this.surface.style.setProperty("--qs-slot-width", `${widthPx}px`);
       this.surface.style.setProperty("--qs-slot-top", `${topPx}px`);
@@ -4969,6 +5357,7 @@ export class QuickShellDrawer {
       this.element.hidden = false;
     }
     this.updateShortState();
+    this.updateSplitFit();
     this.syncPaneToolsSlotGeometry();
     this.syncSurfaceResizeObserver(true);
     if (!wasOpen) {
@@ -5066,7 +5455,10 @@ export class QuickShellDrawer {
       }
     }
     this.layoutBtn.replaceChildren(createDockIcon(this.win.document, dock));
+    const splitIcon = vertical ? splitRightIcon : splitBelowIcon;
+    this.splitBtn.replaceChildren(splitIcon("persea-tool__icon", this.win.document));
     this.updateShortState();
+    this.updateSplitFit();
     this.syncPaneToolsSlotGeometry();
   }
 
@@ -5094,6 +5486,16 @@ export class QuickShellDrawer {
       this.keepBtn.title = "Promote active quick shell to a permanent tmux session";
     }
     this.keepBtn.setAttribute("aria-controls", this.keepBar.id);
+
+    this.splitBtn.setAttribute("aria-pressed", String(this.splitShown()));
+    this.splitBtn.disabled = !this.splitFits || (!this.split && (!hasShell || this.liveEntryCount() < 2));
+    this.splitBtn.title = this.splitShown()
+      ? "Show one quick shell (both keep running)"
+      : this.liveEntryCount() < 2
+        ? "Split view needs two quick shells"
+        : !this.splitFits
+          ? `Not enough room for two quick shells \u2014 make the drawer ${this.splitAxis() === "column" ? "taller" : "wider"}`
+          : "Show two quick shells";
 
     this.newBtn.disabled = this.busyAction || this.targets.length === 0 || defaultAtCap;
     if (defaultTarget) {
@@ -5178,12 +5580,12 @@ export class QuickShellDrawer {
       // Merge layout edits into the latest stored preferences so Dashboard
       // Settings updates (birthSize / customColumns) are never clobbered.
       const latest = this.readPrefs();
-      const merged: QuickShellPrefs = Object.freeze({
+      const merged = withQuickShellSplit({
         ...latest,
         dock: this.prefs.dock,
         bottomPct: this.prefs.bottomPct,
         rightPct: this.prefs.rightPct,
-      });
+      }, this.prefs.splitPct);
       this.prefs = merged;
       safeLocalStorage(this.win)?.setItem(QUICK_SHELL_PREFS_KEY, JSON.stringify(merged));
     } catch { /* degraded storage keeps in-memory prefs */ }

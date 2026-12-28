@@ -38,6 +38,9 @@ const ATTACH_PATH = "M20 11.2l-8.2 8.2a4.5 4.5 0 0 1-6.4-6.4l8.8-8.8a3 3 0 0 1 4
 const HIDE_KEYBOARD_PATH = "M4 6h16a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 20 15H4a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 4 6z M7 9.5h.01 M10.5 9.5h.01 M14 9.5h.01 M17 9.5h.01 M9 18.5l3 3 3-3";
 const SEARCH_PATH = "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M16 16l4 4";
 const SLIDERS_PATH = "M4 7h4 M12 7h8 M10 5v4 M4 17h10 M18 17h2 M16 15v4 M4 12h8 M16 12h4 M14 10v4";
+const PLUS_PATH = "M12 5v14 M5 12h14";
+const SWAP_PATH = "M5 8.5h13 M14.5 5L18 8.5 14.5 12 M19 15.5H6 M9.5 12L6 15.5 9.5 19";
+const MINIMIZE_PATH = "M3 11h8";
 const INFO_CIRCLE_PATH = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z M12 11v5 M12 8h.01";
 
 function createStrokeIcon(
@@ -223,6 +226,23 @@ export function searchIcon(className?: string, doc: Document = document): SVGSVG
 
 export function slidersIcon(className?: string, doc: Document = document): SVGSVGElement {
   return createStrokeIcon(SLIDERS_PATH, "persea-ui-icon persea-ui-icon--sliders", className, doc);
+}
+
+export function plusIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(PLUS_PATH, "persea-ui-icon persea-ui-icon--plus", className, doc);
+}
+
+export function swapIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(SWAP_PATH, "persea-ui-icon persea-ui-icon--swap", className, doc);
+}
+
+/** A bar on the baseline, drawn on the 14px grid so its edges fall on whole pixels. */
+export function minimizeIcon(className?: string, doc: Document = document): SVGSVGElement {
+  const svg = createStrokeIcon(MINIMIZE_PATH, "persea-ui-icon persea-ui-icon--minimize", className, doc);
+  svg.setAttribute("viewBox", "0 0 14 14");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "butt");
+  return svg;
 }
 
 export function infoCircleIcon(className?: string, doc: Document = document): SVGSVGElement {

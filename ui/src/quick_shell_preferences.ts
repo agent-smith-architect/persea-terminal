@@ -11,6 +11,9 @@ export const QUICK_SHELL_DEFAULT_BOTTOM_PCT = 42;
 export const QUICK_SHELL_MIN_RIGHT_PCT = 30;
 export const QUICK_SHELL_MAX_RIGHT_PCT = 80;
 export const QUICK_SHELL_DEFAULT_RIGHT_PCT = 52;
+export const QUICK_SHELL_MIN_SPLIT_PCT = 20;
+export const QUICK_SHELL_MAX_SPLIT_PCT = 80;
+export const QUICK_SHELL_DEFAULT_SPLIT_PCT = 50;
 
 export const QUICK_SHELL_PREFS_KEY = "persea-quick-shell-prefs-v1";
 export const QUICK_SHELL_DEFAULT_COLS = 110;
@@ -35,6 +38,8 @@ export type QuickShellPrefs = Readonly<{
   rightPct: number;
   birthSize: QuickShellBirthSize;
   customColumns?: number;
+  /** Share of the first split slot. Absent means an even split. */
+  splitPct?: number;
 }>;
 
 export function isQuickShellDock(value: unknown): value is QuickShellDock {
@@ -73,6 +78,19 @@ export function clampQuickShellSize(dock: QuickShellDock, raw: number): number {
   return Math.round(Math.min(max, Math.max(min, raw)));
 }
 
+/** Keeps one decimal, so a divider drag follows the pointer on wide drawers. */
+export function clampQuickShellSplit(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return QUICK_SHELL_DEFAULT_SPLIT_PCT;
+  return Math.round(Math.min(QUICK_SHELL_MAX_SPLIT_PCT, Math.max(QUICK_SHELL_MIN_SPLIT_PCT, raw)) * 10) / 10;
+}
+
+/** Replaces the split share and leaves the field out when the split is even. */
+export function withQuickShellSplit(prefs: QuickShellPrefs, raw: unknown): QuickShellPrefs {
+  const { splitPct: _previous, ...rest } = prefs;
+  const splitPct = clampQuickShellSplit(raw);
+  return Object.freeze(splitPct === QUICK_SHELL_DEFAULT_SPLIT_PCT ? rest : { ...rest, splitPct });
+}
+
 export function parseQuickShellPrefs(raw: string | null | undefined): QuickShellPrefs {
   const defaults: QuickShellPrefs = Object.freeze({
     dock: "bottom",
@@ -98,10 +116,11 @@ export function parseQuickShellPrefs(raw: string | null | undefined): QuickShell
       : hasCustomCols
         ? clampQuickShellCols(parsed.customColumns)
         : undefined;
-    return Object.freeze(
+    return withQuickShellSplit(
       customColumns !== undefined
         ? { dock, bottomPct, rightPct, birthSize, customColumns }
         : { dock, bottomPct, rightPct, birthSize },
+      parsed.splitPct,
     );
   } catch {
     return defaults;

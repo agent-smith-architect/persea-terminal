@@ -1328,6 +1328,13 @@ export class Composer {
     return !!this.dictation?.busy || this.options.dock.contains(active) || this.historyPopover.contains(active);
   }
 
+  /** Like blocksTerminalFocus, and moves the focus to a running dictation. */
+  keepsFocus(): boolean {
+    if (!this.blocksTerminalFocus()) return false;
+    if (!this.options.dock.contains(document.activeElement)) this.dictation?.focusControls();
+    return true;
+  }
+
   syncDictationControl(reconnecting: boolean): void {
     this.dictation?.syncAvailability(reconnecting);
   }

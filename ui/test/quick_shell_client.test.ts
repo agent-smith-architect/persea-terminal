@@ -15,7 +15,7 @@ import {
 } from "../src/quick_shell_client";
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
-import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs, stagedPastAgentToast, suggestSessionName } from "../src/quick_shell_drawer";
+import { clampQuickShellCols, clampQuickShellSize, clampQuickShellSplit, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs, resetQuickShellLayout, stagedPastAgentToast, suggestSessionName, withQuickShellSplit } from "../src/quick_shell_drawer";
 import { computeHorizontalGridLayout, computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -194,6 +194,24 @@ equal(clampQuickShellCols(300), 240, "custom cols clamped to max 240");
 equal(clampQuickShellCols(undefined), 110, "missing custom cols defaults to 110");
 equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50,"birthSize":"huge"}'), { dock: "bottom", bottomPct: 50, rightPct: 50, birthSize: "auto" }, "unknown dock & birthSize fall back cleanly");
 equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "malformed prefs fall back");
+
+// Split view: the first slot's share, stored only when the slots differ.
+const splitPrefs = (splitPct: string) => parseQuickShellPrefs(`{"dock":"right","bottomPct":42,"rightPct":52,"splitPct":${splitPct}}`);
+equal(splitPrefs("61.5"), { dock: "right", bottomPct: 42, rightPct: 52, birthSize: "auto", splitPct: 61.5 }, "stored split share");
+equal(splitPrefs("3").splitPct, 20, "split share clamped to min");
+equal(splitPrefs("99").splitPct, 80, "split share clamped to max");
+equal("splitPct" in splitPrefs("50"), false, "equal slots need no field");
+for (const bad of ['"60"', "null", "{}", "1e999"]) equal("splitPct" in splitPrefs(bad), false, `split share ${bad} falls back to equal slots`);
+equal(clampQuickShellSplit(33.333), 33.3, "split share keeps one decimal");
+equal(clampQuickShellSplit(Number.NaN), 50, "a split share that is no number is 50");
+const wideSplit = withQuickShellSplit(splitPrefs("50"), 70);
+equal(wideSplit, { dock: "right", bottomPct: 42, rightPct: 52, birthSize: "auto", splitPct: 70 }, "split share set");
+equal(parseQuickShellPrefs(JSON.stringify(wideSplit)), wideSplit, "split share survives storage");
+equal(withQuickShellSplit(wideSplit, 50), { dock: "right", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "equal slots drop the field");
+const stored = new Map([["persea-quick-shell-prefs-v1", JSON.stringify(wideSplit)]]);
+const splitWindow = { localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); } } } as unknown as Window;
+resetQuickShellLayout(splitWindow);
+equal(JSON.parse(stored.get("persea-quick-shell-prefs-v1")!), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "a layout reset gives equal slots");
 
 // Short-viewport normal-buffer live tail computation (prevents cursor scroll jump).
 // 1. Full-height viewport: grid fits in viewport -> always returns maximumTop unchanged.

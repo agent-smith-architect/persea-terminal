@@ -3710,11 +3710,14 @@ async function main() {
       const themeColors = await page.evaluate(() => {
         const surface = document.querySelector(".persea-quick-shell__surface");
         const darkBg = surface ? getComputedStyle(surface).backgroundColor : "";
-        const prev = document.body.dataset.wsTheme;
+        const { wsTheme, perseaTheme } = document.body.dataset;
         document.body.dataset.wsTheme = "rose-pine-dawn";
+        document.body.dataset.perseaTheme = "rose-pine-dawn";
         const lightBg = surface ? getComputedStyle(surface).backgroundColor : "";
-        if (prev === undefined) delete document.body.dataset.wsTheme;
-        else document.body.dataset.wsTheme = prev;
+        if (wsTheme === undefined) delete document.body.dataset.wsTheme;
+        else document.body.dataset.wsTheme = wsTheme;
+        if (perseaTheme === undefined) delete document.body.dataset.perseaTheme;
+        else document.body.dataset.perseaTheme = perseaTheme;
         return { darkBg, lightBg };
       });
       assert.notEqual(themeColors.lightBg, themeColors.darkBg, `rose-pine-dawn must change Quick Shell surface color (${JSON.stringify(themeColors)})`);
@@ -4187,15 +4190,19 @@ async function main() {
             if (w && prevWord !== undefined) w.textContent = prevWord;
           }
           // Check rose-pine-dawn WCAG AA contrast of --qs-ephem-accent and --qs-muted vs --qs-chrome.
-          const prevTheme = document.body.dataset.wsTheme;
+          const { wsTheme, perseaTheme } = document.body.dataset;
           document.body.dataset.wsTheme = "rose-pine-dawn";
+          document.body.dataset.perseaTheme = "rose-pine-dawn";
           const qs = document.querySelector(".persea-quick-shell");
-          const cs = getComputedStyle(qs);
-          const parseHex = (h) => {
-            const m = h.trim().match(/^#([0-9a-f]{6})$/i);
-            if (!m) return null;
-            const n = parseInt(m[1], 16);
-            return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+          // Read the painted colour: a token can hold a var() or color-mix() expression.
+          const painted = (token) => {
+            const probe = document.createElement("i");
+            probe.style.color = `var(${token})`;
+            qs.append(probe);
+            const value = getComputedStyle(probe).color;
+            probe.remove();
+            const parts = (value.match(/-?[\d.]+(?:e-?\d+)?/g) || []).slice(0, 3).map(Number);
+            return value.startsWith("color(srgb") ? parts.map((part) => part * 255) : parts;
           };
           const relLum = ([r, g, b]) => {
             const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
@@ -4206,13 +4213,13 @@ async function main() {
             const l2 = relLum(b);
             return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
           };
-          const chromeRgb = parseHex(cs.getPropertyValue("--qs-chrome"));
-          const accentRgb = parseHex(cs.getPropertyValue("--qs-ephem-accent"));
-          const mutedRgb = parseHex(cs.getPropertyValue("--qs-muted"));
-          const dawnAccentContrast = chromeRgb && accentRgb ? contrast(accentRgb, chromeRgb) : 0;
-          const dawnMutedContrast = chromeRgb && mutedRgb ? contrast(mutedRgb, chromeRgb) : 0;
-          if (prevTheme !== undefined) document.body.dataset.wsTheme = prevTheme;
+          const chromeRgb = painted("--qs-chrome");
+          const dawnAccentContrast = contrast(painted("--qs-ephem-accent"), chromeRgb);
+          const dawnMutedContrast = contrast(painted("--qs-muted"), chromeRgb);
+          if (wsTheme !== undefined) document.body.dataset.wsTheme = wsTheme;
           else delete document.body.dataset.wsTheme;
+          if (perseaTheme !== undefined) document.body.dataset.perseaTheme = perseaTheme;
+          else delete document.body.dataset.perseaTheme;
           return { baseline, withCopied, dawnAccentContrast, dawnMutedContrast, hasCopyEl: Boolean(copy) };
         });
         assert.ok(foldedDesktopCheck.baseline.maxBtnRight <= foldedDesktopCheck.baseline.minLeft + 1, `folded desktop toolbar must not overlap — (${JSON.stringify(foldedDesktopCheck.baseline)})`);

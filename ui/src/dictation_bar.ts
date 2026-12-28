@@ -86,6 +86,7 @@ export class DictationBar {
   private undo?: UndoEdit;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private readonly render: () => void;
+  private readonly bar: HTMLElement;
 
   constructor(private readonly area: HTMLTextAreaElement, cap: SpeechCapability, private readonly host: EditorBindings) {
     const doc = area.ownerDocument;
@@ -102,7 +103,7 @@ export class DictationBar {
     pill.className = "dictation-pill";
     const noticeText = doc.createElement("span");
     noticeText.setAttribute("aria-hidden", "true");
-    const bar = doc.createElement("div");
+    const bar = this.bar = doc.createElement("div");
     bar.setAttribute("role", "toolbar");
     bar.setAttribute("aria-label", "Dictation");
     bar.setAttribute("focusgroup", "toolbar wrap");
@@ -586,6 +587,16 @@ export class DictationBar {
     // An upload may finish before the next socket generation even opens.
     if (reconnecting && this.busy) this.controller.suspendPlacement();
     this.render();
+  }
+
+  /** Puts focus back in the bar, whose keys cancel or finish the recording. */
+  focusControls(): void {
+    if (!this.busy) return;
+    const visibleEnabled = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement>("button"))
+      .filter((b) => !b.disabled && !b.hidden && b.getClientRects().length > 0);
+    const inBar = visibleEnabled(this.bar);
+    const target = inBar.find((b) => b.tabIndex === 0) ?? inBar[0] ?? visibleEnabled(this.details)[0];
+    target?.focus({ preventScroll: true });
   }
 
   cancelActive(): boolean {

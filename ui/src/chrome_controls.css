@@ -17,6 +17,7 @@ body[data-persea-theme="rose-pine-dawn"],
 }
 
 .ws-workspace-header,
+.persea-quick-shell,
 .persea-unified-terminal {
   --pc-h: 28px;
   --pc-h-sm: 24px;
@@ -29,6 +30,7 @@ body[data-persea-theme="rose-pine-dawn"],
 
 @media (pointer: coarse) {
   .ws-workspace-header,
+  .persea-quick-shell,
   .persea-unified-terminal {
     --pc-h: 44px;
     --pc-h-sm: 44px;
@@ -49,6 +51,17 @@ body[data-persea-theme="rose-pine-dawn"],
   --pc-surface: var(--ws-surface);
   --pc-bg: var(--ws-bg);
   --pc-accent: var(--ws-accent);
+}
+
+.persea-quick-shell {
+  --pc-fg: var(--qs-fg);
+  --pc-muted: var(--qs-muted);
+  --pc-border: var(--qs-border);
+  --pc-border-strong: var(--qs-border-strong);
+  --pc-chrome: var(--qs-surface);
+  --pc-surface: var(--qs-chrome);
+  --pc-bg: var(--qs-bg);
+  --pc-accent: var(--qs-accent);
 }
 
 .persea-unified-terminal {
@@ -84,8 +97,9 @@ body[data-persea-theme="rose-pine-dawn"],
   flex: 0 0 1px;
 }
 
-/* Ghost utility tool trigger (Shell · Notes · Files · Agents). */
+/* Ghost utility tool trigger (Shell · Notes · Files · Agents, Quick Shell header). */
 .ws-workspace-header button.persea-tool,
+.persea-quick-shell__header button.persea-tool,
 .persea-unified-toolbar button.persea-tool {
   box-sizing: border-box;
   display: inline-flex;
@@ -105,10 +119,12 @@ body[data-persea-theme="rose-pine-dawn"],
   touch-action: manipulation;
 }
 .ws-workspace-header button.persea-tool[hidden],
+.persea-quick-shell__header button.persea-tool[hidden],
 .persea-unified-toolbar button.persea-tool[hidden] {
   display: none;
 }
 .ws-workspace-header button.persea-tool:hover:not(:disabled),
+.persea-quick-shell__header button.persea-tool:hover:not(:disabled),
 .persea-unified-toolbar button.persea-tool:hover:not(:disabled) {
   border-color: var(--pc-border-strong);
   background: var(--pc-chrome);
@@ -116,6 +132,8 @@ body[data-persea-theme="rose-pine-dawn"],
 }
 .ws-workspace-header button.persea-tool[aria-pressed="true"],
 .ws-workspace-header button.persea-tool[aria-expanded="true"],
+.persea-quick-shell__header button.persea-tool[aria-pressed="true"],
+.persea-quick-shell__header button.persea-tool[aria-expanded="true"],
 .persea-unified-toolbar button.persea-tool[aria-pressed="true"],
 .persea-unified-toolbar button.persea-tool[aria-expanded="true"] {
   border-color: var(--pc-accent);
@@ -123,6 +141,7 @@ body[data-persea-theme="rose-pine-dawn"],
   color: var(--pc-fg);
 }
 .ws-workspace-header button.persea-tool:focus-visible,
+.persea-quick-shell__header button.persea-tool:focus-visible,
 .persea-unified-toolbar button.persea-tool:focus-visible {
   outline: 2px solid var(--pc-accent);
   outline-offset: 2px;
