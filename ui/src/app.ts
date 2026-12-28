@@ -24,9 +24,13 @@ import { ensureTerminalFontsLoaded } from "./terminal_typography";
 import { workspaceIdOfScope } from "./ephemeral_agents";
 import { WorkspaceAPI, type WorkspaceRecord } from "./workspace_api";
 import { workspacePosture } from "./workspace_layout";
-import { leaf, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
+import { leaf, leafCount, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
 import { stablePostureEnvironment } from "./workspace_posture";
-import { bootWorkspace, generateScratchId, safeSessionStorage, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
+import { bootWorkspace, generateScratchId, safeSessionStorage, workspaceSaveBlock, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
+import { dispatchAgentPatched, patchAgentSession } from "./agent_registry_client";
+import { saveAlias } from "./alias_client";
+import { finishKeep, sessionNameTaken, type KeepContext } from "./quick_shell_keep";
+import { migrateTerminalFontOverride, scratchFontContext, terminalFontScope, workspaceFontContext } from "./terminal_font_preferences";
 import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
@@ -319,6 +323,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
   let savedWorkspaces: readonly WorkspaceRecord[] = [];
+  let listedInventory = params.initialInventory;
   const posture = workspacePosture(stablePostureEnvironment(window));
   const desktopWorkspaceCapable = mode === "control" && posture === "desktop";
   const phoneQuickShellTakeover = mode === "control" && posture === "phone";
@@ -329,7 +334,6 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   let quickShellTargets: readonly EphemeralTarget[] = Object.freeze([]);
   let quickShellProbed = false;
   let quickShellInitAbort: AbortController | undefined;
-  let quickShellPromoteAbort: AbortController | undefined;
   let quickShellState: QuickShellStateChange = Object.freeze({
     open: false,
     live: false,
@@ -351,9 +355,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     }));
   };
 
-  const showStandaloneToast = (message: string): void => {
-    if (quickShellDrawer?.showNoticeToast(message)) return;
-    mountedController?.showNoticeToast(message);
+  const showStandaloneToast = (message: string, long = false): void => {
+    if (quickShellDrawer?.showNoticeToast(message, long)) return;
+    mountedController?.showNoticeToast(message, long);
   };
 
   const buildStandaloneComposerBridge = (
@@ -520,32 +524,55 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   let promoteAbort: AbortController | undefined;
   let promoting = false;
 
+  const canSplitTerminal = (): boolean => {
+    if (!desktopWorkspaceCapable || promoting || currentScope === null || !mountedController) return false;
+    const snap = mountedController.liveAttachmentSnapshot();
+    return snap.live && !snap.busy && snap.identityVerified;
+  };
+
+  const keepContext = (): KeepContext => {
+    const known = listedInventory;
+    return Object.freeze({
+      canSplitTerminal: canSplitTerminal(),
+      workspaces: savedWorkspaces.map((record) => {
+        const block = workspaceSaveBlock(window, record.workspaceId);
+        return { workspaceId: record.workspaceId, name: record.name, panes: leafCount(record.tree), ...(block ? { block } : {}) };
+      }),
+      ...(known ? { isNameTaken: (realm: string, server: string, name: string) => sessionNameTaken(known, realm, server, name) } : {}),
+    });
+  };
+
   const handleQuickShellPromoted = async (event: QuickShellPromotedEvent): Promise<void> => {
-    if (mountGen !== terminalMountGeneration || promoting) return;
-    if (!event.split || !desktopWorkspaceCapable) {
-      showStandaloneToast(`Kept as ${event.name}`);
-      return;
-    }
-    quickShellPromoteAbort?.abort();
-    const abort = new AbortController();
-    quickShellPromoteAbort = abort;
-    try {
-      const inventory = await fetchInventory(abort.signal);
-      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
-      syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
-      const resolved = resolveDraftScope(inventory, event.draftScope);
-      if (resolved.kind === "found") {
-        await promoteToScratchWorkspace(resolved.session, "row");
-        return;
-      }
-      showStandaloneToast(`Kept as ${event.name}`);
-    } catch {
-      if (!abort.signal.aborted && mountGen === terminalMountGeneration) {
-        showStandaloneToast(`Kept as ${event.name}`);
-      }
-    } finally {
-      if (quickShellPromoteAbort === abort) quickShellPromoteAbort = undefined;
-    }
+    if (mountGen !== terminalMountGeneration) return;
+    const terminal = mountedController;
+    let opened = false;
+    const report = await finishKeep({ session: event, destination: event.destination, alias: event.alias, agent: event.agent }, {
+      inventory: async () => {
+        const inventory = await fetchInventory(new AbortController().signal);
+        if (mountGen === terminalMountGeneration) {
+          listedInventory = inventory;
+          syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
+        }
+        return inventory;
+      },
+      addHere: async (session) => {
+        const refusal = await promoteToScratchWorkspace(session, "row", event);
+        if (refusal !== undefined) return { note: refusal, failed: true };
+        opened = true;
+        return { done: "split with this terminal" };
+      },
+      workspaces: workspaceAPI,
+      workspaceBlock: (workspaceId) => workspaceSaveBlock(window, workspaceId),
+      onWorkspaceSaved: (record) => {
+        savedWorkspaces = savedWorkspaces.map((item) => item.workspaceId === record.workspaceId ? record : item);
+      },
+      saveAlias,
+      patchAgent: patchAgentSession,
+      onAgentSaved: dispatchAgentPatched,
+    });
+    // The terminal lives on as a pane of the workspace that the split opened.
+    if (opened) terminal?.showNoticeToast(report.message, report.long);
+    else if (mountGen === terminalMountGeneration) showStandaloneToast(report.message, report.long);
   };
 
   const ensureQuickShellDrawer = (): QuickShellDrawer | undefined => {
@@ -586,11 +613,15 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
             ...(panePathLossy ? { panePathLossy: true } : {}),
           });
         },
-        canSplitPromoted: () => {
-          if (!desktopWorkspaceCapable || promoting || currentScope === null || !mountedController) return false;
-          const snap = mountedController.liveAttachmentSnapshot();
-          return snap.live && !snap.busy && snap.identityVerified;
+        getPromotionContext: () => {
+          const targetIncarnation = mountedController?.liveAttachmentSnapshot().incarnationKey;
+          return targetIncarnation ? Object.freeze({ targetIncarnation }) : undefined;
         },
+        getKeepContext: keepContext,
+        refreshKeepContext: async () => { savedWorkspaces = (await workspaceAPI.list()).items; },
+        getPromotedFontContext: (destination) => (
+          destination.kind === "workspace" ? workspaceFontContext(destination.workspaceId) : undefined
+        ),
         onTargetsDiscovered: (discoveredTargets) => {
           if (mountGen !== terminalMountGeneration) return;
           if (quickShellTargets.length === 0 && discoveredTargets.length > 0) {
@@ -645,7 +676,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           root.querySelector<HTMLElement>(".persea-unified-xterm")?.focus({ preventScroll: true });
         },
         onPromoted: (event) => { void handleQuickShellPromoted(event); },
-        onToast: (message) => showStandaloneToast(message),
+        onToast: (message, long) => showStandaloneToast(message, long),
         onOpenAgentSettings: () => {
           // On a phone the drawer covers the page, and with it the question
           // about unsent Composer text.
@@ -877,7 +908,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         return snap.live && !snap.busy && snap.identityVerified;
       },
       splitSession: (target: DashboardSession, direction: SplitDirection) => {
-        void promoteToScratchWorkspace(target, direction);
+        void promoteToScratchWorkspace(target, direction).then((refusal) => {
+          if (refusal !== undefined) controller.showNoticeToast(refusal);
+        });
       },
     } : {}),
     observer: Object.freeze({
@@ -891,6 +924,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       const readOrder = nextInventoryReadOrder();
       const inventory = await fetchInventory(signal);
       if (mode === "control" && mountGen === terminalMountGeneration) {
+        listedInventory = inventory;
         syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
         if (currentScope) {
           const found = resolveDraftScope(inventory, currentScope);
@@ -982,8 +1016,6 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     modeSwitchAbort = undefined;
     quickShellInitAbort?.abort();
     quickShellInitAbort = undefined;
-    quickShellPromoteAbort?.abort();
-    quickShellPromoteAbort = undefined;
     committedSession.abandon();
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("pageshow", onPageShow);
@@ -1013,24 +1045,30 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     },
   });
 
-  async function promoteToScratchWorkspace(target: DashboardSession, direction: SplitDirection): Promise<void> {
-    if (promoting || mountGen !== terminalMountGeneration || mode !== "control") return;
+  // Resolves to what to tell the operator when the split did not happen.
+  // `kept`: the session was a quick shell until now. Its font comes with it, and it
+  // only goes beside the session that the terminal showed when Keep was pressed.
+  async function promoteToScratchWorkspace(target: DashboardSession, direction: SplitDirection, kept?: QuickShellPromotedEvent): Promise<string | undefined> {
+    if (mountGen !== terminalMountGeneration || mode !== "control") return undefined;
+    if (promoting) return "Cannot split while this terminal is changing.";
     const lock = controller.tryLockForPromotion();
     if (!lock) {
-      controller.showNoticeToast("Cannot split while this terminal is busy or disconnected.");
-      return;
+      return "Cannot split while this terminal is busy or disconnected.";
     }
     promoting = true;
     const abort = new AbortController();
     promoteAbort = abort;
     let handedOff = false;
     try {
+      if (kept && lock.incarnationKey !== kept.sourceTargetIncarnation) {
+        return "Not split: this terminal shows another session now.";
+      }
       const readOrder = nextInventoryReadOrder();
       const [inventory, listResult] = await Promise.all([
         fetchInventory(abort.signal),
         workspaceAPI.list(abort.signal).catch(() => undefined),
       ]);
-      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return undefined;
       // Re-verify the controller is STILL live, verified, uncommitted to any
       // intervening switch/refit, and matches the exact incarnation resolved
       // from fresh inventory before handing it off into a scratch workspace.
@@ -1043,39 +1081,32 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         || liveSnap.operationToken !== lock.operationToken
         || liveSnap.incarnationKey !== lock.incarnationKey
       ) {
-        controller.showNoticeToast("Cannot split while this terminal is changing.");
-        return;
+        return "Cannot split while this terminal is changing.";
       }
       const resolvedA = resolveDraftScope(inventory, liveSnap.incarnationKey);
       if (resolvedA.kind !== "found") {
-        controller.showNoticeToast("Could not verify this session before splitting.");
-        return;
+        return "Could not verify this session before splitting.";
       }
       const sessionA = resolvedA.session;
       if (sessionA.unified?.state !== "open" && sessionA.unified?.state !== "adoptable") {
-        controller.showNoticeToast("This session cannot be split right now.");
-        return;
+        return "This session cannot be split right now.";
       }
       const resolvedB = resolveDraftScope(inventory, target.draftScope);
       if (resolvedB.kind !== "found") {
-        controller.showNoticeToast("That session is no longer available to split.");
-        return;
+        return "That session is no longer available to split.";
       }
       const sessionB = resolvedB.session;
       if (sessionB.unified?.state !== "open" && sessionB.unified?.state !== "adoptable") {
-        controller.showNoticeToast("That session cannot be opened in a split right now.");
-        return;
+        return "That session cannot be opened in a split right now.";
       }
       const selectorA: SessionSelector = Object.freeze({ realm: sessionA.realm, server: sessionA.server, name: sessionA.name });
       const selectorB: SessionSelector = Object.freeze({ realm: sessionB.realm, server: sessionB.server, name: sessionB.name });
       if (sameSession(selectorA, selectorB)) {
-        controller.showNoticeToast("That session is already open in this pane.");
-        return;
+        return "That session is already open in this pane.";
       }
       const tree = split(direction, [leaf(selectorA), leaf(selectorB)]);
       if (!validateWorkspaceTree(tree).ok) {
-        controller.showNoticeToast("Could not build that split layout.");
-        return;
+        return "Could not build that split layout.";
       }
       const identityA: ResolvedPaneIdentity = Object.freeze({
         selector: selectorA,
@@ -1090,7 +1121,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         "control",
       );
       const scratchURL = scratchWorkspaceURL(window.location.href, scratchId);
-      if (activeTerminalMount?.generation !== mountGen) return;
+      if (activeTerminalMount?.generation !== mountGen) return undefined;
       // Perform all fallible history updates BEFORE relinquishing single-terminal
       // lifecycle ownership: if pushState fails (e.g. SecurityError), the live
       // terminal retains its pagehide/pageshow and preferences handlers intact.
@@ -1106,6 +1137,11 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       activeTerminalMount.detachForPromotion();
       lock.release();
       handedOff = true;
+      if (kept) {
+        const from = terminalFontScope(sessionB.draftScope);
+        const to = terminalFontScope(sessionB.draftScope, scratchFontContext(scratchId));
+        if (from && to) migrateTerminalFontOverride(from, to);
+      }
       const routeGen = ++routeBootGeneration;
       // Omit A's terminal-specific historyRows so sibling B resolves its own
       // scrollback override against the device default (A keeps its own).
@@ -1128,7 +1164,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       });
       if (routeGen !== routeBootGeneration) {
         wsHandle.dispose();
-        return;
+        return undefined;
       }
       activeWorkspaceRouter = wsHandle;
     } catch (error) {
@@ -1137,7 +1173,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         snippets.dispose();
         renderFatal(root, error);
       } else if (!abort.signal.aborted && mountGen === terminalMountGeneration) {
-        controller.showNoticeToast("Could not open split workspace right now.");
+        return "Could not open split workspace right now.";
       }
     } finally {
       lock.release();
@@ -1146,6 +1182,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         if (promoteAbort === abort) promoteAbort = undefined;
       }
     }
+    return undefined;
   }
 
   controller.connect();

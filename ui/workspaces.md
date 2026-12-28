@@ -244,7 +244,34 @@ trusted **Open workspace** click.
   When the broker does not say where a shell belongs, the page looks it up in the
   list of quick shells first. A shell never moves out of a workspace that its row
   did not name: a notice names it, and choosing the shell again moves it.
-  **Keep** opens the drawer's own Keep bar.
+  **Keep** opens the drawer's own Keep form.
+- **Keep** turns the active quick shell into an ordinary session. The form lies
+  over the drawer's body and scrolls inside it, so the terminal keeps its rows.
+  The suggested name is selected, and Enter accepts it.
+  - **Add to** offers this workspace (the default while it has room), **Permanent
+    session only** and the other saved workspaces. A standalone terminal offers
+    **Split with this terminal** instead of this workspace. A saved workspace that
+    is full, still saving, in conflict or edited on this page without being saved
+    cannot be chosen: a new revision would discard those edits. Neither can this
+    workspace while a save conflict is open. A choice that disappears from the
+    list stays selected as **no longer available**, and Keep asks for another.
+  - A saved workspace without unsaved layout changes is saved with the new pane.
+    The split is made in the saved layout, so divider sizes of this device stay on
+    this device. With unsaved changes the pane is only added to the open layout.
+    An open **Edit workspace** changes none of this. A maximized pane goes back to
+    the grid, so the new pane is in sight.
+  - The terminal of a standalone split is the one that was there when Keep was
+    pressed. After a switch to another session nothing is split.
+  - **Details** sets the session's alias, and the name and note of its agent. The
+    agent's fields appear only once their current text was read, and only changed
+    ones are sent.
+  - The promotion comes first and is never repeated or rolled back. If its answer
+    is lost, the session list tells whether the shell was kept. If that list is
+    missing too, the next Keep reads it before it sends anything. Until then the
+    shell keeps its tab and its font. The other steps run on their own
+    (`quick_shell_keep.ts`): one that fails does not stop the rest, and a single
+    notice says what is left to do. Opening another workspace in the meantime
+    leaves that workspace untouched.
 - **Quick Shell split view:** the drawer shows two shells, stacked when it is
   docked left or right and side by side at the top or bottom. The active shell
   has the ring. Focus in a slot makes it active; a tab outside the pair, `+` and
@@ -314,6 +341,7 @@ npm run test:workspace-ux-browser       # Chromium + WebKit UX, editor, presets,
 npm run test:workspace-runtime-browser  # multi-pane runtime, single-flight inventory, focus veto, error states
 npm run test:workspace-layout-browser   # split tree rendering, dividers, exhaustive pane-state matrix
 npm run test:quick-shell-split-browser  # Quick Shell chrome and themes, Minimize, split view
+npm run test:quick-shell-keep-browser   # Keep: destinations, details, refusals, lost answers, small drawers
 npm run test:browser:workspace          # full workspace CI lane (includes dashboard contract + private-stack refit)
 ```
 

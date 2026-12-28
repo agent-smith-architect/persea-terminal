@@ -53,8 +53,9 @@ import type { UnifiedThemeID } from "./unified_themes";
 import type { CommitFocusContext } from "./unified_focus_claim";
 import { classifyUnifiedClose, type UnifiedInventoryDetail } from "./unified_close_policy";
 import { UnifiedPaneController, fetchInventory, type InventoryResolver, type InventorySnapshot, type InventorySnapshotTarget, type ResolvedPaneIdentity, type UnifiedPaneControllerState, type UnifiedPaneHostPolicy } from "./unified_pane_controller";
+import { LONG_TOAST_MS, TOAST_MS } from "./unified_terminal_page";
 import {
-  PANE_CAP, addLeaf, applyStoredWeights, arrangeWithPreset, availablePresetsForCount, extractSplitWeights, leaf, leafEntries, moveLeaf, parseWorkspace, presetLabel, removeLeaf, replaceLeafSession, sameSession, serializeWorkspace, sessionKey, setLeafAliasHint, split, splitLeaf, splitSeamKey, swapLeaves, unsplit, validateWorkspaceTree, workspaceRefusalMessage,
+  PANE_CAP, addLeaf, applyStoredWeights, arrangeWithPreset, availablePresetsForCount, extractSplitWeights, leaf, leafCount, leafEntries, moveLeaf, parseWorkspace, presetLabel, removeLeaf, replaceLeafSession, sameSession, serializeWorkspace, sessionKey, setLeafAliasHint, split, splitLeaf, splitSeamKey, swapLeaves, unsplit, validateWorkspaceTree, workspaceRefusalMessage,
   type DockZone, type LeafEntry, type NodePath, type SessionSelector, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceResult,
 } from "./workspace_model";
 import {
@@ -81,7 +82,8 @@ import {
   type AttentionJump,
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
-import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
+import { AGENT_PATCHED_EVENT, dispatchAgentPatched, patchAgentSession, type AgentRegistryRecord } from "./agent_registry_client";
+import { saveAlias } from "./alias_client";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
@@ -103,6 +105,7 @@ import type { ReviewComposerBridge } from "./file_review_notes";
 import { NotesDrawer } from "./notes_drawer";
 import { inventoryEphemeralAgents, isEphemeralAgent, withAgentRecord, withListedScopes, workspaceIdOfScope, type AgentTerminal, type EphemeralAgent } from "./ephemeral_agents";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
+import { finishKeep, keepHere, sessionNameTaken, type KeepBlock, type KeepContext, type KeepHere } from "./quick_shell_keep";
 import { WorkspaceDashboardOverlay } from "./workspace_dashboard_overlay";
 import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
 import { hideHeaderMenu, raiseHeaderMenu, showHeaderMenu } from "./header_menu_layer";
@@ -583,6 +586,14 @@ function sharedSaveQueuesForWindow(win: Window): Map<string, WorkspaceSaveQueue>
   return queues;
 }
 
+/** A save of this page that is under way, or that is stuck until the operator acts. */
+export function workspaceSaveBlock(win: Window, workspaceId: string): KeepBlock | undefined {
+  const queue = SHARED_SAVE_QUEUES.get(win)?.get(workspaceId);
+  if (!queue || queue.isIdle()) return undefined;
+  if (queue.isConflict()) return "conflict";
+  return queue.state.kind === "failed" ? "failed" : "saving";
+}
+
 export async function bootWorkspace(options: WorkspaceBootOptions): Promise<WorkspaceBootHandle> {
   // Capture scalar boot settings separately and consume `promoted` outside
   // the long-lived route listeners so a retired promoted controller and its
@@ -1032,6 +1043,8 @@ export class WorkspacePage {
     unsavedLiveBannerDismissed: boolean;
   };
   private readonly saveQueues: Map<string, WorkspaceSaveQueue>;
+  /** Run on every change of a save queue, until they return true. */
+  private readonly saveWaiters = new Set<() => boolean>();
   private inflightWorkspaceList?: ReturnType<WorkspaceAPI["list"]>;
   private panePickerFrame?: number;
   private readonly resumeTimers = new Set<number>();
@@ -4612,36 +4625,7 @@ export class WorkspacePage {
         this.renderWorkspaceStrip();
         return;
       }
-      // Revisions only move forward: ignore stale list snapshots from before a save acked,
-      // and NEVER advance this.record or queue.ack without also reconciling the live view
-      // so unsaved local edits or an active Edit session still trigger 409 on remote edits.
-      const authoritative = this.record && this.record.workspaceId === listed.workspaceId
-        ? mergeForwardRevision(this.record, listed)
-        : listed;
-      const hadLocalUnsaved = this.hasUnsavedStructuralChanges();
-      const changedRemotely = authoritative.revision > (this.record?.revision ?? 0);
-      if (changedRemotely && (hadLocalUnsaved || this.editing)) {
-        this.renderWorkspaceStrip();
-        if (this.switcherOpen) this.renderWorkspaceSwitcherList();
-        return;
-      }
-      const q = this.saveQueues.get(authoritative.workspaceId);
-      if (q && q.isIdle()) q.observeAuthoritative(authoritative);
-      const renamedRemotely = authoritative.name !== this.record?.name;
-      this.record = authoritative;
-      this.workspaceName = authoritative.name;
-      this.notesDrawer?.setWorkspaceContextLabel(authoritative.name);
-      this.setWorkspaceDocumentTitle(`${authoritative.name} · Persea Terminal`);
-      if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
-      if (changedRemotely) {
-        const reconciledTree = applyStoredWeights(authoritative.tree, readDeviceWeights(safeLocalStorage(this.win), authoritative.workspaceId));
-        if (validateWorkspaceTree(reconciledTree).ok) {
-          this.applyLiveTree(reconciledTree, false);
-        }
-      }
-      this.renderWorkspaceStrip();
-      this.renderPanePicker();
-      if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+      this.adoptListedRecord(listed);
     }).catch(() => { /* keep cached workspace list on transient failure */ });
 
     await Promise.all([attachWork, listReconcile]);
@@ -4650,6 +4634,40 @@ export class WorkspacePage {
     this.renderPanePicker();
     this.dashboardOverlay?.syncContext();
     return "switched";
+  }
+
+  // Shows a saved workspace as the server has it now, if it is the open one.
+  private adoptListedRecord(listed: WorkspaceRecord): void {
+    // Revisions only move forward: ignore stale list snapshots from before a save acked,
+    // and NEVER advance this.record or queue.ack without also reconciling the live view
+    // so unsaved local edits or an active Edit session still trigger 409 on remote edits.
+    const authoritative = this.record && this.record.workspaceId === listed.workspaceId
+      ? mergeForwardRevision(this.record, listed)
+      : listed;
+    const hadLocalUnsaved = this.hasUnsavedStructuralChanges();
+    const changedRemotely = authoritative.revision > (this.record?.revision ?? 0);
+    if (changedRemotely && (hadLocalUnsaved || this.editing)) {
+      this.renderWorkspaceStrip();
+      if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+      return;
+    }
+    const q = this.saveQueues.get(authoritative.workspaceId);
+    if (q && q.isIdle()) q.observeAuthoritative(authoritative);
+    const renamedRemotely = authoritative.name !== this.record?.name;
+    this.record = authoritative;
+    this.workspaceName = authoritative.name;
+    this.notesDrawer?.setWorkspaceContextLabel(authoritative.name);
+    this.setWorkspaceDocumentTitle(`${authoritative.name} · Persea Terminal`);
+    if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
+    if (changedRemotely) {
+      const reconciledTree = applyStoredWeights(authoritative.tree, readDeviceWeights(safeLocalStorage(this.win), authoritative.workspaceId));
+      if (validateWorkspaceTree(reconciledTree).ok) {
+        this.applyLiveTree(reconciledTree, false);
+      }
+    }
+    this.renderWorkspaceStrip();
+    this.renderPanePicker();
+    if (this.switcherOpen) this.renderWorkspaceSwitcherList();
   }
 
   // Starts a new tab-scoped #scratch=<id> workspace from the active pane
@@ -6115,7 +6133,8 @@ export class WorkspacePage {
     return splitLeaf(base, current.path, direction, leaf(selector), "after").ok;
   }
 
-  private splitPaneWithSession(pane: PaneRuntime, target: DashboardSession, direction: SplitDirection): void {
+  /** `autosave`: an open editor saves the split along with the rest of its layout. */
+  private splitPaneWithSession(pane: PaneRuntime, target: DashboardSession, direction: SplitDirection, autosave = true): void {
     if (this.saving || this.torndown || !this.view) return;
     if (this.editing) this.flushPendingAliases(false);
     const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
@@ -6138,15 +6157,17 @@ export class WorkspacePage {
         && (!entry.pane.controller || entry.pane.controller.state().disposed || entry.pane.controller.capabilityMode() !== "control")));
     this.pushUndo(base);
     this.setHeaderNotice("");
+    // The new pane becomes the active one, so a maximized pane must not hide it.
+    this.setWorkspaceZoom(undefined);
     this.applyLiveTree(result.value, true);
     this.designated = targetKey;
     this.applyFocusMarks();
     this.renderPanePicker();
     if (this.editing) {
       this.draft = this.workingTree;
-      if (this.editSession) this.editSession.sessionMutated = true;
+      if (autosave && this.editSession) this.editSession.sessionMutated = true;
       this.renderEditor();
-      this.scheduleEditSave(250);
+      if (autosave) this.scheduleEditSave(250);
     }
   }
 
@@ -6496,8 +6517,24 @@ export class WorkspacePage {
     }, 2000);
   }
 
+  /** The state that a save ends in, or "retrying" when it did not get through at first. */
+  private settledSave(queue: WorkspaceSaveQueue): Promise<WorkspaceSaveQueueState["kind"]> {
+    return new Promise((resolve) => {
+      const check = (): boolean => {
+        const { kind } = queue.state;
+        if (kind === "pending" || kind === "saving") return false;
+        resolve(kind);
+        return true;
+      };
+      if (!check()) this.saveWaiters.add(check);
+    });
+  }
+
   private handleQueueStateChange(workspaceId: string, state: WorkspaceSaveQueueState): void {
     if (this.torndown) return;
+    for (const check of this.saveWaiters) {
+      if (check()) this.saveWaiters.delete(check);
+    }
     if (this.record?.workspaceId !== workspaceId) {
       this.renderWorkspaceStrip();
       this.agentsMenu?.sync();
@@ -8524,7 +8561,13 @@ export class WorkspacePage {
             navigationGen: this.navigationGeneration,
           });
         },
-        getPromotedFontContext: (split) => (split ? this.currentFontScopeContext() : undefined),
+        getKeepContext: () => this.keepContext(),
+        refreshKeepContext: () => this.refreshWorkspaceList(),
+        getPromotedFontContext: (destination) => (
+          destination.kind === "here" ? this.currentFontScopeContext()
+            : destination.kind === "workspace" ? workspaceFontContext(destination.workspaceId)
+              : undefined
+        ),
         speechToText: this.speechToText,
         ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
         ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
@@ -8561,7 +8604,6 @@ export class WorkspacePage {
             ...(panePathLossy ? { panePathLossy: true } : {}),
           });
         },
-        canSplitPromoted: () => this.canSplitPromotedSession(),
         resolveOpenDock: (homeDock) => {
           if (homeDock !== "left" && homeDock !== "right") return homeDock;
           const vw = this.win.innerWidth || 0;
@@ -8606,7 +8648,7 @@ export class WorkspacePage {
           this.ensureDashboardOverlay()?.open({ section: "agents", agent: handle, view: "lineage" });
         },
         onOpenAgentSettings: () => this.openAgentSettings(),
-        onToast: (message) => this.showQuickShellToast(message),
+        onToast: (message, long) => this.showQuickShellToast(message, long),
         ...(this.fileBrowserRealms.length > 0 ? {
           beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
           onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => {
@@ -8715,13 +8757,14 @@ export class WorkspacePage {
     await drawer.toggleFromShortcut(wasFocused);
   }
 
-  private showQuickShellToast(message: string): void {
-    if (this.quickShellDrawer?.showNoticeToast(message)) {
+  private showQuickShellToast(message: string, long = false): void {
+    if (this.quickShellDrawer?.showNoticeToast(message, long)) {
       return;
     }
-    const activePane = this.designated ? this.panes.get(this.designated) : undefined;
-    if (activePane?.controller && !activePane.controller.state().disposed) {
-      activePane.controller.showNoticeToast(message);
+    const shownKey = this.view?.zoomedKey() ?? this.designated;
+    const shownPane = shownKey ? this.panes.get(shownKey) : undefined;
+    if (shownPane?.controller && !shownPane.controller.state().disposed) {
+      shownPane.controller.showNoticeToast(message, long);
       return;
     }
     this.setHeaderNotice(message);
@@ -8729,91 +8772,127 @@ export class WorkspacePage {
       if (!this.torndown && this.headerNotice?.textContent === message) {
         this.setHeaderNotice("");
       }
-    }, 3500);
+    }, long ? LONG_TOAST_MS : TOAST_MS);
   }
 
-  private canSplitPromotedSession(): boolean {
-    if (!this.view || this.panes.size >= PANE_CAP) return false;
-    const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
-    if (!activePane) return false;
-    const dummy: DashboardSession = {
-      handles: { alias: "", observe: "", control: "" },
-      realm: "__promote__",
-      uid: 0,
-      server: "__promote__",
-      serverStatus: "ok",
-      sessionId: "$0",
-      name: "__promote__",
-      width: 80,
-      height: 24,
-      attached: 0,
-      activity: 0,
-      aliases: [],
-      draftScope: "__promote__",
+  private liveTree(): WorkspaceNode | undefined {
+    if (!this.view) return undefined;
+    return (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+  }
+
+  /** Why the open workspace cannot take a pane. A save under way is no reason: the next one follows it. */
+  private keepHereBlock(): KeepBlock | undefined {
+    if (this.saving) return "busy";
+    const block = this.record ? workspaceSaveBlock(this.win, this.record.workspaceId) : undefined;
+    return block === "saving" ? undefined : block;
+  }
+
+  /** Edits of this page that would be lost if another save gave the workspace a new revision. */
+  private keepBlock(workspaceId: string): KeepBlock | undefined {
+    const saving = workspaceSaveBlock(this.win, workspaceId);
+    if (saving) return saving;
+    const cached = this.workspaceViewStates.get(workspaceId);
+    const record = this.workspacesList.find((item) => item.workspaceId === workspaceId);
+    return cached && record && cached.revision === record.revision && !treesEqualIgnoringWeights(cached.workingTree, record.tree)
+      ? "unsaved"
+      : undefined;
+  }
+
+  private keepContext(): KeepContext {
+    const tree = this.liveTree();
+    const hereBlock = this.keepHereBlock();
+    const known = this.inventory.latest()?.inventory;
+    return Object.freeze({
+      ...(tree ? { here: { name: this.workspaceName, panes: leafCount(tree), ...(hereBlock ? { block: hereBlock } : {}) } } : {}),
+      workspaces: this.orderedWorkspaces()
+        .filter((record) => record.workspaceId !== this.record?.workspaceId)
+        .map((record) => {
+          const block = this.keepBlock(record.workspaceId);
+          return { workspaceId: record.workspaceId, name: record.name, panes: leafCount(record.tree), ...(block ? { block } : {}) };
+        }),
+      ...(known ? { isNameTaken: (realm: string, server: string, name: string) => sessionNameTaken(known, realm, server, name) } : {}),
+    });
+  }
+
+  private keepHerePorts(event: QuickShellPromotedEvent): KeepHere {
+    return {
+      name: event.sourceWorkspaceLabel ?? this.workspaceName,
+      isOpen: () => !this.torndown
+        && (event.sourceNavigationGen === undefined || event.sourceNavigationGen === this.navigationGeneration)
+        && (event.sourceWorkspaceScope === undefined || event.sourceWorkspaceScope === this.currentQuickShellScope()),
+      tree: () => this.liveTree(),
+      paneKey: () => {
+        const source = event.sourceTargetPaneKey ? this.panes.get(event.sourceTargetPaneKey) : undefined;
+        return source && (event.sourceTargetIncarnation === undefined || source.identity?.incarnationKey === event.sourceTargetIncarnation)
+          ? source.cell.key
+          : this.designated;
+      },
+      block: () => this.keepHereBlock(),
+      saved: () => {
+        const record = this.record;
+        if (!record || !this.options.workspaceAPI) return "itself";
+        return this.hasUnsavedStructuralChanges() ? "unsaved" : this.effectiveWorkspaceSnapshot(record).tree;
+      },
+      split: (paneKey, session, direction) => {
+        const pane = this.panes.get(paneKey);
+        if (!pane || !this.canSplitPaneWithSession(pane, session, direction)) return false;
+        // An editor would save this device's divider sizes and unsaved edits with it.
+        this.splitPaneWithSession(pane, session, direction, false);
+        return true;
+      },
+      save: (tree) => {
+        const record = this.record!;
+        const queue = this.ensureSaveQueue(record);
+        if (!this.editing) {
+          this.undoStack.length = 0;
+          this.flushParkedPanes("undo");
+        }
+        queue.set(Object.freeze({ ...this.effectiveWorkspaceSnapshot(record), tree }), 0);
+        this.renderPanePicker();
+        return this.settledSave(queue);
+      },
+      keepSizes: (seam, weights) => {
+        if (this.record) writeDeviceWeight(safeLocalStorage(this.win), this.record.workspaceId, seam, weights);
+      },
     };
-    return this.canSplitPaneWithSession(activePane, dummy, "row")
-      || this.canSplitPaneWithSession(activePane, dummy, "column");
   }
 
   private async handleQuickShellPromoted(event: QuickShellPromotedEvent): Promise<void> {
     if (this.torndown) return;
-    const sameContext = (): boolean => {
-      if (this.torndown) return false;
-      if (event.sourceNavigationGen !== undefined && event.sourceNavigationGen !== this.navigationGeneration) return false;
-      if (event.sourceWorkspaceScope !== undefined && event.sourceWorkspaceScope !== this.currentQuickShellScope()) return false;
-      return true;
-    };
-    const originName = event.sourceWorkspaceLabel ?? "the originating workspace";
-    if (!event.split) {
-      this.showQuickShellToast(
-        !sameContext() && event.sourceWorkspaceLabel
-          ? `Kept as ${event.name} (from ${event.sourceWorkspaceLabel})`
-          : `Kept as ${event.name}`,
-      );
-      return;
-    }
-    if (!sameContext()) {
-      this.showQuickShellToast(`Kept as ${event.name} (not split — switched away from ${originName})`);
-      return;
-    }
-    this.showQuickShellToast(`Kept as ${event.name}`);
-    let snapshot: InventorySnapshot | undefined;
-    try {
+    const here = this.keepHerePorts(event);
+    const report = await finishKeep({ session: event, destination: event.destination, alias: event.alias, agent: event.agent }, {
       // The drawer reported the change first, so this is a read from after it.
-      snapshot = await this.inventory.snapshot(undefined, -1);
-    } catch {
-      return;
+      inventory: async () => (await this.inventory.snapshot(undefined, -1)).inventory,
+      addHere: (session) => {
+        // A pane label that is still being typed is an edit of its own, which the editor saves.
+        if (here.isOpen()) {
+          const draft = this.draft;
+          if (this.editing) this.flushPendingAliases(false);
+          if (this.draft !== draft) this.scheduleEditSave(250);
+        }
+        return keepHere(session, here);
+      },
+      ...(this.options.workspaceAPI ? { workspaces: this.options.workspaceAPI } : {}),
+      workspaceBlock: (workspaceId) => this.keepBlock(workspaceId),
+      onWorkspaceSaved: (record) => {
+        if (this.torndown) return;
+        this.upsertWorkspaceRecord(record);
+        // It may have been opened while it was being saved.
+        if (this.record?.workspaceId === record.workspaceId && !this.isQueueBusy(record.workspaceId)) this.adoptListedRecord(record);
+        this.renderWorkspaceStrip();
+        this.agentsMenu?.sync();
+        if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+      },
+      saveAlias,
+      patchAgent: patchAgentSession,
+      onAgentSaved: dispatchAgentPatched,
+    });
+    if (this.torndown) return;
+    if (event.alias !== undefined) {
+      this.inventory.invalidate();
+      void this.refreshPresentation(undefined, true);
     }
-    if (!snapshot || this.torndown) return;
-    if (!sameContext()) {
-      this.showQuickShellToast(`Kept as ${event.name} (not split — switched away from ${originName})`);
-      return;
-    }
-    const resolved = resolveDraftScope(snapshot.inventory, event.draftScope);
-    if (resolved.kind !== "found") {
-      return;
-    }
-    const session = resolved.session;
-    const capturedTarget = event.sourceTargetPaneKey ? this.panes.get(event.sourceTargetPaneKey) : undefined;
-    const targetMatchesIncarnation = capturedTarget !== undefined
-      && (event.sourceTargetIncarnation === undefined
-        || capturedTarget.identity?.incarnationKey === event.sourceTargetIncarnation);
-    const activePane = (targetMatchesIncarnation ? capturedTarget : undefined)
-      ?? (this.designated ? this.panes.get(this.designated) : this.panes.values().next().value);
-    if (!activePane) return;
-    let splitSucceeded = false;
-    if (this.canSplitPaneWithSession(activePane, session, "row")) {
-      this.splitPaneWithSession(activePane, session, "row");
-      splitSucceeded = true;
-    } else if (this.canSplitPaneWithSession(activePane, session, "column")) {
-      this.splitPaneWithSession(activePane, session, "column");
-      splitSucceeded = true;
-    }
-    if (splitSucceeded) {
-      this.showQuickShellToast(`Kept as ${event.name} and split into ${this.workspaceName}`);
-    } else {
-      this.showQuickShellToast(`Kept as ${event.name} (not split — ${this.workspaceName} cannot split further)`);
-    }
+    this.showQuickShellToast(report.message, report.long);
   }
 
   private buildWorkspaceComposerBridge(

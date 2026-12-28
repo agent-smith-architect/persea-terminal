@@ -149,10 +149,11 @@ async function keepAndClose(browser, fixture, watched) {
     await openAgentsMenu(page);
     await row(page, "Agent 5").locator('[data-ref-action="keep"]').click();
     await expectShown(page, HERE, "Keep");
-    const keepBar = page.locator(`${DRAWER} form`, { has: page.locator('input[id^="persea-qs-keep-"]') });
+    const keepBar = page.locator(`${DRAWER} form.persea-quick-shell__keep`);
     await keepBar.waitFor({ state: "visible" });
-    await keepBar.locator('input[id^="persea-qs-keep-"]').fill("kept-agent");
-    await keepBar.locator('button[type="submit"]').first().click();
+    await keepBar.locator('[name="session_name"]').fill("kept-agent");
+    await keepBar.locator('[name="destination"]').selectOption({ label: "Permanent session only" });
+    await keepBar.locator('button[type="submit"]').click();
     await page.waitForFunction(() => /Kept as kept-agent/.test(document.body.textContent));
 
     // Now an ordinary session: listed once, with the others, and nothing to keep.
@@ -517,9 +518,9 @@ async function lateInventory(browser, fixture, watched) {
     await held.asked;
     await row(page, "Agent 5").locator('[data-ref-action="keep"]').click();
     await expectShown(page, HERE, "Keep");
-    const keepBar = page.locator(`${DRAWER} form`, { has: page.locator('input[id^="persea-qs-keep-"]') });
-    await keepBar.locator('input[id^="persea-qs-keep-"]').fill("kept-agent");
-    await keepBar.getByRole("button", { name: "Keep & Split" }).click();
+    const keepBar = page.locator(`${DRAWER} form.persea-quick-shell__keep`);
+    await keepBar.locator('[name="session_name"]').fill("kept-agent");
+    await keepBar.getByRole("button", { name: "Keep", exact: true }).click();
     const pane = page.locator('.ws-cell[data-ws-session="kept-agent"][data-ws-state="live"]');
     await pane.waitFor();
     await held.release();

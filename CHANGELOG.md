@@ -23,6 +23,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ### Changed
 
+- **Keep** in Quick Shell needs only Enter: the suggested name is filled in. **Add to** puts the session in this workspace, in another saved workspace, beside a standalone terminal, or nowhere, and replaces **Keep & Split**. **Details** can set an alias and the agent's name and note.
+
+  A saved workspace without unsaved layout changes is saved with the new pane. If one of these steps fails, the session is kept all the same and a notice says what is left to do.
 - On a phone, **Agents** in Quick actions opens the Agents menu.
 - **Quick Shell's header matches the workspace header** in size, icons and theme. **Minimize** is an amber `_` at the end, apart from the other buttons, and still leaves the shells running.
 - **The shared clipboard keeps up to 1 GB of large text**, up from 64 MB: 64 items of the largest size. Only the disk is used; the text is not held in memory.
@@ -36,6 +39,8 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - Box drawings line up in Notes, while editing and in the preview. Code blocks indented under a list item no longer show the list's indent.
 - A review comment on the source of a Mermaid diagram marks the diagram, and opening the comment scrolls to it, while the source is hidden.
 - In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.
+- Keeping a quick shell no longer reports a failure when only the server's answer was lost.
+- Splitting from a maximized pane brings back the grid, so the new pane is no longer hidden behind it.
 - Quick Shell follows the Rosé Pine Dawn theme before the first terminal opens, and its text, icons and focus rings are readable in every theme.
 - A terminal that follows its output keeps following while its pane is resized.
 - Header menus open above Files, Notes and Quick Shell instead of behind them, and the Quick Shell shortcut closes an open menu. On tablets, **Edit workspace** now floats above the panes as it does on a desktop.
