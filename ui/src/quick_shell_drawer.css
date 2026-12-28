@@ -254,11 +254,36 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__tabs {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Where a dragged tab goes. The line is 3:1 against the header in every theme, and
+ * the edge around it keeps that beside a tab too. */
+.persea-quick-shell__tab-gap {
+  position: absolute;
+  z-index: 1;
+  inset-block: -2px;
+  left: var(--qs-gap-x, 0);
+  width: 3px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: var(--qs-ephem-accent);
+  box-shadow: 0 0 0 1px var(--qs-chrome);
+  pointer-events: none;
+}
+
+.persea-quick-shell__tab-gap[hidden] {
+  display: none;
+}
+
+/* A strip that snaps to its tabs cannot scroll by a few pixels under a drag. */
+.persea-quick-shell[data-pane-drag] .persea-quick-shell__tablist {
+  scroll-snap-type: none;
 }
 
 .persea-quick-shell__tablist {

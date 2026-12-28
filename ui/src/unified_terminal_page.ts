@@ -32,7 +32,7 @@ import {
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import { validateLaunchCommandWord, type PaneAgentBadge } from "./agent_catalog";
-import type { AgentInsertTarget } from "./agent_row";
+import { QUICK_SHELL_INSERT_DISABLED_TITLE, type AgentInsertTarget, type AgentRefInsertResult } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
 import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
@@ -1632,17 +1632,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           onSelectSession: (session) => {
             void this.selectSession(session);
           },
-          onInsertRef: (text, _session, expectedScope) => {
-            const currentScope = this.currentInsertTarget()?.scope;
-            if (!expectedScope || !currentScope || expectedScope !== currentScope) return "target_changed";
-            return this.stageComposerText(text, {
-              focus: true,
-              placement: "inline",
-              beforeFocus: () => { this.agentsMenu?.close(false); },
-            });
-          },
+          onInsertRef: (text, _session, expectedScope) => (
+            this.insertAgentRef(text, expectedScope, () => { this.agentsMenu?.close(false); })
+          ),
           canInsertRef: () => Boolean(this.currentInsertTarget()),
-          getDestinationRealm: () => this.currentPaneRealm(),
+          insertDisabledTitle: () => this.insertDisabledTitle(),
+          getDestinationRealm: () => this.currentInsertTarget()?.realm ?? this.currentPaneRealm(),
           getInsertTarget: () => this.currentInsertTarget(),
           onActivatePastTerminal: (record: AgentRegistryRecord) => {
             const session = findLiveSessionForPastRecord(record, this.sessionInventory?.sessions ?? []);
@@ -7711,7 +7706,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if ((state.available !== previous.available || state.shownScope !== previous.shownScope) && this.sessionInventory?.ephemeralAgents?.length) {
       this.syncStandaloneAgentsState(this.sessionInventory);
       this.agentsMenu?.sync();
+    } else if (this.agentsMenu?.isOpen()) {
+      this.agentsMenu.sync();
     }
+    if (!this.identityDetails.hidden) this.identitySessionSwitcher?.render();
   }
 
   private syncQuickShellControls(): void {
@@ -7831,8 +7829,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.activateResolvedLink(resolved, fromKeyboard ? undefined : event.clientX, undefined, fromKeyboard);
   }
 
+  /** The Composer the operator worked in last: this terminal's, or that of the quick shell beside it. */
   private currentInsertTarget(): AgentInsertTarget | undefined {
     if (this.closed || !this.composer) return undefined;
+    const quickShell = this.quickShellState.insert;
+    if (quickShell?.engaged()) return quickShell.target();
     const realm = this.currentPaneRealm();
     if (!realm) return undefined;
     const scope = this.options.sessionSwitch?.currentDraftScope()
@@ -7840,6 +7841,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ?? `op:${this.endpointOperation}`;
     const source = this.prepared?.source;
     return Object.freeze({ realm, ...(source ? { source } : {}), scope });
+  }
+
+  private insertDisabledTitle(): string | undefined {
+    return this.quickShellState.insert?.engaged() ? QUICK_SHELL_INSERT_DISABLED_TITLE : undefined;
+  }
+
+  private insertAgentRef(text: string, expectedScope: string | undefined, beforeFocus: () => void): AgentRefInsertResult {
+    if (!expectedScope || this.currentInsertTarget()?.scope !== expectedScope) return "target_changed";
+    const quickShell = this.quickShellState.insert;
+    if (quickShell?.engaged()) return quickShell.insert(text, expectedScope, { placement: "inline", beforeFocus });
+    return this.stageComposerText(text, { focus: true, placement: "inline", beforeFocus });
   }
 
   private linkResolveOptions(): LinkResolveOptions | undefined {
@@ -9504,8 +9516,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(callbacks.workspaceNamesForSession ? { workspaceNamesForSession: callbacks.workspaceNamesForSession } : {}),
       ...(callbacks.activeWorkspaceLabel ? { activeWorkspaceLabel: callbacks.activeWorkspaceLabel } : {}),
       ...(this.agentGroupOrderCb ? { agentGroupOrder: this.agentGroupOrderCb } : {}),
-      getDestinationRealm: () => this.currentPaneRealm(),
+      getDestinationRealm: () => this.currentInsertTarget()?.realm ?? this.currentPaneRealm(),
       getInsertTarget: () => this.currentInsertTarget(),
+      insertDisabledTitle: () => this.insertDisabledTitle(),
       onOpenAllAgents: (query?: string) => {
         if (callbacks.onOpenAllAgents) {
           this.setIdentityDetails(false);
@@ -9538,15 +9551,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             },
           }
           : {})),
-      insertReference: (text: string, _session?: DashboardSession, expectedScope?: string) => {
-        const currentScope = this.currentInsertTarget()?.scope;
-        if (!expectedScope || !currentScope || expectedScope !== currentScope) return "target_changed";
-        return this.stageComposerText(text, {
-          focus: true,
-          placement: "inline",
-          beforeFocus: () => { this.setIdentityDetails(false); },
-        });
-      },
+      insertReference: (text: string, _session?: DashboardSession, expectedScope?: string) => (
+        this.insertAgentRef(text, expectedScope, () => { this.setIdentityDetails(false); })
+      ),
     });
   }
 

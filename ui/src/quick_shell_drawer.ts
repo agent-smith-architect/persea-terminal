@@ -165,6 +165,14 @@ import {
   type LayoutFit,
   type MoveDirection,
 } from "./quick_shell_layout";
+import {
+  QUICK_SHELL_TAB_ORDER_KEY,
+  QuickShellTabOrders,
+  sortsTabsAt,
+  tabGapAt,
+  tabOrderComparator,
+} from "./quick_shell_tab_order";
+import type { AgentInsertTarget, AgentRefInsertResult } from "./agent_row";
 import { DOCK_ZONES, nodeAt, type DockZone, type SplitDirection, type WorkspaceNode } from "./workspace_model";
 import { chevronDownIcon, closeIcon, minimizeIcon, plusIcon, spawnIcon, splitBelowIcon, splitRightIcon } from "./workspace_icons";
 
@@ -177,6 +185,10 @@ const SHORT_ENTER_PX = 250;
 const SHORT_LEAVE_PX = 270;
 
 const SPLIT_KEY_STEP_PCT = 5;
+
+/** A drag this close to an end of the tab strip scrolls it, by so much per frame. */
+const TAB_SCROLL_EDGE_PX = 24;
+const TAB_SCROLL_STEP_PX = 7;
 
 const ARROW_MOVES: Readonly<Record<string, MoveDirection>> = Object.freeze({
   ArrowLeft: "left", ArrowRight: "right", ArrowUp: "top", ArrowDown: "bottom",
@@ -271,7 +283,10 @@ export type QuickShellDrawerOptions = Readonly<{
   getSourceContext?: () => QuickShellSourceContext | undefined;
   onTargetsDiscovered?: (targets: readonly EphemeralTarget[]) => void;
   onStateChange?: (state: QuickShellStateChange) => void;
-  onPresentationChange?: (open: boolean) => void;
+  /** `takesFocus` is false for a drawer that opens after the operator went elsewhere. */
+  onPresentationChange?: (open: boolean, takesFocus?: boolean) => void;
+  /** The operator works here now: the focus came in, or they opened or chose a shell. */
+  onEngaged?: () => void;
   onDockChange?: (dock: QuickShellDock, explicitByUser: boolean) => void;
   resolveOpenDock?: (homeDock: QuickShellDock) => QuickShellDock;
   onRestoreWorkspaceFocus?: () => void;
@@ -307,7 +322,15 @@ type QuickShellPaneDrag = {
   /** What had the focus before the press, which a drag must not move. */
   readonly focused: Element | null;
   readonly listeners: AbortController;
+  /** Began on a tab, which also sorts the strip. A label only looks for a pane. */
+  readonly tab: boolean;
   active: boolean;
+  at: Readonly<{ x: number; y: number }>;
+  /** Over the tab strip, so that a release sorts the tabs. */
+  sorting: boolean;
+  /** The tab it goes in front of, or none for the last place. Unset where it is already. */
+  gap?: Readonly<{ before?: string }>;
+  scrollFrame?: number;
   target?: Readonly<{ id: string; zone: DockZone }>;
 };
 
@@ -327,6 +350,7 @@ type QuickShellAttached = {
 
 type QuickShellPendingAutoSend = {
   commandWord: string;
+  stays: () => boolean;
   timer: ReturnType<typeof setTimeout>;
   resolve: (outcome: "launched" | "staged" | "failed") => void;
 };
@@ -646,6 +670,7 @@ export class QuickShellDrawer {
   private readonly surface: HTMLDivElement;
   private readonly markEl: HTMLSpanElement;
   private readonly tablistEl: HTMLDivElement;
+  private readonly tabGapEl: HTMLDivElement;
   private readonly newBtn: HTMLButtonElement;
   private readonly newMenuBtn: HTMLButtonElement;
   private readonly realmMenuEl: HTMLDivElement;
@@ -667,6 +692,7 @@ export class QuickShellDrawer {
   private readonly scrapConfirmMsg: HTMLElement;
   private readonly scrapConfirmBtn: HTMLButtonElement;
   private readonly scrapCancelBtn: HTMLButtonElement;
+  private readonly headerEl: HTMLElement;
   private readonly terminalHost: HTMLElement;
   private readonly emptyPanel: HTMLElement;
   private readonly emptyMsg: HTMLElement;
@@ -722,13 +748,16 @@ export class QuickShellDrawer {
   private paneMenuShape = "";
   private lastScrolledActiveId?: string;
   private readonly hintActiveByScope: Map<string, string>;
+  private readonly tabOrders: QuickShellTabOrders;
   private nextDomSeq = 1;
   private pendingScrapId?: string;
   private pendingScrapOther?: EphemeralShellSummary;
   private pendingScrapForce = false;
+  private pendingScrapCommand?: string;
   private openState = false;
   private shortState = false;
   private pendingInitialFocus = false;
+  private focusDepartures = 0;
   private earlyTypingDropped = false;
   private inFlightActions = 0;
   private mutationSeq = 0;
@@ -769,6 +798,7 @@ export class QuickShellDrawer {
     this.prefs = this.readPrefs();
     this.activeDock = this.prefs.dock;
     this.hintActiveByScope = readAndMigrateActiveHints(this.win);
+    this.tabOrders = new QuickShellTabOrders(() => safeLocalStorage(this.win));
     this.phoneFullScreen = options.phoneFullScreen ?? (workspacePosture(stablePostureEnvironment(this.win)) === "phone");
 
     const doc = this.win.document;
@@ -848,7 +878,12 @@ export class QuickShellDrawer {
     });
 
     newGroup.append(newBtn, newMenuBtn);
-    tabsWrap.append(tablistEl, newGroup);
+    // Marks where a dragged tab goes. It lies over the strip, which scrolls below it.
+    const tabGapEl = doc.createElement("div");
+    tabGapEl.className = "persea-quick-shell__tab-gap";
+    tabGapEl.setAttribute("aria-hidden", "true");
+    tabGapEl.hidden = true;
+    tabsWrap.append(tablistEl, newGroup, tabGapEl);
 
     const actions = doc.createElement("div");
     actions.className = "persea-quick-shell__actions";
@@ -1079,9 +1114,17 @@ export class QuickShellDrawer {
         return;
       }
       if (tabs.length < 2) return;
+      const arrow = event.key === "ArrowLeft" || event.key === "ArrowRight";
+      const step = (event.key === "ArrowRight") === this.tabsRunLeftToRight() ? 1 : -1;
+      if (arrow && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        const entry = this.entries.find((e) => e.id === currentId);
+        if (entry) this.stepTab(entry, step);
+        return;
+      }
       let nextIdx = -1;
-      if (event.key === "ArrowRight") nextIdx = (current + 1) % tabs.length;
-      else if (event.key === "ArrowLeft") nextIdx = (current - 1 + tabs.length) % tabs.length;
+      if (arrow) nextIdx = (current + step + tabs.length) % tabs.length;
       else if (event.key === "Home") nextIdx = 0;
       else if (event.key === "End") nextIdx = tabs.length - 1;
       if (nextIdx < 0) return;
@@ -1194,7 +1237,9 @@ export class QuickShellDrawer {
     this.resizeHandle = resizeHandle;
     this.surface = surface;
     this.markEl = mark;
+    this.headerEl = header;
     this.tablistEl = tablistEl;
+    this.tabGapEl = tabGapEl;
     this.newBtn = newBtn;
     this.newMenuBtn = newMenuBtn;
     this.realmMenuEl = realmMenuEl;
@@ -1292,13 +1337,25 @@ export class QuickShellDrawer {
     doc.addEventListener("pointerdown", onDocPointerDown);
 
     const onDocumentFocusIn = (event: FocusEvent) => {
-      if (!this.pendingInitialFocus) return;
       const target = event.target;
       if (target instanceof Node && !aside.contains(target)) {
         this.pendingInitialFocus = false;
+        this.focusDepartures += 1;
       }
     };
     doc.addEventListener("focusin", onDocumentFocusIn);
+    const onAsideFocusIn = () => this.engage();
+    aside.addEventListener("focusin", onAsideFocusIn);
+
+    // Another window of this browser sorted its tabs.
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== QUICK_SHELL_TAB_ORDER_KEY) return;
+      const before = this.entries;
+      this.entries = [...before];
+      this.sortEntries();
+      if (this.entries.some((entry, index) => entry !== before[index])) this.presentTabOrder();
+    };
+    this.win.addEventListener("storage", onStorage);
 
     // Typed while the new shell is still being created: the opener (or <body>)
     // has the focus, so the terminal never hears these keys.
@@ -1514,6 +1571,8 @@ export class QuickShellDrawer {
       () => aside.removeEventListener("keydown", onAsideKeyDown),
       () => doc.removeEventListener("pointerdown", onDocPointerDown),
       () => doc.removeEventListener("focusin", onDocumentFocusIn),
+      () => aside.removeEventListener("focusin", onAsideFocusIn),
+      () => this.win.removeEventListener("storage", onStorage),
       () => this.win.removeEventListener("keydown", onEarlyKey, true),
       () => this.win.removeEventListener("resize", onViewportChange),
       () => this.win.removeEventListener("online", onForegroundDiscovery),
@@ -1683,6 +1742,61 @@ export class QuickShellDrawer {
     return active.instance.controller.stageComposerText(text, opts);
   }
 
+  /** The active pane, if it is an attached shell that this page controls. */
+  private insertEntry(): QuickShellEntry | undefined {
+    const entry = !this.disposed && this.openState ? this.activeEntry() : undefined;
+    return entry && !entry.provisional && entry.controlReady && this.isAttached(entry)
+      && entry.instance!.controller.capabilityMode() === "control" ? entry : undefined;
+  }
+
+  /** A shell can move to another workspace along with its draft, so its id alone does not name the place. */
+  private insertScope(entry: QuickShellEntry): string {
+    return `${this.workspaceScope ?? ""}\0${entry.id}`;
+  }
+
+  /** Where an agent reference goes from here. While split, that is the ringed pane. */
+  activeInsertTarget(): AgentInsertTarget | undefined {
+    const entry = this.insertEntry();
+    if (!entry) return undefined;
+    const source = entry.instance!.controller.activeSource();
+    return Object.freeze({ realm: entry.targetRealm, ...(source ? { source } : {}), scope: this.insertScope(entry) });
+  }
+
+  /** Puts text into the Composer of the active pane, but only if that still is the shell, and the workspace, it was meant for. */
+  insertIntoActiveComposer(
+    text: string,
+    expectedScope: string,
+    opts?: Readonly<{ placement?: "block" | "inline"; beforeFocus?: () => void }>,
+  ): AgentRefInsertResult {
+    const entry = this.insertEntry();
+    if (!entry || this.insertScope(entry) !== expectedScope) return "target_changed";
+    return entry.instance!.controller.stageComposerText(text, {
+      focus: true,
+      placement: opts?.placement ?? "inline",
+      ...(opts?.beforeFocus ? { beforeFocus: opts.beforeFocus } : {}),
+    });
+  }
+
+  /**
+   * Tells later whether the focus went elsewhere since now. A shell that took a
+   * while to list, create or attach must not pull it back from there.
+   */
+  watchFocus(): () => boolean {
+    const before = this.focusDepartures;
+    return () => this.focusDepartures === before;
+  }
+
+  private engage(): void {
+    if (this.openState) this.options.onEngaged?.();
+  }
+
+  private setControlReady(entry: QuickShellEntry, ready: boolean): void {
+    if (Boolean(entry.controlReady) === ready) return;
+    entry.controlReady = ready;
+    // An open Agents menu offers Insert from now on, or no longer.
+    if (!this.disposed && entry === this.activeEntry()) this.emitState();
+  }
+
   private visibleAgentFor(shell: EphemeralShellSummary | undefined): SessionAgentOccupant | null {
     return isAgentOccupantEnabled(shell?.agent, this.agentPrefs) ? (shell?.agent ?? null) : null;
   }
@@ -1744,15 +1858,17 @@ export class QuickShellDrawer {
    * A shell of another workspace moves here only if the operator was told so:
    * `opts.movesFrom` is the scope that its row named. Otherwise the shell stays
    * where it is, a notice names its workspace, and choosing it again moves it.
+   * `opts.takesFocus` is false if the operator went elsewhere before this call.
    */
   async focusShellByDraftScope(
     draftScope: string,
-    opts?: Readonly<{ openKeep?: boolean; movesFrom?: string; beforeFocus?: () => void }>,
+    opts?: Readonly<{ openKeep?: boolean; movesFrom?: string; takesFocus?: boolean; beforeFocus?: () => void }>,
   ): Promise<boolean> {
     if (this.disposed || !draftScope) return false;
     let staysIn: string | undefined;
     opts?.beforeFocus?.();
-    await this.open({ autoCreate: false });
+    const stays = opts?.takesFocus === false ? () => false : this.watchFocus();
+    await this.open({ autoCreate: false, takesFocus: stays() });
     if (this.disposed) return false;
     const locate = async (): Promise<QuickShellEntry | undefined> => {
       const local = this.entries.find((e) => e.id === draftScope);
@@ -1768,7 +1884,7 @@ export class QuickShellDrawer {
           return undefined;
         }
         this.announcedMove = undefined;
-        await this.moveOtherShellHere(other);
+        await this.moveOtherShellHere(other, stays);
         if (this.disposed) return undefined;
         return this.entries.find((e) => e.id === draftScope);
       }
@@ -1792,10 +1908,10 @@ export class QuickShellDrawer {
         : "That quick shell is no longer running.");
       return false;
     }
-    await this.selectEntry(entry.id, !opts?.openKeep);
+    await this.selectEntry(entry.id, !opts?.openKeep && stays(), stays());
     if (this.disposed) return false;
     if (opts?.openKeep && !this.keepOpen) {
-      this.toggleKeepBar();
+      this.toggleKeepBar(stays());
     }
     return true;
   }
@@ -1838,6 +1954,7 @@ export class QuickShellDrawer {
       this.applyGeometry();
     }
     this.showSurface();
+    const stays = this.watchFocus();
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, true);
     }
@@ -1887,7 +2004,7 @@ export class QuickShellDrawer {
       this.applyActiveEntryPresentation(false);
       this.renderTabs();
     }
-    const staged = ready.instance.controller.stageComposerText(command, { focus: stillFocusedHere });
+    const staged = ready.instance.controller.stageComposerText(command, { focus: stillFocusedHere && stays() });
     return staged === "staged_durable" || staged === "staged_ephemeral" ? "staged" : "failed";
   }
 
@@ -1950,6 +2067,7 @@ export class QuickShellDrawer {
       this.applyGeometry();
     }
     this.showSurface();
+    const stays = this.watchFocus();
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, true);
     }
@@ -1982,7 +2100,7 @@ export class QuickShellDrawer {
         this.applyActiveEntryPresentation(false);
         this.renderTabs();
       }
-      const staged = entry.instance.controller.stageComposerText(command, { focus: stillFocusedHere });
+      const staged = entry.instance.controller.stageComposerText(command, { focus: stillFocusedHere && stays() });
       if (toastMessage) this.notifyToast(toastMessage);
       return staged === "staged_durable" || staged === "staged_ephemeral" ? "staged" : "failed";
     };
@@ -2032,7 +2150,7 @@ export class QuickShellDrawer {
         const res = stageFallback(cmdWord, `Quick shell took too long to connect — staged ${cmdWord} in Composer.`);
         resolve(res);
       }, 6_000);
-      entry.pendingControlAutoSend = { commandWord: cmdWord, timer, resolve };
+      entry.pendingControlAutoSend = { commandWord: cmdWord, timer, resolve, stays };
     });
   }
 
@@ -2247,6 +2365,7 @@ export class QuickShellDrawer {
     if (this.isAttached(entry)) this.previewedIds.delete(entry.id);
     else this.previewedIds.add(entry.id);
     this.switchActive(entry);
+    this.engage();
     this.emptyPanel.hidden = true;
     this.ensureUnattachedPaneState(entry);
     this.presentArrangement();
@@ -2366,21 +2485,77 @@ export class QuickShellDrawer {
     this.announce(`${this.paneLabel(entry)}: ${EDGE_WORDS[zone].toLowerCase()} ${this.paneLabel(onto)}`);
   }
 
-  // --- Dragging a tab or a pane's label onto a pane.
+  // --- The order of the tabs. Only their numbers follow it: no pane moves or changes size.
+
+  private sortEntries(): void {
+    this.entries.sort(tabOrderComparator(this.tabOrders.order(this.currentScopeKey()), compareEntries));
+  }
+
+  private tabsRunLeftToRight(): boolean {
+    return this.win.getComputedStyle(this.tablistEl).direction !== "rtl";
+  }
+
+  /** The tabs that can be sorted. One that is still starting stays last. */
+  private settledEntries(): QuickShellEntry[] {
+    return this.entries.filter((entry) => !entry.provisional);
+  }
+
+  /** Puts a tab in front of another one, or last. */
+  private moveTab(entry: QuickShellEntry, before?: QuickShellEntry): void {
+    const tabs = this.settledEntries().filter((other) => other !== entry);
+    if (entry.provisional || !this.entries.includes(entry)) return;
+    const at = before ? tabs.indexOf(before) : -1;
+    tabs.splice(at < 0 ? tabs.length : at, 0, entry);
+    this.entries = [...tabs, ...this.entries.filter((other) => other.provisional)];
+    this.tabOrders.set(this.currentScopeKey(), tabs.map(({ id }) => id));
+    this.presentTabOrder();
+    entry.tabItemEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    this.announce(`Moved ${entry.tabLabelEl.textContent ?? ""} to position ${tabs.indexOf(entry) + 1} of ${tabs.length}`);
+  }
+
+  private stepTab(entry: QuickShellEntry, step: -1 | 1): void {
+    const tabs = this.settledEntries();
+    const to = tabs.indexOf(entry) + step;
+    if (entry.provisional) return;
+    if (tabs[to]) this.moveTab(entry, step < 0 ? tabs[to] : tabs[to + 1]);
+    else this.announce(`${entry.tabLabelEl.textContent ?? ""} is already ${step < 0 ? "first" : "last"}`);
+  }
+
+  /** Shows a changed order, and the new numbers wherever a shell goes by its number. */
+  private presentTabOrder(): void {
+    const focused = this.win.document.activeElement;
+    this.closePaneMenu(true);
+    this.renderTabs();
+    this.syncDividers(this.hostSize());
+    this.syncControls();
+    for (const entry of this.entries) {
+      const notice = entry.state === "dormant" && !entry.instance ? entry.paneHost.querySelector(".persea-quick-shell__pane-state > p") : null;
+      if (notice) notice.textContent = this.pausedNotice(entry);
+    }
+    const kept = this.entries.find((entry) => entry.id === this.keepForm.openFor);
+    if (kept) this.keepForm.retitle(this.keepTitle(kept));
+    if (this.pendingScrapId) this.scrapConfirmMsg.textContent = this.scrapQuestion(this.pendingScrapId, this.pendingScrapCommand);
+    // A tab that moves in the document loses the focus.
+    if (focused instanceof HTMLElement && this.tablistEl.contains(focused) && focused !== this.win.document.activeElement) focused.focus({ preventScroll: true });
+  }
+
+  // --- Dragging a tab along the strip, or a tab or a pane's label onto a pane.
 
   /** Touch scrolls the tabs and uses the label's menu instead. */
-  private beginPaneDrag(entry: QuickShellEntry, event: PointerEvent): void {
+  private beginPaneDrag(entry: QuickShellEntry, event: PointerEvent, tab = false): void {
     if (event.button !== 0 || !event.isPrimary || event.pointerType === "touch") return;
     if (!this.openState || this.phoneFullScreen || entry.provisional || this.paneDrag || this.seamDrag) return;
     const listeners = new AbortController();
     const options = { capture: true, signal: listeners.signal };
     this.paneDrag = {
       pointerId: event.pointerId, id: entry.id, x: event.clientX, y: event.clientY,
-      focused: this.win.document.activeElement, listeners, active: false,
+      focused: this.win.document.activeElement, listeners, tab, active: false,
+      at: { x: event.clientX, y: event.clientY }, sorting: tab,
     };
     this.win.addEventListener("pointermove", (move) => this.trackPaneDrag(move), options);
     this.win.addEventListener("pointerup", (up) => { if (up.pointerId === event.pointerId) this.finishPaneDrag(); }, options);
     this.win.addEventListener("pointercancel", (gone) => { if (gone.pointerId === event.pointerId) this.endPaneDrag(); }, options);
+    this.whenBrokenOff(listeners, () => this.cancelPaneDrag());
   }
 
   /** Escape breaks a drag off, and so does leaving the page, where its release would be missed. */
@@ -2409,7 +2584,6 @@ export class QuickShellDrawer {
     if (!drag.active) {
       if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < PANE_DRAG_THRESHOLD_PX) return;
       drag.active = true;
-      this.whenBrokenOff(drag.listeners, () => this.cancelPaneDrag());
       this.closePopovers();
       this.element.dataset.paneDrag = "true";
       entry.tabItemEl.dataset.dragSource = "true";
@@ -2419,7 +2593,61 @@ export class QuickShellDrawer {
       if (drag.focused instanceof HTMLElement && drag.focused !== this.win.document.activeElement) drag.focused.focus({ preventScroll: true });
     }
     event.preventDefault();
-    drag.target = this.showDropTarget(entry, event.clientX, event.clientY);
+    drag.at = { x: event.clientX, y: event.clientY };
+    this.showDragTarget(drag, entry);
+  }
+
+  /** Over the strip a dragged tab gets a new place in it, and over the panes it gets a pane. */
+  private showDragTarget(drag: QuickShellPaneDrag, entry: QuickShellEntry): void {
+    const { x, y } = drag.at;
+    drag.sorting = drag.tab && sortsTabsAt(this.headerEl.getBoundingClientRect(), x, y, drag.sorting);
+    if (drag.sorting) {
+      drag.target = undefined;
+      this.dropEl.hidden = true;
+      this.showTabGap(drag, entry);
+      this.scrollTabs(drag);
+    } else {
+      drag.gap = undefined;
+      this.tabGapEl.hidden = true;
+      drag.target = this.showDropTarget(entry, x, y);
+    }
+  }
+
+  private showTabGap(drag: QuickShellPaneDrag, entry: QuickShellEntry): void {
+    const tabs = this.settledEntries();
+    const boxes = tabs.map((tab) => tab.tabItemEl.getBoundingClientRect());
+    const from = tabs.indexOf(entry);
+    const ltr = this.tabsRunLeftToRight();
+    const gap = tabGapAt(boxes, drag.at.x, !ltr);
+    // On either side of itself the tab would stay, and no mark says so.
+    const stays = from < 0 || gap === from || gap === from + 1;
+    drag.gap = stays ? undefined : { ...(tabs[gap] ? { before: tabs[gap].id } : {}) };
+    this.tabGapEl.hidden = stays;
+    if (stays) return;
+    const [end, start] = ltr ? [boxes[gap - 1]?.right, boxes[gap]?.left] : [boxes[gap - 1]?.left, boxes[gap]?.right];
+    const beside = ltr ? 2 : -2;
+    const x = end === undefined ? start! - beside : start === undefined ? end + beside : (end + start) / 2;
+    const strip = this.tablistEl.getBoundingClientRect();
+    const origin = this.tabGapEl.offsetParent?.getBoundingClientRect().left ?? strip.left;
+    this.tabGapEl.style.setProperty("--qs-gap-x", `${Math.max(strip.left - 2, Math.min(strip.right + 2, x)) - origin}px`);
+  }
+
+  /** A strip with more tabs than it shows moves along while the pointer is at its end. */
+  private scrollTabs(drag: QuickShellPaneDrag): void {
+    if (drag.scrollFrame !== undefined) return;
+    drag.scrollFrame = this.win.requestAnimationFrame(() => {
+      drag.scrollFrame = undefined;
+      const entry = this.entries.find((candidate) => candidate.id === drag.id);
+      if (this.paneDrag !== drag || !drag.sorting || !entry) return;
+      const strip = this.tablistEl;
+      const { left, right } = strip.getBoundingClientRect();
+      const was = strip.scrollLeft;
+      if (drag.at.x < left + TAB_SCROLL_EDGE_PX) strip.scrollLeft -= TAB_SCROLL_STEP_PX;
+      else if (drag.at.x > right - TAB_SCROLL_EDGE_PX) strip.scrollLeft += TAB_SCROLL_STEP_PX;
+      if (strip.scrollLeft === was) return;
+      this.showTabGap(drag, entry);
+      this.scrollTabs(drag);
+    });
   }
 
   private showDropTarget(entry: QuickShellEntry, x: number, y: number): QuickShellPaneDrag["target"] {
@@ -2451,6 +2679,7 @@ export class QuickShellDrawer {
     if (!drag?.active) return;
     this.swallowClick();
     const entry = this.entries.find((candidate) => candidate.id === drag.id);
+    if (entry && drag.gap) this.moveTab(entry, this.entries.find((candidate) => candidate.id === drag.gap?.before));
     const onto = this.visibleEntries().find((candidate) => candidate.id === drag.target?.id);
     if (entry && onto && drag.target) this.dropShell(entry, onto, drag.target.zone);
   }
@@ -2460,6 +2689,8 @@ export class QuickShellDrawer {
     if (!drag) return;
     this.paneDrag = undefined;
     drag.listeners.abort();
+    if (drag.scrollFrame !== undefined) this.win.cancelAnimationFrame(drag.scrollFrame);
+    this.tabGapEl.hidden = true;
     this.dropEl.hidden = true;
     delete this.element.dataset.paneDrag;
     for (const entry of this.entries) {
@@ -2469,7 +2700,7 @@ export class QuickShellDrawer {
     try { this.terminalHost.releasePointerCapture(drag.pointerId); } catch { /* it was not captured */ }
   }
 
-  /** Breaks a drag off while the button is still down. */
+  /** Breaks a drag off while the button is still down, also before it moved far enough to show. */
   private cancelPaneDrag(): void {
     this.endPaneDrag();
     // The release can happen elsewhere. The next press is a click of its own then.
@@ -2817,6 +3048,7 @@ export class QuickShellDrawer {
     const abort = new AbortController();
     this.discoveryAbort = abort;
     const startSeq = this.mutationSeq;
+    const startOrder = this.tabOrders.stamp();
 
     const run = (async (): Promise<"ok" | "partial" | "error"> => {
       try {
@@ -2828,7 +3060,11 @@ export class QuickShellDrawer {
           this.discoveryDirty = true;
           return "ok";
         }
-        const { hasFault } = this.reconcileServerState(result, { fromDiscovery: true });
+        // An order that changed meanwhile, here or in another window, can name shells
+        // that are newer than this list. Only the next list tells which ones ended.
+        const sameOrder = this.tabOrders.stamp() === startOrder;
+        if (!sameOrder) this.discoveryDirty = true;
+        const { hasFault } = this.reconcileServerState(result, { fromDiscovery: true, prunesOrder: sameOrder && !prefetched });
         if (hasFault) {
           this.scheduleDiscoveryRetry();
           return "partial";
@@ -3076,7 +3312,7 @@ export class QuickShellDrawer {
     if (this.lastServerResult) {
       this.reconcileServerState(this.lastServerResult, { fromDiscovery: false, suppressOpenClose: true, fromCache: true });
     } else {
-      this.entries.sort(compareEntries);
+      this.sortEntries();
     }
 
     const rememberedActive = nextScope ? this.activeIdByScope.get(nextScope) : undefined;
@@ -3131,6 +3367,7 @@ export class QuickShellDrawer {
       this.hintActiveByScope.delete(fromScope);
       writeActiveHints(this.win, this.hintActiveByScope);
     }
+    this.tabOrders.move(fromScope, toScope);
     const parked = this.parkedByScope.get(fromScope);
     if (parked) {
       this.clearParkedIdleTimer(fromScope);
@@ -3207,7 +3444,7 @@ export class QuickShellDrawer {
 
   private reconcileServerState(
     result: EphemeralDiscoveryResult | EphemeralListResult,
-    opts: Readonly<{ fromDiscovery: boolean; suppressOpenClose?: boolean; fromCache?: boolean }>,
+    opts: Readonly<{ fromDiscovery: boolean; suppressOpenClose?: boolean; fromCache?: boolean; prunesOrder?: boolean }>,
   ): { hasFault: boolean; removedAttached: QuickShellEntry[] } {
     const listedBefore = opts.fromCache ? [] : this.lastServerResult?.shells ?? [];
     if (!opts.fromCache) {
@@ -3428,11 +3665,13 @@ export class QuickShellDrawer {
     }
 
     if (!hasFault && !opts.fromCache) {
-      pruneQuickShellFontOverrides(new Set([...allLiveByScope.keys(), ...this.unsettledKeeps]), safeLocalStorage(this.win) ?? null);
+      const known = new Set([...allLiveByScope.keys(), ...this.unsettledKeeps]);
+      pruneQuickShellFontOverrides(known, safeLocalStorage(this.win) ?? null);
+      if (opts.prunesOrder) this.tabOrders.prune((id) => known.has(id));
     }
 
-    nextEntries.sort(compareEntries);
     this.entries = nextEntries;
+    this.sortEntries();
 
     // Before the remembered tab below: the other shells of a split come first.
     this.normalizeSplit();
@@ -3602,7 +3841,7 @@ export class QuickShellDrawer {
       this.moveShell(entry, toward);
     });
 
-    tabBtnEl.addEventListener("pointerdown", (event) => this.beginPaneDrag(entry, event));
+    tabBtnEl.addEventListener("pointerdown", (event) => this.beginPaneDrag(entry, event, true));
     tabBtnEl.addEventListener("click", () => {
       this.closePopovers();
       void this.selectEntry(entry.id, this.shouldAutoFocusTerminal());
@@ -3650,7 +3889,11 @@ export class QuickShellDrawer {
       const hadFocus = wasFocusedBeforeChord ?? this.containsFocus();
       if (!hadFocus) {
         this.pendingInitialFocus = true;
+        this.engage();
         this.focusTerminal();
+        // A paused shell has no terminal. Its notice takes the keys, or the drawer if there is no shell.
+        const active = this.activeEntry();
+        if (!active?.instance) (active?.paneHost.querySelector<HTMLElement>(".persea-quick-shell__pane-state") ?? this.element).focus({ preventScroll: true });
         return;
       }
       this.closeOrMinimize();
@@ -3659,11 +3902,12 @@ export class QuickShellDrawer {
     await this.open();
   }
 
-  async open(opts?: Readonly<{ autoCreate?: boolean }>): Promise<void> {
+  async open(opts?: Readonly<{ autoCreate?: boolean; takesFocus?: boolean }>): Promise<void> {
     if (this.disposed) return;
     // Capture focus intent BEFORE showSurface() so phone inert takeover cannot
     // erase whether a text-entry element (and software keyboard) was active.
-    const allowFocus = this.shouldAutoFocusTerminal();
+    const takesFocus = opts?.takesFocus !== false;
+    const allowFocus = takesFocus && this.shouldAutoFocusTerminal();
     this.pendingInitialFocus = allowFocus;
     this.earlyTypingDropped = false;
     const wasOpen = this.openState;
@@ -3672,9 +3916,11 @@ export class QuickShellDrawer {
       this.activeDock = this.options.resolveOpenDock?.(this.prefs.dock) ?? this.prefs.dock;
       this.applyGeometry();
     }
-    this.showSurface();
+    this.showSurface(takesFocus);
+    if (takesFocus) this.engage();
     // Leave the opener: keys typed before the shell is ready must not press it again (Space closes the drawer).
     if (allowFocus && !this.isCoarsePointer()) this.element.focus({ preventScroll: true });
+    const stays = this.watchFocus();
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, true);
     }
@@ -3750,7 +3996,7 @@ export class QuickShellDrawer {
         this.renderTabs();
         this.syncControls();
       } else if (freshRecord) {
-        await this.attachEntryWithRecord(targetEntry, freshRecord, allowFocus, abort.signal);
+        await this.attachEntryWithRecord(targetEntry, freshRecord, () => allowFocus && stays(), abort.signal);
       } else {
         targetEntry.state = "unreachable";
         this.renderPaneState(targetEntry, ephemeralErrorMessage("broker_unavailable", "create"), { retry: true, scrap: false });
@@ -3776,7 +4022,7 @@ export class QuickShellDrawer {
       return;
     }
 
-    await this.launchNew(allowFocus);
+    await this.launch(allowFocus && stays());
   }
 
   minimize(restoreFocus = true): void {
@@ -4086,7 +4332,13 @@ export class QuickShellDrawer {
     return withSourceBinding(chosen.realm, chosen.server);
   }
 
-  private async launchNew(
+  /** The operator asked for a new shell. */
+  private launchNew(...request: Parameters<QuickShellDrawer["launch"]>): Promise<string | undefined> {
+    if (!this.busyAction) this.engage();
+    return this.launch(...request);
+  }
+
+  private async launch(
     allowFocus = this.shouldAutoFocusTerminal(),
     explicitTarget?: Readonly<{ realm: string; server: string }>,
     sourceOverride?: Readonly<{ skipSourceBinding?: boolean; sourceBinding?: string; sourceAliasHandle?: string; sourceAgent?: string }>,
@@ -4112,6 +4364,7 @@ export class QuickShellDrawer {
     this.launchAbort?.abort();
     const abort = new AbortController();
     this.launchAbort = abort;
+    const stays = this.watchFocus();
     this.mutationSeq += 1;
     this.beginAction();
     this.pendingInitialFocus = allowFocus;
@@ -4231,11 +4484,11 @@ export class QuickShellDrawer {
       provisional.tabBtnEl.dataset.shellId = shell.draftScope;
       provisional.tabScrapEl.dataset.shellId = shell.draftScope;
 
-      this.entries.sort(compareEntries);
+      this.sortEntries();
       if (stillActive) this.setActiveHintForScope(provisional.id);
       this.patchCachedServerShells((shells) => [...shells.filter((s) => s.draftScope !== shell.draftScope), shell]);
 
-      this.mountControllerOnEntry(provisional, shell, allowFocus);
+      this.mountControllerOnEntry(provisional, shell, allowFocus && stays());
       this.broadcastSync({ type: "changed", senderId: this.senderId });
       return provisional.id;
     } catch {
@@ -4264,7 +4517,7 @@ export class QuickShellDrawer {
   private async attachEntryWithRecord(
     entry: QuickShellEntry,
     record: EphemeralShellRecord,
-    allowFocus: boolean,
+    mayFocus: () => boolean,
     signal?: AbortSignal,
   ): Promise<void> {
     if (this.disposed || signal?.aborted || !this.entries.includes(entry)) return;
@@ -4319,7 +4572,7 @@ export class QuickShellDrawer {
 
     entry.summary = attachRecord;
     entry.blockedReason = undefined;
-    this.mountControllerOnEntry(entry, attachRecord, allowFocus);
+    this.mountControllerOnEntry(entry, attachRecord, mayFocus());
   }
 
   private mountControllerOnEntry(
@@ -4351,6 +4604,7 @@ export class QuickShellDrawer {
     }
     entry.paneHost.replaceChildren();
     entry.paneHost.hidden = !willShowNow;
+    this.setControlReady(entry, false);
 
     const resolveInventory = async (signal: AbortSignal, newerThan: number): Promise<InventorySnapshot> => {
       const listed = await listEphemeralShells(this.fetcher, signal);
@@ -4443,7 +4697,7 @@ export class QuickShellDrawer {
       },
       observer: {
         modeApplied: (_gen, mode) => {
-          entry.controlReady = mode === "control";
+          this.setControlReady(entry, mode === "control");
           if (mode !== "control") return;
           const pending = entry.pendingControlAutoSend;
           if (!pending) return;
@@ -4456,7 +4710,7 @@ export class QuickShellDrawer {
               return;
             }
             const stillFocusedHere = this.openState && this.entries.includes(entry) && this.activeId === entry.id;
-            const staged = entry.instance.controller.stageComposerText(pending.commandWord, { focus: stillFocusedHere });
+            const staged = entry.instance.controller.stageComposerText(pending.commandWord, { focus: stillFocusedHere && pending.stays() });
             this.notifyToast(`Couldn't auto-send ${pending.commandWord} — staged in Composer.`);
             pending.resolve(staged === "staged_durable" || staged === "staged_ephemeral" ? "staged" : "failed");
             return;
@@ -4469,7 +4723,7 @@ export class QuickShellDrawer {
           }
         },
         transportClosed: (_gen, reason) => {
-          entry.controlReady = false;
+          this.setControlReady(entry, false);
           if (reason === "stale_target" || reason === "generation_failed" || reason === "unified_unavailable") {
             void this.verifyNaturalExit(shell.draftScope);
           }
@@ -4543,16 +4797,15 @@ export class QuickShellDrawer {
       this.renderPaneState(entry, entry.blockedReason ?? describeBlockedUnifiedState("unavailable"), { retry: true, scrap: true });
       return;
     }
-    const idx = this.entryNumber(entry.id);
+    this.renderPaneState(entry, this.pausedNotice(entry), { attach: true });
+  }
+
+  private pausedNotice(entry: QuickShellEntry): string {
     const ttl = this.effectiveDetachedTtlSeconds(entry.targetRealm, entry.targetServer);
     const persistenceNote = ttl
       ? `Auto-cleaned ~${formatDetachedTtl(ttl)} after all tabs detach.`
       : "Stays running until scrapped (\u00d7), exited, or kept.";
-    this.renderPaneState(
-      entry,
-      `Quick shell #${idx} is running in ${entry.targetRealm} (paused in this tab). ${persistenceNote}`,
-      { attach: true },
-    );
+    return `Quick shell #${this.entryNumber(entry.id)} is running in ${entry.targetRealm} (paused in this tab). ${persistenceNote}`;
   }
 
   private resetAbortedConnecting(entry: QuickShellEntry | undefined): void {
@@ -4564,13 +4817,15 @@ export class QuickShellDrawer {
     this.syncControls();
   }
 
-  private async selectEntry(id: string, focusXterm: boolean): Promise<void> {
+  private async selectEntry(id: string, focusXterm: boolean, engages = true): Promise<void> {
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return;
+    const stays = this.watchFocus();
     if (this.activeId !== id) {
       this.closeKeepBar();
     }
     this.activate(id);
+    if (engages) this.engage();
     this.previewedIds.delete(entry.id);
     if (!entry.provisional) {
       this.setActiveHintForScope(id);
@@ -4640,7 +4895,7 @@ export class QuickShellDrawer {
             if (fallback && !fallback.instance && !fallback.provisional) {
               this.ensureUnattachedPaneState(fallback);
             }
-            this.applyActiveEntryPresentation(Boolean(fallback?.instance && focusXterm));
+            this.applyActiveEntryPresentation(Boolean(fallback?.instance && focusXterm && stays()));
           }
         } else {
           liveEntry.state = "unreachable";
@@ -4650,7 +4905,7 @@ export class QuickShellDrawer {
         }
         return;
       }
-      await this.attachEntryWithRecord(liveEntry, freshRecord, focusXterm, abort.signal);
+      await this.attachEntryWithRecord(liveEntry, freshRecord, () => focusXterm && stays(), abort.signal);
     } catch {
       if (this.disposed) return;
       if (abort.signal.aborted) {
@@ -4895,7 +5150,7 @@ export class QuickShellDrawer {
     return this.keepForm.openFor !== undefined;
   }
 
-  private toggleKeepBar(): void {
+  private toggleKeepBar(takesFocus = true): void {
     const active = this.activeEntry();
     if (!active || active.provisional || !active.summary || this.busyAction) return;
     if (this.keepOpen) {
@@ -4906,13 +5161,12 @@ export class QuickShellDrawer {
     this.closeScrapConfirmBar();
     const shell = active.summary;
     const agent = this.visibleAgentFor(shell);
-    const label = formatQuickShellTabLabel(shell, this.showRealmInLabels(), agent);
     const { isNameTaken } = this.options.getKeepContext?.() ?? {};
     const name = freeSessionName(
       suggestSessionName(shell, agent),
       (candidate) => isNameTaken?.(shell.realm, shell.server, candidate) === true,
     );
-    this.keepForm.open(active.id, `Keep ${this.entryNumber(active.id)} \u00b7 ${label}`, name);
+    this.keepForm.open(active.id, this.keepTitle(active), name, takesFocus);
     this.keepBtn.setAttribute("aria-expanded", "true");
     const abort = new AbortController();
     this.keepAbort = abort;
@@ -4920,6 +5174,11 @@ export class QuickShellDrawer {
       if (!abort.signal.aborted) this.keepForm.refresh();
     });
     if (agent?.handle) void this.loadKeepAgent(agent.handle, abort.signal);
+  }
+
+  private keepTitle(entry: QuickShellEntry): string {
+    const label = entry.summary ? formatQuickShellTabLabel(entry.summary, this.showRealmInLabels(), this.visibleAgentFor(entry.summary)) : "";
+    return `Keep ${this.entryNumber(entry.id)} \u00b7 ${label}`;
   }
 
   /** Offers the agent's name and note only with their current text, so Keep cannot write over one unseen. */
@@ -5059,18 +5318,24 @@ export class QuickShellDrawer {
     this.scrapConfirmOpen = true;
     this.pendingScrapId = targetId;
     this.pendingScrapForce = Boolean(command);
+    this.pendingScrapCommand = command;
     const entry = this.entries.find((e) => e.id === targetId);
-    const idx = this.entryNumber(targetId);
-    const label = entry?.summary ? formatQuickShellTabLabel(entry.summary, this.showRealmInLabels(), this.visibleAgentFor(entry.summary)) : "shell";
     if (entry) {
       entry.tabItemEl.dataset.scrapTarget = "true";
     }
-    this.scrapConfirmMsg.textContent = command
-      ? `${idx} \u00b7 ${label}: ${command} is still running \u2014 scrap anyway?`
-      : `Scrap quick shell ${idx} \u00b7 ${label}? This destroys its tmux session.`;
+    this.scrapConfirmMsg.textContent = this.scrapQuestion(targetId, command);
     this.scrapConfirmBtn.textContent = command ? "Scrap anyway" : "Scrap";
     this.scrapConfirmBar.hidden = false;
     this.scrapCancelBtn.focus();
+  }
+
+  private scrapQuestion(targetId: string, command: string | undefined): string {
+    const idx = this.entryNumber(targetId);
+    const shell = this.entries.find((e) => e.id === targetId)?.summary;
+    const label = shell ? formatQuickShellTabLabel(shell, this.showRealmInLabels(), this.visibleAgentFor(shell)) : "shell";
+    return command
+      ? `${idx} \u00b7 ${label}: ${command} is still running \u2014 scrap anyway?`
+      : `Scrap quick shell ${idx} \u00b7 ${label}? This destroys its tmux session.`;
   }
 
   private clearScrapTargetHighlight(): void {
@@ -5165,7 +5430,7 @@ export class QuickShellDrawer {
     }
   }
 
-  private async moveOtherShellHere(shell: EphemeralShellSummary): Promise<void> {
+  private async moveOtherShellHere(shell: EphemeralShellSummary, stays = this.watchFocus()): Promise<void> {
     if (this.disposed || this.busyAction || !this.workspaceScope) return;
     const targetScope = this.workspaceScope;
     this.mutationSeq += 1;
@@ -5247,7 +5512,7 @@ export class QuickShellDrawer {
       if (!this.entries.some((e) => e.id === movedEntry!.id)) {
         this.entries.push(movedEntry);
       }
-      this.entries.sort(compareEntries);
+      this.sortEntries();
       this.emptyPanel.hidden = true;
       this.broadcastSync({ type: "changed", senderId: this.senderId });
       this.notifyToast("Moved quick shell here");
@@ -5255,7 +5520,7 @@ export class QuickShellDrawer {
       this.renderRealmMenu();
       this.syncControls();
       this.emitState();
-      await this.selectEntry(movedEntry.id, this.shouldAutoFocusTerminal());
+      await this.selectEntry(movedEntry.id, this.shouldAutoFocusTerminal() && stays(), stays());
     } catch {
       if (!this.disposed) this.notifyToast("Could not move quick shell. Try again.");
     } finally {
@@ -5329,6 +5594,7 @@ export class QuickShellDrawer {
     this.pendingScrapId = undefined;
     this.pendingScrapOther = undefined;
     this.pendingScrapForce = false;
+    this.pendingScrapCommand = undefined;
     this.clearScrapTargetHighlight();
     this.scrapConfirmBar.hidden = true;
     this.scrapConfirmMsg.textContent = "";
@@ -5469,7 +5735,7 @@ export class QuickShellDrawer {
                 : "";
         const slotNote = !isActive && slots.includes(entry) ? " (also on screen)" : "";
         entry.tabBtnEl.setAttribute("aria-label", `Quick shell ${num}: ${label}${stateNote}${slotNote}`);
-        entry.tabBtnEl.setAttribute("aria-keyshortcuts", "Delete");
+        entry.tabBtnEl.setAttribute("aria-keyshortcuts", "Delete Shift+ArrowLeft Shift+ArrowRight");
         const pathTitle = entry.summary.panePath
           ? `${entry.summary.realm} \u00b7 ${entry.summary.panePath}`
           : entry.summary.realm;
@@ -5509,6 +5775,11 @@ export class QuickShellDrawer {
         this.tablistEl.insertBefore(node, cur ?? null);
       }
     }
+
+    // The tabs under a drag can have changed.
+    const drag = this.paneDrag;
+    const dragged = drag?.active && drag.sorting ? this.entries.find((entry) => entry.id === drag.id) : undefined;
+    if (drag && dragged) this.showTabGap(drag, dragged);
 
     const activeKey = active?.id;
     if (selectedItemEl && activeKey !== this.lastScrolledActiveId && typeof selectedItemEl.scrollIntoView === "function") {
@@ -5885,7 +6156,7 @@ export class QuickShellDrawer {
     }
   }
 
-  private showSurface(): void {
+  private showSurface(takesFocus = true): void {
     const wasOpen = this.openState;
     this.applyViewportInsets();
     this.openState = true;
@@ -5908,7 +6179,7 @@ export class QuickShellDrawer {
     if (!wasOpen) {
       if (this.phoneFullScreen) coordinatorFor(this.win.document).cancel();
       this.installCloseWatcher();
-      this.options.onPresentationChange?.(true);
+      this.options.onPresentationChange?.(true, takesFocus);
     }
   }
 

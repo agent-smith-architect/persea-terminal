@@ -77,6 +77,9 @@ export type AgentInsertTarget = Readonly<{
   scope: string;
 }>;
 
+/** Why Insert is off while the operator is in a quick shell that is paused or still connecting. */
+export const QUICK_SHELL_INSERT_DISABLED_TITLE = "Attach this quick shell or focus a live pane to insert";
+
 export type AgentRowCallbacks<T extends AgentTerminal = DashboardSession> = Readonly<{
   onActivate: (session: T, event: MouseEvent) => void;
   onInsertRef?: (text: string, session: T, expectedScope?: string) => AgentRefInsertResult;

@@ -272,6 +272,23 @@ trusted **Open workspace** click.
     (`quick_shell_keep.ts`): one that fails does not stop the rest, and a single
     notice says what is left to do. Opening another workspace in the meantime
     leaves that workspace untouched.
+- **Quick Shell tab order:** drag a tab along the strip, or press `Shift`+Left or
+  Right on it. A line marks the new place. Below the header the same drag looks
+  for a pane instead (see split view), and back on the strip it sorts again.
+  Escape and leaving the page cancel. Near an end of a long strip the tabs scroll.
+  - Only numbers change: tabs, pane labels, notices and open questions. Panes stay
+    where they are in the document, nothing attaches and tmux is not resized.
+  - The order is kept per workspace on this device (`quick_shell_tab_order.ts`),
+    for 32 workspaces, and other windows of the browser follow it. New shells go
+    last. A shell is forgotten once the server lists it nowhere.
+- **Insert follows the operator.** An agent reference from the Agents menu, the
+  session switcher or the Dashboard goes to the Composer that was worked in last:
+  a pane's, or that of the active quick shell. Closing the drawer means the pane
+  again. A quick shell that is paused or connecting takes none and Insert is off;
+  the pane behind it is never used instead. If the operator goes elsewhere before
+  the reference is ready, also to another workspace with the same session or quick shell,
+  it is not inserted. A quick shell that takes a while to start or to move here does
+  not pull the focus back from where the operator went.
 - **Quick Shell split view:** the drawer shows up to four shells in nested rows
   and columns. The active shell has the ring. Focus in a pane makes it active; a
   tab that is not on screen, `+` and a shell opened from elsewhere replace the
@@ -364,11 +381,13 @@ npm run test:workspace-runtime-browser  # multi-pane runtime, single-flight inve
 npm run test:workspace-layout-browser   # split tree rendering, dividers, exhaustive pane-state matrix
 npm run test:quick-shell-split-browser  # Quick Shell chrome and themes, Minimize, split view
 npm run test:quick-shell-arrange-browser # Quick Shell layouts: drag, label menu, dividers, one shell alone, touch
+npm run test:quick-shell-tab-order-browser # Quick Shell tab order: drag, keys, cancel, storage, long strips
 npm run test:quick-shell-keep-browser   # Keep: destinations, details, refusals, lost answers, small drawers
 npm run test:browser:workspace          # full workspace CI lane (includes dashboard contract + private-stack refit)
 ```
 
 Pure model and URL checks (`workspace_model.test.ts`, `workspace_url.test.ts`,
-`workspace_inventory.test.ts`, `quick_shell_layout.test.ts`) run inside `npm run test:unit`; server storage
+`workspace_inventory.test.ts`, `quick_shell_layout.test.ts`,
+`quick_shell_tab_order.test.ts`) run inside `npm run test:unit`; server storage
 and route tests (`internal/frontdoor/workspace_*_test.go`) run inside
 `go test ./...`.

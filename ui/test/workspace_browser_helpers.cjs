@@ -37,14 +37,21 @@ const agent = (n, state) => ({
 });
 
 // Every message, page error and failed request goes to `watched`.
-async function openPage(browser, contextOptions, watched) {
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, ...contextOptions });
+// xterm.js notes slow frames of a loaded machine. That one line says nothing about the page.
+const slowFrame = (message) => message.text().startsWith("task queue exceeded allotted deadline");
+
+async function newWatchedPage(context, watched) {
   const page = await context.newPage();
   page.setDefaultTimeout(7000);
   page.on("response", (response) => { if (response.status() >= 400) watched.push(`${response.status()} ${new URL(response.url()).pathname}`); });
   page.on("pageerror", (error) => watched.push(`pageerror: ${error.message}`));
-  page.on("console", (message) => { if (["error", "warning"].includes(message.type())) watched.push(`${message.type()}: ${message.text()}`); });
-  return { context, page };
+  page.on("console", (message) => { if (["error", "warning"].includes(message.type()) && !slowFrame(message)) watched.push(`${message.type()}: ${message.text()}`); });
+  return page;
+}
+
+async function openPage(browser, contextOptions, watched) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, ...contextOptions });
+  return { context, page: await newWatchedPage(context, watched) };
 }
 
 // Opens the saved workspace "Alpha" and waits for its live panes.
@@ -72,14 +79,14 @@ async function openQuickShell(page, button) {
   await page.locator(".persea-quick-shell__pane:not([hidden]) .xterm-rows").waitFor();
 }
 
-// Holds the answer to the next inventory request. It holds what was true when
-// the request left, and arrives when the returned `release` is called.
-async function holdNextInventory(page) {
+// Holds the next answer from a path. It holds what was true when the request
+// left, and arrives when the returned `release` is called.
+async function holdNextAnswer(page, pathname) {
   let open; let sent; let arrived;
   const opened = new Promise((done) => { open = done; });
   const asked = new Promise((done) => { sent = done; });
   const delivered = new Promise((done) => { arrived = done; });
-  await page.route((url) => url.pathname === "/api/inventory", async (route) => {
+  await page.route((url) => url.pathname === pathname, async (route) => {
     const response = await route.fetch();
     sent();
     await opened;
@@ -89,4 +96,6 @@ async function holdNextInventory(page) {
   return { asked, release: async () => { open(); await delivered; await page.waitForTimeout(300); } };
 }
 
-module.exports = { agent, holdNextInventory, launchBrowser, leaf, openPage, openQuickShell, openStandalone, openWorkspace, postControl, readState };
+const holdNextInventory = (page) => holdNextAnswer(page, "/api/inventory");
+
+module.exports = { agent, holdNextAnswer, holdNextInventory, launchBrowser, leaf, newWatchedPage, openPage, openQuickShell, openStandalone, openWorkspace, postControl, readState };

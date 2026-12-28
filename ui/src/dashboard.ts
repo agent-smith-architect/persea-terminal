@@ -755,6 +755,8 @@ export type DashboardHost =
       onAddSessionPane: (session: DashboardSession) => boolean;
       activeRealm?: () => string | undefined;
       getInsertTarget?: () => AgentInsertTarget | undefined;
+      /** Why there is no such target, where more is known than that no pane takes text. */
+      insertDisabledTitle?: () => string | undefined;
       onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => AgentRefInsertResult;
       onStageForkCommand?: (command: string, targetRealm?: string) => Promise<"staged" | "unavailable" | "failed">;
       onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) => Promise<boolean>;
@@ -1424,6 +1426,7 @@ export class Dashboard {
       for (const row of rows.values()) row.update(row.current());
     }
     this.syncOverlayWorkspaceCards();
+    this.syncInsertButtons();
   }
   private syncOverlayWorkspaceCards(): void {
     if (this.host.kind !== "overlay") return;
@@ -4419,7 +4422,7 @@ export class Dashboard {
           const capturedTarget = this.host.getInsertTarget?.();
           const expectedScope = capturedTarget?.scope;
           if (!expectedScope) {
-            flashRefFeedback("Select an active Control pane", false, btn);
+            flashRefFeedback(this.insertDisabledMessage(), false, btn);
             return;
           }
           const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? session.realm;
@@ -4461,7 +4464,7 @@ export class Dashboard {
             : { fetcher: this.fetcher };
           void materializeAgentRef(handle, matOpts).then((res) => {
             delete btn.dataset.busy;
-            btn.removeAttribute("aria-disabled");
+            this.syncInsertButton(btn);
             if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
             if (res.ok) {
               const outcome = this.host.onInsertReference(res.text, session, undefined, expectedScope);
@@ -4478,6 +4481,7 @@ export class Dashboard {
         },
         "session-ref-btn--primary",
       ));
+      this.syncInsertButton(detailRefButtons[0] as HTMLButtonElement);
     }
     detailRefButtons.push(
       makeRefButton(
@@ -7231,6 +7235,7 @@ export class Dashboard {
       insertBtn.dataset.refAction = "insert";
       insertBtn.dataset.focusSlot = "insert";
       insertBtn.title = "Insert reference into active Composer";
+      this.syncInsertButton(insertBtn);
       insertBtn.setAttribute("aria-label", `Insert reference for ${entry.displayTitle}`);
       const iconSlot = element("span", "agent-ref-btn__icon");
       iconSlot.append(insertIcon());
@@ -8114,6 +8119,7 @@ export class Dashboard {
       },
     );
     this.agentListContainer.replaceChildren(treeDom);
+    this.syncInsertButtons();
     if (this.pendingLineageFocusHandle) {
       const targetHandle = this.pendingLineageFocusHandle;
       const targetNode = this.agentListContainer.querySelector<HTMLElement>(
@@ -8152,6 +8158,23 @@ export class Dashboard {
     }
   }
 
+  private insertDisabledMessage(): string {
+    return (this.host.kind === "overlay" ? this.host.insertDisabledTitle?.() : undefined) ?? "Select an active Control pane";
+  }
+
+  /** Every Insert button is on while there is a Composer to take the text, and says why it is off. */
+  private syncInsertButton(btn: HTMLButtonElement): void {
+    btn.dataset.readyTitle ??= btn.title;
+    const ready = this.host.kind === "overlay" && this.host.getInsertTarget?.() !== undefined;
+    btn.title = ready ? btn.dataset.readyTitle : this.insertDisabledMessage();
+    if (ready && btn.dataset.busy !== "true") btn.removeAttribute("aria-disabled");
+    else btn.setAttribute("aria-disabled", "true");
+  }
+
+  private syncInsertButtons(): void {
+    for (const btn of this.root.querySelectorAll<HTMLButtonElement>('[data-ref-action="insert"]')) this.syncInsertButton(btn);
+  }
+
   private insertAgentReference(opts: Readonly<{
     handle: string | undefined;
     sourceRealm: string | undefined;
@@ -8174,7 +8197,7 @@ export class Dashboard {
     const capturedTarget = this.host.getInsertTarget?.();
     const expectedScope = capturedTarget?.scope;
     if (!expectedScope) {
-      report("err", "Select an active Control pane");
+      report("err", this.insertDisabledMessage());
       return;
     }
     const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? sourceRealm;
@@ -8213,7 +8236,7 @@ export class Dashboard {
     void materializeAgentRef(handle, matOpts).then((res) => {
       delete btn.dataset.busy;
       if (mode === "icon" && btn.dataset.feedback === "pending") delete btn.dataset.feedback;
-      btn.removeAttribute("aria-disabled");
+      this.syncInsertButton(btn);
       if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
       if (res.ok) {
         const outcome = this.host.onInsertReference(res.text, liveSession, undefined, expectedScope);

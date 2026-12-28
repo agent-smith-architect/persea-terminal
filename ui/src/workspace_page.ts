@@ -66,7 +66,7 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuPreviewTarget } from "./agents_menu";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
-import type { AgentInsertTarget, AgentPaneState } from "./agent_row";
+import { QUICK_SHELL_INSERT_DISABLED_TITLE, type AgentInsertTarget, type AgentPaneState, type AgentRefInsertResult } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { presentAgentState } from "./agent_catalog";
 import { syncAgentCommands } from "./agent_commands";
@@ -1154,6 +1154,11 @@ export class WorkspacePage {
   private notesDrawer?: NotesDrawer;
   private notesButton?: HTMLButtonElement;
   private quickShellDrawer?: QuickShellDrawer;
+  /**
+   * Where the operator worked last, and so where Insert puts an agent reference.
+   * The header menu and the Dashboard take the focus before they ask.
+   */
+  private insertSurface: "workspace" | "quick_shell" = "workspace";
   private quickShellButton?: HTMLButtonElement;
   private quickShellDot?: HTMLSpanElement;
   private quickShellCount?: HTMLSpanElement;
@@ -2046,17 +2051,13 @@ export class WorkspacePage {
         onFocusCurrentPane: (session) => {
           this.focusSiblingByScope(session.draftScope);
         },
-        onInsertRef: (text, _session, expectedScope) => {
-          const bridge = this.buildWorkspaceComposerBridge(() => undefined);
-          const currentTargetId = bridge.getDefaultTargetId?.();
-          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return "target_changed";
-          return bridge.insertIntoComposer(text, expectedScope, {
-            placement: "inline",
-            beforeFocus: () => { this.agentsMenu?.close(false); },
-          });
-        },
+        onInsertRef: (text, _session, expectedScope) => (
+          this.insertAgentRef(text, expectedScope, () => { this.agentsMenu?.close(false); })
+        ),
         canInsertRef: () => Boolean(this.focusedInsertTarget()),
-        insertDisabledTitle: () => "Focus a live control pane to insert",
+        insertDisabledTitle: () => (
+          this.insertSurface === "quick_shell" ? QUICK_SHELL_INSERT_DISABLED_TITLE : "Focus a live control pane to insert"
+        ),
         getDestinationRealm: () => this.focusedPaneRealm(),
         getInsertTarget: () => this.focusedInsertTarget(),
         onActivatePastTerminal: (record: AgentRegistryRecord) => {
@@ -2719,18 +2720,16 @@ export class WorkspacePage {
     if ((event.key === "d" || event.key === "D") && this.dashboardButton) {
       event.preventDefault();
       event.stopPropagation();
-      this.pickerOverlayOpen = false;
-      this.syncPanePickerVisibility();
-      this.toggleDashboardOverlay();
+      this.leavePickerFor(() => this.toggleDashboardOverlay());
       return;
     }
     if (event.key === "a" || event.key === "A") {
       event.preventDefault();
       event.stopPropagation();
-      this.pickerOverlayOpen = false;
-      this.syncPanePickerVisibility();
-      this.closeDashboardOverlay(false);
-      this.toggleAgentsMenu();
+      this.leavePickerFor(() => {
+        this.closeDashboardOverlay(false);
+        this.toggleAgentsMenu();
+      });
       return;
     }
     if (event.key === "j" || event.key === "J") {
@@ -2756,6 +2755,17 @@ export class WorkspacePage {
         if (key) this.activatePaneFromHeader(key);
       }
     }
+  }
+
+  /**
+   * Opens something from the picker and closes the picker behind it. A pane that
+   * got the focus in between would count as where the operator works, and Insert
+   * would go there instead of to the quick shell that the keys came from.
+   */
+  private leavePickerFor(open: () => void): void {
+    this.pickerOverlayOpen = false;
+    open();
+    this.syncPanePickerVisibility();
   }
 
   private closePickerOverlayAndRestoreFocus(): void {
@@ -3058,6 +3068,7 @@ export class WorkspacePage {
   private activatePaneFromHeader(key: string, beforeFocus?: () => void): void {
     if (!this.panes.has(key)) return;
     this.designated = key;
+    this.insertSurface = "workspace";
     this.pickerOverlayOpen = false;
     if (this.view?.zoomedKey() !== undefined) {
       this.setWorkspaceZoom(key);
@@ -4758,8 +4769,13 @@ export class WorkspacePage {
 
   // A drawer that opens enters the top layer above every menu already there.
   // Menus close; the editor can hold a name or note that is not saved yet, so
-  // it stays open and moves back on top.
-  private yieldHeaderMenusToDrawer(): void {
+  // it stays open and moves back on top. So does every menu if the drawer came
+  // late and leaves the operator where they are.
+  private yieldHeaderMenusToDrawer(takesFocus = true): void {
+    if (!takesFocus) {
+      for (const menu of document.querySelectorAll<HTMLElement>("[data-header-menu-layer]")) raiseHeaderMenu(menu);
+      return;
+    }
     this.agentsMenu?.close(false);
     this.closeUsagePopover();
     if (this.switcherOpen) this.setWorkspaceSwitcherOpen(false);
@@ -5353,6 +5369,7 @@ export class WorkspacePage {
     pane.wakeToken = wakeToken;
     pane.wakeExpectedIncarnation = expectedIncarnationKey;
     this.designated = key;
+    this.insertSurface = "workspace";
     pane.initialClaimIntent = false;
     pane.cell.setRetainedSleepSurface(prevFrame !== undefined);
     pane.cell.setState(Object.freeze({
@@ -6161,6 +6178,7 @@ export class WorkspacePage {
     this.setWorkspaceZoom(undefined);
     this.applyLiveTree(result.value, true);
     this.designated = targetKey;
+    this.insertSurface = "workspace";
     this.applyFocusMarks();
     this.renderPanePicker();
     if (this.editing) {
@@ -6291,6 +6309,7 @@ export class WorkspacePage {
         paneKey = pane.cell.key;
         changed = this.designated !== pane.cell.key;
         this.designated = pane.cell.key;
+        this.insertSurface = "workspace";
         break;
       }
     }
@@ -8619,8 +8638,10 @@ export class WorkspacePage {
           }
           this.syncPanelHeaderPills();
         },
-        onPresentationChange: (open) => {
-          if (open) this.yieldHeaderMenusToDrawer();
+        onEngaged: () => { this.insertSurface = "quick_shell"; },
+        onPresentationChange: (open, takesFocus) => {
+          if (open) this.yieldHeaderMenusToDrawer(takesFocus);
+          else this.insertSurface = "workspace";
           const qs = this.quickShellDrawer;
           if (open && qs && !qs.isPhone && (qs.dock === "left" || qs.dock === "right")) {
             claimSide(this.sidePanelAdapters(), "quick-shell", qs.dock, "open");
@@ -8629,6 +8650,8 @@ export class WorkspacePage {
         },
         onStateChange: (state) => {
           this.syncQuickShellButton(state);
+          if (this.agentsMenu?.isOpen()) this.agentsMenu.sync();
+          if (this.dashboardOverlay?.isOpen) this.dashboardOverlay.syncContext();
         },
         // An agent whose shell closed must not stay in the list, or keep counting
         // as waiting, until the next poll. The drawer knows already; reloading it
@@ -8693,12 +8716,15 @@ export class WorkspacePage {
     const agent = this.quickShellAgents().find((candidate) => candidate.draftScope === draftScope);
     // Always verify server-side scope for any shell not already attached in
     // this drawer so a shell moved on another device is never pulled back.
+    const stays = drawer.watchFocus();
     const known = drawer.hasLocalEntry(draftScope) ? agent : await drawer.findShell(draftScope);
     if (this.torndown) return false;
     const homeId = workspaceIdOfScope(known?.workspaceScope);
     const home = homeId !== this.record?.workspaceId
       ? this.workspacesList.find((record) => record.workspaceId === homeId)
       : undefined;
+    // Going about in the dashboard, which is open until now, or on to another workspace is not leaving.
+    const left = !home && !(beforeFocus && this.dashboardOverlay?.isOpen) && !stays();
     if (home) {
       beforeFocus?.();
       // The switch takes effect before its first await; its panes attach later.
@@ -8709,6 +8735,7 @@ export class WorkspacePage {
     const movesFrom = confirmedMove && agent && !agent.scopeUnknown && agent.workspaceScope ? agent.workspaceScope : undefined;
     return drawer.focusShellByDraftScope(draftScope, {
       openKeep,
+      ...(left ? { takesFocus: false } : {}),
       ...(movesFrom ? { movesFrom } : {}),
       ...(beforeFocus ? { beforeFocus } : {}),
     });
@@ -9027,12 +9054,21 @@ export class WorkspacePage {
   }
 
   private focusedPaneRealm(): string | undefined {
+    if (this.insertSurface === "quick_shell") {
+      const target = this.quickShellDrawer?.activeInsertTarget();
+      if (target) return target.realm;
+    }
     const pane = (this.designated ? this.panes.get(this.designated) : undefined)
       ?? this.activePaneForSplit();
     return pane?.identity?.selector.realm ?? pane?.leaf.session.realm;
   }
 
+  /**
+   * The Composer the operator worked in last. A quick shell that takes no text
+   * gives none: the pane behind the drawer is not what they mean.
+   */
   private focusedInsertTarget(): AgentInsertTarget | undefined {
+    if (this.insertSurface === "quick_shell") return this.quickShellDrawer?.activeInsertTarget();
     const bridge = this.buildWorkspaceComposerBridge(() => undefined);
     const scope = bridge.getDefaultTargetId?.();
     if (!scope || !this.designated) return undefined;
@@ -9043,7 +9079,20 @@ export class WorkspacePage {
     const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
     if (!realm) return undefined;
     const source = pane.controller.activeSource();
-    return Object.freeze({ realm, ...(source ? { source } : {}), scope });
+    // Two workspaces can show the same session in the same pane.
+    return Object.freeze({ realm, ...(source ? { source } : {}), scope: `${this.currentQuickShellScope() ?? ""}\0${scope}` });
+  }
+
+  /**
+   * Puts an agent reference into the Composer it was meant for. Staging its file
+   * takes a while, and the operator can have gone elsewhere: then it goes nowhere.
+   */
+  private insertAgentRef(text: string, expectedScope: string | undefined, beforeFocus?: () => void): AgentRefInsertResult {
+    if (!expectedScope || this.focusedInsertTarget()?.scope !== expectedScope) return "target_changed";
+    const opts = { placement: "inline" as const, ...(beforeFocus ? { beforeFocus } : {}) };
+    if (this.insertSurface === "quick_shell" && this.quickShellDrawer) return this.quickShellDrawer.insertIntoActiveComposer(text, expectedScope, opts);
+    const bridge = this.buildWorkspaceComposerBridge(() => undefined);
+    return bridge.insertIntoComposer(text, bridge.getDefaultTargetId?.(), opts);
   }
 
   private activatePastAgentTerminal(record: AgentRegistryRecord): void {
@@ -9450,6 +9499,9 @@ export class WorkspacePage {
         },
         activeRealm: () => this.focusedPaneRealm(),
         getInsertTarget: () => this.focusedInsertTarget(),
+        insertDisabledTitle: () => (
+          this.insertSurface === "quick_shell" && !this.focusedInsertTarget() ? QUICK_SHELL_INSERT_DISABLED_TITLE : undefined
+        ),
         activeSessionScopes: () => {
           const scopes = new Set<string>();
           const snap = this.inventory.latest();
@@ -9477,17 +9529,9 @@ export class WorkspacePage {
           this.splitPaneWithSession(targetPane, session, "row");
           return true;
         },
-        onInsertReference: (text: string, _session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => {
-          // Require the explicitly designated Control pane AND exact captured
-          // incarnation target — never silently insert into a different pane or realm.
-          const bridge = this.buildWorkspaceComposerBridge(() => undefined);
-          const currentTargetId = bridge.getDefaultTargetId?.();
-          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return "target_changed";
-          return bridge.insertIntoComposer(text, expectedScope, {
-            placement: "inline",
-            ...(beforeFocus ? { beforeFocus } : {}),
-          });
-        },
+        onInsertReference: (text: string, _session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => (
+          this.insertAgentRef(text, expectedScope, beforeFocus)
+        ),
         onStageForkCommand: async (command: string, targetRealm?: string, beforeFocus?: () => void) => {
           const drawer = this.ensureQuickShellDrawer();
           if (!drawer) return "unavailable";
