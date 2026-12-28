@@ -287,13 +287,15 @@ async function runStandalone(browser, watched) {
     await seed(fixture);
     const { context, page } = await openPage(browser, { viewport: { width: 1100, height: 720 } }, watched);
     const overlapped = new Set();
-    await openStandalone(page, fixture.origin);
+    await page.goto(fixture.origin);
+    await page.locator("#dashboard-sessions .session-card").first().waitFor();
     for (const dock of ["right", "bottom", "left", "top"]) {
       await setDock(page, dock);
       await openStandalone(page, fixture.origin);
       await openQuickShell(page, "button.persea-unified-quick-shell");
       await exerciseMenus(page, STANDALONE_MENUS, `terminal, Quick Shell ${dock},`, overlapped);
       await page.locator("button.persea-unified-quick-shell").click();
+      await page.waitForFunction(() => /running/.test(document.querySelector("button.persea-unified-agents")?.getAttribute("aria-label") || ""));
     }
     for (const { name } of STANDALONE_MENUS) assert.ok(overlapped.has(name), `${name} never overlapped a drawer in the terminal view`);
     await context.close();
@@ -301,13 +303,15 @@ async function runStandalone(browser, watched) {
     // A tablet docks Quick Shell too, and there the sheet is the main menu.
     const touch = { hasTouch: true, ...(ENGINE === "firefox" ? {} : { isMobile: true }) };
     const tablet = await openPage(browser, { viewport: { width: 1024, height: 768 }, ...touch }, watched);
-    await openStandalone(tablet.page, fixture.origin);
+    await tablet.page.goto(fixture.origin);
+    await tablet.page.locator("#dashboard-sessions .session-card").first().waitFor();
     await setDock(tablet.page, "bottom");
     await openStandalone(tablet.page, fixture.origin);
     if (await tablet.page.locator("button.persea-unified-quick-shell").isVisible()) {
       await openQuickShell(tablet.page, "button.persea-unified-quick-shell");
       await exerciseMenus(tablet.page, STANDALONE_MENUS, "tablet terminal, Quick Shell bottom,", new Set());
     }
+    await tablet.page.waitForFunction(() => /running/.test(document.querySelector("button.persea-unified-agents")?.getAttribute("aria-label") || ""));
     await tablet.context.close();
 
     for (const [width, height] of [[320, 640], [390, 844], [430, 932], [844, 390]]) {

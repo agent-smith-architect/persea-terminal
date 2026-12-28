@@ -457,6 +457,7 @@ export class WorkspaceInventory {
         }
         return this.current;
       }).finally(() => { if (this.inflight?.promise === promise) this.inflight = undefined; });
+      promise.catch(() => undefined);
       this.inflight = Object.freeze({ readOrder, promise });
     }
     return this.detachable(this.inflight.promise, signal);
