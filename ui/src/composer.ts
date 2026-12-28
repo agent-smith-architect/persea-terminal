@@ -24,29 +24,40 @@ import {
   type ComposerStagedImage,
 } from "./composer_attachments";
 import {
-  COMPOSER_HISTORY_STORAGE_KEY,
   clearComposerHistory,
   countComposerHistory,
+  finishComposerInsert,
   formatComposerHistoryMeta,
   formatComposerHistoryPreview,
+  hasUnstoredComposerPrompt,
   listComposerHistory,
-  recordComposerHistory,
+  newComposerHistoryId,
+  recordUnsentComposerPrompt,
+  recoverComposerInserts,
   removeComposerHistoryEntry,
   subscribeComposerHistory,
   type ComposerHistoryEntry,
   type ComposerHistoryFilter,
+  type ComposerHistoryState,
 } from "./composer_history";
 import {
   formatComposerInsertSummary,
+  readComposerSessionClosed,
   readComposerSessionOpen,
+  saveComposerSessionClosed,
   saveComposerSessionOpen,
 } from "./composer_session_state";
 import {
   MAX_COMPOSER_DRAFT_AGE_MS,
-  MAX_COMPOSER_DRAFT_ENTRY_BYTES,
-  deleteStoredComposerDraft,
-  readStoredComposerDraft,
-  writeStoredComposerDraft,
+  composerDraftFitsStorage,
+  composerDraftKey,
+  holdComposerInsert,
+  readComposerDraft,
+  releaseComposerInsert,
+  saveComposerDraft,
+  type ComposerDraftRecord,
+  type ComposerPendingInsert,
+  type StoredComposerDraft,
 } from "./composer_draft_store";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import type { InputDelivery } from "./input_results";
@@ -210,12 +221,21 @@ type ChipView = Readonly<{
   cleanups: ReadonlyArray<() => void>;
 }>;
 
-type StoredDraft = Readonly<{
-  text: string;
-  mode: "prose" | "code";
-  size: "compact" | "expanded";
-  savedAt: number;
-}>;
+type InsertInFlight = ComposerPendingInsert & Readonly<{ images: number; stashedDraft: string; enter: boolean }>;
+
+const INSERT_OUTCOMES: Readonly<Record<InputDelivery, ComposerHistoryState>> = Object.freeze({
+  written: "sent", not_written: "not_sent", partial: "uncertain", uncertain: "uncertain",
+});
+
+// What Recent prompts says about text that was not confirmed.
+const HISTORY_WARNINGS: Readonly<Partial<Record<ComposerHistoryState, Readonly<{ badge: string; title: string; label: string }>>>> = Object.freeze({
+  not_sent: { badge: "Not sent", title: "Nothing of this reached the terminal", label: "not sent" },
+  uncertain: {
+    badge: "Delivery unknown \u2014 check terminal",
+    title: "It may have run already \u2014 check the terminal before inserting it again",
+    label: "delivery unknown, check the terminal",
+  },
+});
 
 const COMPOSER_GUARD_CONFIRM_DELAY_MS = 400;
 const INSERT_LABEL = "Insert into terminal without running it";
@@ -254,12 +274,12 @@ export function pasteFrameBytes(text: string, bracketedPasteMode: boolean): numb
     + (shouldFrameBracketedPaste(text, bracketedPasteMode) ? 12 : 0);
 }
 
-const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
 // Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
 // CSS-free for standalone esbuild test harnesses).
 const MAX_COMPOSER_INPUT_BYTES = 262_144;
-const MAX_STORED_AGE_MS = MAX_COMPOSER_DRAFT_AGE_MS;
 const SAVE_DEBOUNCE_MS = 200;
+// Steady typing never pauses for the debounce; it is saved at least this often.
+const SAVE_MAX_WAIT_MS = 1_000;
 const HISTORY_CLEAR_ARM_GUARD_MS = 400;
 const SMART_PUNCTUATION = /[\u2014\u2013\u201c\u201d\u2018\u2019]/;
 const SMART_PUNCTUATION_GLOBAL = /[\u2014\u2013\u201c\u201d\u2018\u2019]/g;
@@ -339,7 +359,6 @@ export class Composer {
   private readonly clearButton: HTMLButtonElement;
   private readonly sendButton: HTMLButtonElement;
   private currentScope: string | undefined;
-  private storageKey: string | undefined;
   private stageImage: ComposerOptions["stageImage"];
   private readonly symbolic: boolean;
   private readonly resizeObserver: ResizeObserver | undefined;
@@ -371,8 +390,17 @@ export class Composer {
   private lastDraftPresence: boolean | undefined;
   private storageDegraded = false;
   private draftDirty = false;
+  // Another tab stored a newer draft while this one could not take it.
+  private draftDeferred = false;
+  // The stored draft that this tab last wrote or showed, whether it wrote it,
+  // and when the last one that it did not write was saved.
   private lastSyncedDraftAt = 0;
+  private lastSyncedText = "";
+  private wroteStoredDraft = false;
+  private seenDraftAt = 0;
   private saveTimer: number | undefined;
+  private unsavedSince: number | undefined;
+  private composing = false;
   private measureFrame: number | undefined;
   private focusRevealFrame: number | undefined;
   private typographyRestoreFrame: number | undefined;
@@ -400,9 +428,10 @@ export class Composer {
   private lastSentImages = 0;
   // The one Insert waiting to hear what became of it (input_results.ts).
   // While it waits, Insert and Restore are held back, so the same text cannot
-  // go twice; a rescope abandons it. The notice says what happened to an
-  // Insert that did not, or may not, have reached the terminal.
-  private pendingInsert: Readonly<{ text: string; images: number; scope: string; stashedDraft: string; enter: boolean }> | undefined;
+  // go twice; a rescope abandons it. Its text is held in storage until
+  // then, so a reload finds it. The notice says what happened to an Insert
+  // that did not, or may not, have reached the terminal.
+  private pendingInsert: InsertInFlight | undefined;
   private delivery: "pending" | "written" | "failed" = "written";
   private deliveryNotice = "";
   private lastRestoreDroppedImages = false;
@@ -447,12 +476,9 @@ export class Composer {
     this.fontSize = options.initialComposerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.stageImage = options.stageImage;
     this.currentScope = options.storageScope;
-    this.storageKey = options.storageScope === undefined
-      ? undefined
-      : `${DRAFT_STORAGE_PREFIX}${options.storageScope}`;
     this.heightScope = options.heightScope ?? options.storageScope;
     this.heightOverride = readComposerHeightOverride(this.heightScope);
-    this.storageDegraded = this.storageKey === undefined;
+    this.storageDegraded = this.currentScope === undefined;
     const preferences = options.preferences();
     this.density = preferences.composer.density;
     this.mode = "code";
@@ -594,7 +620,7 @@ export class Composer {
 
     const historyFooter = document.createElement("div");
     historyFooter.className = "attachment-page__composer-history-footer";
-    historyFooter.textContent = "Stored in this browser \u00b7 expires after 24h \u00b7 never auto-inserts";
+    historyFooter.textContent = "Stored in this browser \u00b7 expires after 72h \u00b7 never auto-inserts";
 
     this.historyPopover.append(historyHeader, this.historyList, this.historyEmpty, historyFooter);
 
@@ -631,6 +657,8 @@ export class Composer {
       ? "Enter adds a line only."
       : "Write or dictate, then Insert. Enter makes a new line — it does not run anything. Drafts stay in this tab until inserted or cleared.";
     this.textarea.addEventListener("input", this.onInput);
+    this.textarea.addEventListener("compositionstart", this.onComposition);
+    this.textarea.addEventListener("compositionend", this.onComposition);
     this.textarea.addEventListener("keydown", this.onTextareaKeydown);
     this.textarea.addEventListener("focus", this.onTextareaFocus);
     this.textarea.addEventListener("pointerdown", this.onTextareaPointerDown);
@@ -743,8 +771,8 @@ export class Composer {
         designatePane: options.designatePane,
         fits: value => {
           if (!this.fitsDraft(value)) return { message: "Draft exceeds the 256 KiB paste limit. Trim it before inserting." };
-          if (new TextEncoder().encode(this.serializeStoredDraft(value, Date.now())).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
-            return { message: "Draft exceeds offline reload storage (128 KiB). Trim it or choose Add anyway to continue without offline recovery.", allowOverride: true };
+          if (!composerDraftFitsStorage(value)) {
+            return { message: "Draft exceeds offline reload storage (about 128K characters). Trim it or choose Add anyway to continue without offline recovery.", allowOverride: true };
           }
         },
         changed: () => { if (!this.destroyed) this.render(); },
@@ -793,8 +821,8 @@ export class Composer {
     this.options.page.style.setProperty("--persea-composer-font-size", `${this.fontSize}px`);
     this.options.page.dataset.composerFont = String(this.fontSize);
     // Reopen silently (without focusing the textarea / popping the mobile
-    // keyboard) only when a non-empty persisted draft was actually recovered.
-    if (this.currentScope !== undefined && this.textValue.length > 0) {
+    // keyboard) when a draft was recovered or the operator left it open.
+    if (this.currentScope !== undefined && this.opensByItself()) {
       this.setOpen(true, false);
     }
     this.render();
@@ -815,6 +843,7 @@ export class Composer {
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.endTextareaGestures);
     window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("pageshow", this.onPageShow);
     this.textarea.addEventListener("blur", this.onTextareaBlur);
     this.resizeObserver = typeof ResizeObserver === "function"
       ? new ResizeObserver(() => {
@@ -888,7 +917,9 @@ export class Composer {
   // Flush the old session's local draft before changing scope, drop every
   // staged image (its server object expires independently), then restore only
   // the new session's own draft. The stage callback is replaced in the same
-  // synchronous task, so an image can never cross session authority.
+  // synchronous task, so an image can never cross session authority. Text
+  // written before the first scope arrived has no session yet: it stays, or
+  // moves to Recent prompts when the session has a draft already.
   rescope(
     storageScope: string | undefined,
     stageImage?: ComposerOptions["stageImage"],
@@ -907,14 +938,18 @@ export class Composer {
     this.resetHistoryBrowse();
     this.scopeGeneration += 1;
     this.flushStoredDraft();
+    this.keepUnsentText(prevScope ?? storageScope);
     this.clearAttachments();
+    const unscopedText = prevScope === undefined && storageScope !== undefined ? this.textValue : "";
     this.currentScope = storageScope;
-    this.storageKey = storageScope === undefined ? undefined : `${DRAFT_STORAGE_PREFIX}${storageScope}`;
     this.heightScope = heightScope ?? storageScope;
     this.heightOverride = readComposerHeightOverride(this.heightScope);
     this.stageImage = stageImage;
     if (this.attachButton) this.attachButton.hidden = stageImage === undefined;
-    this.setText("");
+    if (unscopedText === "") {
+      this.setText("");
+      this.composing = false;
+    }
     this.textarea.style.height = "";
     this.lastRestore = "";
     this.deliveryRecoveryPending = false;
@@ -922,17 +957,24 @@ export class Composer {
     this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
-    this.pendingInsert = undefined;
     this.delivery = "written";
     this.deliveryNotice = "";
     delete this.panel.dataset.sentReopened;
-    this.storageDegraded = this.storageKey === undefined;
+    this.storageDegraded = this.currentScope === undefined;
     this.draftDirty = false;
+    this.draftDeferred = false;
     this.lastSyncedDraftAt = 0;
+    this.lastSyncedText = "";
+    this.wroteStoredDraft = false;
+    this.seenDraftAt = 0;
     this.restoreStoredDraft();
+    if (unscopedText !== "") {
+      if (this.textValue === unscopedText) this.flushStoredDraft(true);
+      else if (!this.listUnsent(unscopedText)) this.replacedDraftUndo = unscopedText;
+    }
     this.syncResizeTarget(this.options.preferences());
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
-    this.setOpen(this.textValue.length > 0 || readComposerSessionOpen(storageScope), false);
+    this.setOpen(this.opensByItself(), false);
     this.render();
   }
 
@@ -1240,12 +1282,14 @@ export class Composer {
     if (this.destroyed) return "none";
     if (this.draftDirty) {
       // Settle any debounced persistence before reporting durability so a newly
-      // pasted >128 KiB draft or storage failure is detected immediately, and a
+      // pasted oversized draft or storage failure is detected immediately, and a
       // draft edited back below the limit clears stale degraded state.
       this.flushStoredDraft();
     }
     const hasAttachments = this.attachments.length > 0;
-    const hasNonDurableText = this.storageDegraded && this.textValue.length > 0;
+    const hasNonDurableText = (this.storageDegraded && this.textValue.length > 0)
+      || hasUnstoredComposerPrompt(this.currentScope, { retry: true })
+      || [this.replacedDraftUndo, this.lastRestoreStashedDraft].some((text) => text.trim() !== "" && !this.listsPrompt(text));
     if (hasAttachments && hasNonDurableText) return "both";
     if (hasAttachments) return "attachments";
     if (hasNonDurableText) return "text";
@@ -1268,12 +1312,13 @@ export class Composer {
     this.settleDrag();
     this.setHistoryOpen(false);
     this.flushStoredDraft();
+    this.keepUnsentText(this.currentScope);
     this.removeInset(false);
     this.destroyed = true;
     this.scopeGeneration += 1;
     this.clearAttachments();
     this.insetGeneration += 1;
-    if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
+    this.cancelSave();
     if (this.historyClearConfirmTimer !== undefined) window.clearTimeout(this.historyClearConfirmTimer);
     if (this.historyCopyResetTimer !== undefined) window.clearTimeout(this.historyCopyResetTimer);
     if (this.measureFrame !== undefined) window.cancelAnimationFrame(this.measureFrame);
@@ -1286,8 +1331,11 @@ export class Composer {
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("blur", this.endTextareaGestures);
     window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("pageshow", this.onPageShow);
     this.textarea.removeEventListener("blur", this.onTextareaBlur);
     this.textarea.removeEventListener("input", this.onInput);
+    this.textarea.removeEventListener("compositionstart", this.onComposition);
+    this.textarea.removeEventListener("compositionend", this.onComposition);
     this.textarea.removeEventListener("keydown", this.onTextareaKeydown);
     this.textarea.removeEventListener("focus", this.onTextareaFocus);
     this.textarea.removeEventListener("pointerdown", this.onTextareaPointerDown);
@@ -1579,10 +1627,17 @@ export class Composer {
     ], nowMs);
   }
 
+  // Left open, or with a draft that the operator has not closed it on.
+  private opensByItself(): boolean {
+    return readComposerSessionOpen(this.currentScope)
+      || (this.textValue.length > 0 && !readComposerSessionClosed(this.currentScope));
+  }
+
   private setOpen(open: boolean, persistScope = true): void {
     if (this.openState === open) return;
     if (persistScope && this.currentScope !== undefined) {
       saveComposerSessionOpen(this.currentScope, open);
+      saveComposerSessionClosed(this.currentScope, !open && this.textValue.length > 0);
     }
     this.openState = open;
     if (!open) this.closeOverflow?.();
@@ -1692,7 +1747,10 @@ export class Composer {
     // TTL, and restoring a chip whose file may be gone would lie. If the
     // operator loaded a history prompt over an unsent draft, keep that unsent
     // draft on pending so a confirmed Insert still lets Restore bring it back.
-    const pending = Object.freeze({
+    const pending: InsertInFlight = Object.freeze({
+      id: newComposerHistoryId(now),
+      startedAt: now,
+      draftAt: this.lastSyncedDraftAt,
       text: normalizeComposedText(this.text()),
       images: stagedCount(this.attachments),
       scope: this.currentScope ?? "",
@@ -1703,8 +1761,11 @@ export class Composer {
     this.deliveryNotice = "";
     this.setHistoryOpen(false);
     this.resetHistoryBrowse();
+    // Before the terminal can have it: from here on a crash must find it.
+    const held = pending.scope === "" || pending.text.trim() === "" || holdComposerInsert(pending);
     const result = this.options.inject(payload, event, (delivery) => this.delivered(pending, delivery), pressEnter);
     if (result !== "SENT") {
+      releaseComposerInsert(pending.id);
       this.pendingInsert = undefined;
       this.contentState = "blocked";
       // Settle any pending debounced draft flush BEFORE showing the refusal
@@ -1727,7 +1788,15 @@ export class Composer {
     this.setText("");
     this.textarea.style.height = "";
     this.clearAttachments();
-    this.deleteStoredDraft();
+    if (held) this.clearStoredDraft();
+    else {
+      // Storage took no copy. The stored draft stays until the outcome is
+      // stored, and Recent prompts shows what only this tab has.
+      this.cancelSave();
+      this.draftDirty = false;
+      this.storageFailures += 1;
+      this.recordHistory(() => finishComposerInsert(pending, "uncertain"));
+    }
     this.contentState = "sent";
     this.delivery = "pending";
     this.sends += 1;
@@ -1744,11 +1813,13 @@ export class Composer {
   // is already in the terminal prompt invites accidental double insertion.
   // Once confirmed written and untouched, the composer closes immediately to
   // reclaim terminal height and confirms via an out-of-flow receipt toast.
-  private delivered(
-    pending: Readonly<{ text: string; images: number; scope: string; stashedDraft: string; enter: boolean }>,
-    delivery: InputDelivery,
-  ): void {
-    if (this.destroyed || this.pendingInsert !== pending) return;
+  private delivered(pending: InsertInFlight, delivery: InputDelivery): void {
+    if (this.destroyed || this.pendingInsert !== pending) {
+      // The session or the page changed meanwhile, and the Insert is listed
+      // under its own session as unknown. Now it is known.
+      finishComposerInsert(pending, INSERT_OUTCOMES[delivery]);
+      return;
+    }
     this.pendingInsert = undefined;
     if (delivery === "written") {
       this.delivery = "written";
@@ -1759,14 +1830,7 @@ export class Composer {
       this.replacedDraftUndo = "";
       this.lastRestoreStashedDraft = "";
       this.lastRestoreDroppedImages = false;
-      if (pending.text.trim().length > 0 && pending.scope.length > 0) {
-        this.mutatingHistory = true;
-        try {
-          recordComposerHistory(pending.text, pending.scope);
-        } finally {
-          this.mutatingHistory = false;
-        }
-      }
+      this.recordHistory(() => finishComposerInsert(pending, "sent"));
       const summary = formatComposerInsertSummary("Inserted", this.lastSentTextLength, this.lastSentImages, pending.enter);
       const untouched = this.contentState === "sent"
         && this.text().length === 0
@@ -1788,7 +1852,8 @@ export class Composer {
       return;
     }
     this.delivery = "failed";
-    const untouched = this.contentState === "sent" && this.text().length === 0 && this.attachments.length === 0;
+    const untouched = this.contentState === "sent" && this.text().length === 0 && this.attachments.length === 0
+      && this.unseenDraft() === undefined;
     if (delivery === "not_written" && untouched) {
       this.setText(pending.text);
       this.deliveryRecoveryPending = false;
@@ -1796,9 +1861,16 @@ export class Composer {
       this.lastRestoreStashedDraft = "";
       this.restoredWithoutImages = pending.images > 0;
       this.contentState = "draft";
-      this.scheduleStoredDraft();
+      this.draftDirty = true;
+      if (!this.flushStoredDraft(true)) this.recordHistory(() => finishComposerInsert(pending, "not_sent"));
+      else {
+        releaseComposerInsert(pending.id);
+        // Another tab can have found it and listed it as unknown.
+        this.recordHistory(() => removeComposerHistoryEntry(pending.id));
+      }
       this.deliveryNotice = "Not inserted \u2014 nothing reached the terminal. Your text is back.";
     } else {
+      this.recordHistory(() => finishComposerInsert(pending, INSERT_OUTCOMES[delivery]));
       this.lastRestore = pending.text;
       this.deliveryRecoveryPending = pending.text.length > 0;
       this.lastRestoreStashedDraft = pending.stashedDraft;
@@ -1813,6 +1885,50 @@ export class Composer {
     }
     if (!this.openState) this.setOpen(true);
     this.render();
+  }
+
+  private recordHistory<T>(record: () => T): T {
+    this.mutatingHistory = true;
+    try {
+      return record();
+    } finally {
+      this.mutatingHistory = false;
+    }
+  }
+
+  private listsPrompt(text: string): boolean {
+    return listComposerHistory({ scope: this.currentScope, filter: "session" }).some((entry) => entry.text === text);
+  }
+
+  // A draft that something else replaces waits in Recent prompts, unless that
+  // has the text already. False when only this tab holds it.
+  private listUnsent(text: string): boolean {
+    if (text.trim() === "" || this.listsPrompt(text)) return true;
+    return this.currentScope !== undefined && this.recordHistory(() => recordUnsentComposerPrompt(text, this.currentScope));
+  }
+
+  // The draft has this text again. It leaves the list once that is stored.
+  private unlistRestored(text: string): void {
+    if (!this.flushStoredDraft(true)) return;
+    for (const { id, state, text: listed } of listComposerHistory({ scope: this.currentScope, filter: "session" })) {
+      if (state === "not_sent" && listed === text) this.recordHistory(() => removeComposerHistoryEntry(id));
+    }
+  }
+
+  // Before the session or the composer goes: an open Insert, and text that only
+  // this tab still holds. Text that was cleared is meant to go.
+  private keepUnsentText(scope: string | undefined): void {
+    const insert = this.pendingInsert;
+    this.pendingInsert = undefined;
+    if (insert) this.recordHistory(() => finishComposerInsert({ ...insert, scope: insert.scope || (scope ?? "") }, "uncertain"));
+    if (this.currentScope !== undefined) {
+      if (this.storageDegraded) this.listUnsent(this.textValue);
+      return;
+    }
+    // Without a session, nothing could list what a history prompt replaced.
+    for (const text of [insert?.stashedDraft ?? "", this.replacedDraftUndo, this.lastRestoreStashedDraft]) {
+      if (text !== "") this.recordHistory(() => recordUnsentComposerPrompt(text, scope));
+    }
   }
 
   private render(forcedStatus?: string): void {
@@ -1836,7 +1952,7 @@ export class Composer {
     this.panel.dataset.size = this.size;
     const storageHint = this.storageDegraded && this.textValue.length > 0 && this.contentState !== "sent"
       ? "Draft held in this tab only"
-      : "";
+      : hasUnstoredComposerPrompt(this.currentScope) ? "Recent prompts has text held in this tab only" : "";
     const punctuationHint = SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
     const uploadHint = attachmentUploadBlockReason(this.attachments) ?? "";
     const failureHint = attachmentFailureStatus(this.attachments);
@@ -1899,6 +2015,7 @@ export class Composer {
       this.options.onDraftPresenceChange?.(hasContent);
     }
     if (!this.dictation?.busy && !this.holdDictationHeight) this.scheduleAutoGrow();
+    this.followDeferredDraft();
   }
 
   private renderSendLabel(): void {
@@ -2308,56 +2425,64 @@ export class Composer {
   }
 
   private scheduleStoredDraft(): void {
+    const now = Date.now();
+    const unsavedSince = this.unsavedSince ?? now;
+    this.cancelSave();
     this.draftDirty = true;
-    if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
+    this.unsavedSince = unsavedSince;
     this.saveTimer = window.setTimeout(() => {
-      this.saveTimer = undefined;
       this.flushStoredDraft();
-    }, SAVE_DEBOUNCE_MS);
+      this.followDeferredDraft();
+    }, Math.max(0, Math.min(SAVE_DEBOUNCE_MS, unsavedSince + SAVE_MAX_WAIT_MS - now)));
   }
 
-  private serializeStoredDraft(text: string, savedAt: number): string {
-    return JSON.stringify({ text, mode: this.mode, size: this.size, savedAt } satisfies StoredDraft);
+  // One timer serves both limits, the pause and the longest wait.
+  private cancelSave(): void {
+    if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    this.unsavedSince = undefined;
+  }
+
+  // Later than what this tab last stored or saw, also when the clock was set back.
+  private nextSavedAt(): number {
+    return Math.max(Date.now(), this.lastSyncedDraftAt + 1);
   }
 
   private flushStoredDraft(force = false): boolean {
-    if (this.saveTimer !== undefined) {
-      window.clearTimeout(this.saveTimer);
-      this.saveTimer = undefined;
-    }
+    this.cancelSave();
     // Never let an unmodified or empty sibling tab erase or resurrect a draft
     // written or sent by another tab on the same session incarnation.
-    if (!force && !this.draftDirty) {
+    if (!force && !this.draftDirty && !this.draftWasEvicted()) {
       return !this.storageDegraded;
     }
     const wasDegraded = this.storageDegraded;
     const text = this.text();
     if (text.length === 0) {
-      this.draftDirty = false;
-      this.lastSyncedDraftAt = Date.now();
-      this.deleteStoredDraft();
+      this.clearStoredDraft();
       return true;
     }
-    if (!this.storageKey) {
+    if (this.currentScope === undefined) {
       this.storageDegraded = true;
       if (!wasDegraded) this.render();
       return false;
     }
-    const savedAt = Date.now();
-    const value = this.serializeStoredDraft(text, savedAt);
-    if (new TextEncoder().encode(value).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
-      this.storageDegraded = true;
-      this.storageFailures += 1;
-      if (!wasDegraded) this.render();
-      return false;
-    }
-    const result = writeStoredComposerDraft(this.storageKey, value, savedAt);
+    // Both tabs were edited at once: this text replaces the other one, which
+    // stays in Recent prompts.
+    const unseen = this.unseenDraft();
+    const replaces = unseen !== undefined && unseen.text !== text;
+    if (replaces) this.listUnsent(unseen.text);
+    if (unseen) this.noteStoredDraft(unseen);
+    this.draftDeferred = false;
+    const savedAt = this.nextSavedAt();
+    const result = saveComposerDraft(this.currentScope, { text, mode: this.mode, size: this.size, savedAt, seenAt: this.seenDraftAt });
     if (result.stored) {
       this.draftDirty = false;
       this.lastSyncedDraftAt = savedAt;
+      this.lastSyncedText = text;
+      this.wroteStoredDraft = true;
       this.storageDegraded = !result.durable;
       this.storageWrites += 1;
-      if (this.storageDegraded !== wasDegraded) this.render();
+      if (replaces || this.storageDegraded !== wasDegraded) this.render();
       return result.durable;
     }
     this.storageDegraded = true;
@@ -2366,47 +2491,116 @@ export class Composer {
     return false;
   }
 
+  // Drafts of other sessions can take this one's place in storage, or an older
+  // one of another tab that wrote at the same time. It is still on screen here,
+  // so it is stored again before the page can go.
+  private draftWasEvicted(): boolean {
+    if (this.textValue.length === 0 || this.currentScope === undefined
+      || Date.now() - this.lastSyncedDraftAt > MAX_COMPOSER_DRAFT_AGE_MS) return false;
+    const { draft, generation } = this.readStoredDraft(this.currentScope);
+    return draft ? draft.savedAt < this.lastSyncedDraftAt : generation <= this.lastSyncedDraftAt;
+  }
+
+  private readStoredDraft(scope: string): StoredComposerDraft {
+    const stored = readComposerDraft(scope);
+    // What a newer draft of the previous version replaced. This tab's own text
+    // is its caller's to keep.
+    if (stored.displaced !== undefined && stored.displaced !== this.lastSyncedText) this.listUnsent(stored.displaced);
+    return stored;
+  }
+
+  private noteStoredDraft(draft: ComposerDraftRecord): void {
+    this.lastSyncedDraftAt = Math.max(this.lastSyncedDraftAt, draft.savedAt);
+    this.lastSyncedText = draft.text;
+    this.wroteStoredDraft = false;
+    this.seenDraftAt = draft.savedAt;
+  }
+
   private restoreStoredDraft(): void {
-    if (!this.storageKey) return;
-    try {
-      const { raw, durable } = readStoredComposerDraft(this.storageKey);
-      if (raw === null) return;
-      const parsed = JSON.parse(raw) as Partial<StoredDraft>;
-      if (typeof parsed.text !== "string"
-        || (parsed.mode !== "prose" && parsed.mode !== "code")
-        || (parsed.size !== "compact" && parsed.size !== "expanded")
-        || typeof parsed.savedAt !== "number"
-        || !Number.isFinite(parsed.savedAt)) {
-        throw new Error("stored composer draft is malformed");
-      }
-      if (Date.now() - parsed.savedAt > MAX_STORED_AGE_MS || parsed.savedAt > Date.now() + 60_000) {
-        deleteStoredComposerDraft(this.storageKey);
-        return;
-      }
-      if (new TextEncoder().encode(raw).byteLength > MAX_COMPOSER_DRAFT_ENTRY_BYTES) {
-        deleteStoredComposerDraft(this.storageKey);
-        throw new Error("stored composer draft is oversized");
-      }
-      this.setText(parsed.text);
-      this.mode = "code";
-      if (this.heightOverride === null) this.size = parsed.size;
-      this.draftDirty = false;
-      this.lastSyncedDraftAt = parsed.savedAt;
-      this.storageDegraded = !durable;
-    } catch {
-      try { deleteStoredComposerDraft(this.storageKey); } catch { /* already degraded */ }
+    const scope = this.currentScope;
+    if (scope === undefined) return;
+    // The page that waited for these is gone. If it is another tab that still
+    // waits, its answer corrects the entry.
+    this.recordHistory(() => recoverComposerInserts({ scope }));
+    const { draft, durable } = this.readStoredDraft(scope);
+    if (!draft) return;
+    this.noteStoredDraft(draft);
+    this.storageDegraded = !durable;
+    if (draft.text === "") return;
+    this.setText(draft.text);
+    this.mode = "code";
+    if (this.heightOverride === null) this.size = draft.size;
+  }
+
+  // An explicit clear: other tabs on this session clear theirs too. A draft
+  // that one of them stored since is not the one that was cleared here.
+  private clearStoredDraft(): void {
+    this.cancelSave();
+    this.draftDirty = false;
+    this.wroteStoredDraft = false;
+    if (this.currentScope === undefined) return;
+    const unseen = this.unseenDraft();
+    if (unseen) {
+      // It is shown as soon as it can be, also when its clock ran behind.
+      this.lastSyncedDraftAt = Math.min(this.lastSyncedDraftAt, unseen.savedAt - 1);
+      this.draftDeferred = true;
+      return;
+    }
+    this.draftDeferred = false;
+    this.lastSyncedDraftAt = this.nextSavedAt();
+    this.lastSyncedText = "";
+    if (!saveComposerDraft(this.currentScope, {
+      text: "", mode: this.mode, size: this.size, savedAt: this.lastSyncedDraftAt, seenAt: this.seenDraftAt,
+    }).stored) {
       this.storageDegraded = true;
       this.storageFailures += 1;
     }
   }
 
-  private deleteStoredDraft(): void {
-    this.draftDirty = false;
-    if (!this.storageKey) return;
-    if (!deleteStoredComposerDraft(this.storageKey)) {
-      this.storageDegraded = true;
-      this.storageFailures += 1;
+  // Whether a draft from elsewhere may replace what is in the box: nothing in
+  // it is unsaved, in use, or waiting for an answer.
+  private mayReplaceDraft(): boolean {
+    return !this.draftDirty && this.pendingInsert === undefined && this.contentState !== "guard"
+      && !this.composing && !this.dictation?.busy && this.historyBrowseIndex < 0;
+  }
+
+  // Another tab's newer draft, or its clear (it sent or cleared the draft).
+  // Nothing stored says neither: other sessions took its place, or it expired.
+  private followStoredDraft(): void {
+    this.draftDeferred = false;
+    if (this.destroyed || this.currentScope === undefined) return;
+    const { draft } = this.readStoredDraft(this.currentScope);
+    if (!draft) return;
+    if (draft.savedAt < this.lastSyncedDraftAt) {
+      this.flushStoredDraft();
+      return;
     }
+    if (draft.savedAt === this.lastSyncedDraftAt && draft.text === this.lastSyncedText) return;
+    if (draft.text !== this.textValue && !this.mayReplaceDraft()) {
+      this.draftDeferred = true;
+      return;
+    }
+    // Its tab had not seen the text that it replaced, so that is still wanted.
+    // A clear that does not say may be of this text, or its Insert.
+    const seenAt = draft.seenAt ?? (draft.text === "" ? Infinity : 0);
+    if (this.wroteStoredDraft && draft.text !== this.lastSyncedText && seenAt < this.lastSyncedDraftAt) this.listUnsent(this.lastSyncedText);
+    this.noteStoredDraft(draft);
+    if (draft.text === this.textValue) return;
+    this.setText(draft.text);
+    this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+    this.render();
+  }
+
+  private followDeferredDraft(): void {
+    if (this.draftDeferred && this.mayReplaceDraft()) this.followStoredDraft();
+  }
+
+  // A draft that another tab stored and this box has not shown. Its event can
+  // still be on the way, so storage is asked.
+  private unseenDraft(): ComposerDraftRecord | undefined {
+    if (this.currentScope === undefined) return undefined;
+    const { draft } = this.readStoredDraft(this.currentScope);
+    return draft && draft.text !== "" && draft.text !== this.lastSyncedText ? draft : undefined;
   }
 
   private defaultResizePercent(): number {
@@ -2574,6 +2768,7 @@ export class Composer {
       && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End" || event.key === "PageUp" || event.key === "PageDown")
     ) {
       this.resetHistoryBrowse();
+      this.followDeferredDraft();
     }
   };
   private readonly onFix: EventListener = (event) => {
@@ -2598,7 +2793,7 @@ export class Composer {
     // Preserve an earlier unsent draft that was replaced by a history load
     // (the history prompt itself remains in History). Ordinary Clear undo is
     // distinct from unresolved delivery failure recovery.
-    this.lastRestore = this.replacedDraftUndo.length > 0 ? this.replacedDraftUndo : this.text();
+    this.lastRestore = this.replacedDraftUndo || this.text();
     this.deliveryRecoveryPending = false;
     this.replacedDraftUndo = "";
     this.lastRestoreStashedDraft = "";
@@ -2607,7 +2802,7 @@ export class Composer {
     this.deliveryNotice = "";
     this.clearAttachments();
     this.setText("");
-    this.deleteStoredDraft();
+    this.clearStoredDraft();
     this.contentState = "empty";
     this.render();
   };
@@ -2636,7 +2831,7 @@ export class Composer {
       this.deliveryNotice = "";
       this.contentState = this.hasInsertableContent() ? "draft" : "empty";
       this.restores += 1;
-      this.scheduleStoredDraft();
+      this.unlistRestored(previous);
       this.render();
       this.restoreTextareaFocus();
       this.textarea.setSelectionRange(previous.length, previous.length);
@@ -2657,7 +2852,7 @@ export class Composer {
     this.deliveryNotice = "";
     this.contentState = "draft";
     this.restores += 1;
-    this.scheduleStoredDraft();
+    this.unlistRestored(restored);
     this.render();
     this.restoreTextareaFocus();
   };
@@ -2718,7 +2913,8 @@ export class Composer {
     if (event.key === "ArrowUp") {
       if (this.historyBrowseIndex === -1) {
         if (this.textarea.value.length !== 0) return;
-        const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: "session" });
+        // Text that may have run already is only in the list, with its warning.
+        const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: "session" }).filter((entry) => entry.state !== "uncertain");
         if (entries.length === 0) return;
         event.preventDefault();
         this.historyBrowseEntries = entries;
@@ -2747,7 +2943,7 @@ export class Composer {
       this.deliveryNotice = "";
       this.setText(stash);
       this.contentState = this.hasInsertableContent() ? "draft" : "empty";
-      if (stash.length === 0) this.deleteStoredDraft();
+      if (stash.length === 0) this.clearStoredDraft();
       else this.scheduleStoredDraft();
       this.render();
       this.textarea.setSelectionRange(stash.length, stash.length);
@@ -2922,7 +3118,8 @@ export class Composer {
     const loadButton = document.createElement("button");
     loadButton.type = "button";
     loadButton.className = "attachment-page__composer-history-load";
-    loadButton.setAttribute("aria-label", `Load prompt: ${formatComposerHistoryPreview(entry.text, 120)}`);
+    const warning = HISTORY_WARNINGS[entry.state];
+    loadButton.setAttribute("aria-label", `Load prompt${warning ? ` (${warning.label})` : ""}: ${formatComposerHistoryPreview(entry.text, 120)}`);
     loadButton.title = "Load into composer (never auto-inserts)";
 
     const preview = document.createElement("span");
@@ -2935,12 +3132,15 @@ export class Composer {
     const metaInfo = document.createElement("span");
     metaInfo.textContent = formatComposerHistoryMeta(entry, nowMs);
     meta.append(metaInfo);
-    if (this.historyFilter === "all" && entry.scope !== currentScope) {
+    const addBadge = (label: string): HTMLSpanElement => {
       const badge = document.createElement("span");
       badge.className = "attachment-page__composer-history-badge";
-      badge.textContent = "Other session";
+      badge.textContent = label;
       meta.append(badge);
-    }
+      return badge;
+    };
+    if (warning) addBadge(warning.badge).title = warning.title;
+    if (this.historyFilter === "all" && entry.scope !== currentScope) addBadge("Other session");
 
     loadButton.append(preview, meta);
     this.historyActivationCleanups.push(bindTapActivation(
@@ -2998,6 +3198,8 @@ export class Composer {
     if (this.destroyed || this.pendingInsert) return;
     this.resetHistoryBrowse();
     const existing = this.textValue;
+    // Undo goes with the page, and holds the first one only.
+    if (existing !== entry.text) this.listUnsent(existing);
     if (existing.length > 0 && existing !== entry.text && this.replacedDraftUndo.length === 0) {
       this.replacedDraftUndo = existing;
     } else if (entry.text === this.replacedDraftUndo) {
@@ -3178,59 +3380,35 @@ export class Composer {
   };
 
   private readonly onWindowStorage = (event: StorageEvent): void => {
-    if (this.destroyed) return;
-    if (this.storageKey && (event.key === null || event.key === this.storageKey)) {
-      // Cross-tab draft synchronization: if this tab has no unpersisted local
-      // edits, honor deletions (e.g. another tab sent the draft) and newer
-      // writes so sent text is never resurrected and newer drafts stay current.
-      if (!this.draftDirty && this.pendingInsert === undefined) {
-        if (event.newValue === null) {
-          if (this.textValue.length > 0) {
-            this.setText("");
-            this.lastSyncedDraftAt = Date.now();
-            this.contentState = this.hasInsertableContent() ? "draft" : "empty";
-            this.render();
-          }
-        } else {
-          try {
-            const parsed = JSON.parse(event.newValue) as Partial<StoredDraft>;
-            if (
-              typeof parsed.text === "string"
-              && typeof parsed.savedAt === "number"
-              && Number.isFinite(parsed.savedAt)
-              && parsed.savedAt > this.lastSyncedDraftAt
-              && Date.now() - parsed.savedAt <= MAX_STORED_AGE_MS
-            ) {
-              this.setText(parsed.text);
-              this.lastSyncedDraftAt = parsed.savedAt;
-              this.contentState = this.hasInsertableContent() ? "draft" : "empty";
-              this.render();
-            }
-          } catch { /* ignore malformed foreign storage entry */ }
-        }
-      }
-      if (event.key === this.storageKey) return;
-    }
-    if (event.key !== null && event.key !== COMPOSER_HISTORY_STORAGE_KEY) return;
-    this.resetHistoryBrowse();
-    if (this.historyOpen) this.renderHistoryPopover();
-    this.render();
+    if (this.currentScope !== undefined && (event.key === null || event.key === composerDraftKey(this.currentScope))) this.followStoredDraft();
   };
+
+  private readonly onComposition: EventListener = (event) => {
+    this.composing = event.type === "compositionstart";
+    this.followDeferredDraft();
+  };
+
   private readonly onVisibilityChange = (): void => {
     this.releaseShiftHint();
     if (document.visibilityState === "hidden") {
       this.endTextareaGestures();
       this.flushStoredDraft();
-    }
+    } else this.followStoredDraft();
   };
   private readonly onPageHide = (): void => { this.flushStoredDraft(); };
+  // A suspended page can have missed what other tabs did.
+  private readonly onPageShow = (): void => { this.followStoredDraft(); };
 
   private readonly onTextareaBlur = (): void => {
-    if (!this.destroyed) this.flushStoredDraft();
+    if (this.destroyed) return;
+    this.composing = false;
+    this.flushStoredDraft();
+    this.followDeferredDraft();
   };
   private readonly onTextareaPointerDown: EventListener = (event) => {
     this.textareaPointers.add((event as PointerEvent).pointerId);
     this.resetHistoryBrowse();
+    this.followDeferredDraft();
     this.noteTypographyInteraction();
   };
   private readonly onTextareaPointerEnd: EventListener = (event) => {

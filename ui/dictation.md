@@ -109,10 +109,10 @@ backup and debounced server autosave, so accepted text can reach the Notes
 server before the microphone stops.
 
 Placement checks the size of the prospective draft before editing. A Composer
-draft over 128 KiB after JSON serialization or a note over the 256 KiB local
-backup budget needs **Add anyway** after a warning. The warning scrolls
-into view and the 350 ms tap guard starts again. Trim the draft
-first to keep offline recovery. A terminal paste over 256 KiB including staged
+draft of more than about 128K characters (256 KiB as the browser stores it) or a
+note over the 256 KiB local backup budget needs **Add anyway** after a warning.
+The warning scrolls into view and the 350 ms tap guard starts again. Trim the
+draft first to keep offline recovery. A terminal paste over 256 KiB including staged
 paths and framing, or a note over 1 MiB of UTF-8, requires trimming before the
 transcript can be inserted.
 

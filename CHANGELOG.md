@@ -31,10 +31,19 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
   A saved workspace without unsaved layout changes is saved with the new pane. If one of these steps fails, the session is kept all the same and a notice says what is left to do.
 - On a phone, **Agents** in Quick actions opens the Agents menu.
 - **Quick Shell's header matches the workspace header** in size, icons and theme. **Minimize** is an amber `_` at the end, apart from the other buttons, and still leaves the shells running.
+- **Recent prompts keeps 200 entries for 72 hours**, up from 20 entries for 24 hours. The Composer also saves drafts for more sessions, and drafts of up to about 128K characters.
+- The Composer reopens after a reload if you left it open, also when it is empty. If you closed it on a draft, it stays closed and keeps the draft.
 - **The shared clipboard keeps up to 1 GB of large text**, up from 64 MB: 64 items of the largest size. Only the disk is used; the text is not held in memory.
 
 ### Fixed
 
+- **The Composer no longer loses text that was being inserted.** If the page reloads or crashes, or you change session, before the terminal confirms an Insert, the text is in **Recent prompts**, marked **Delivery unknown — check terminal**, and what you typed since stays in the Composer. Such text never returns to the draft by itself, and **↑** passes over it, because it may have run already: check the terminal, then click it to load it again. Text that did not reach the terminal is marked **Not sent**. If the browser has no room to store a copy, the Composer says that this tab alone has the text.
+- A draft that you replace by loading a recent prompt is listed there at once as **Not sent**, until **Undo** brings it back. Text that you clear is not listed.
+- When the same session is edited in two tabs at once, the later draft stays in the Composer, and the other one goes to Recent prompts.
+- Drafts saved in other tabs no longer empty a Composer that is open in this one. Text that you clear or insert in one tab still disappears from the others on the same session. A newer draft from another tab waits while you dictate, compose with an input method, browse recent prompts or confirm a multiline Insert.
+- Recent prompts no longer loses entries, or brings deleted ones back, when several tabs change the list at once.
+- Steady typing in the Composer is saved every second. It used to be saved only after a pause.
+- Text typed into the Composer before its session is known stays there.
 - **File paths in Claude Code tool calls and output link correctly.** A path that is partly quoted, such as `'/srv/proj/app'/src/file.py:243`, is now one link to the whole file; it used to be cut at the quote, with a second link to a path that does not exist. A path or line number that Claude Code breaks across rows in a narrow pane opens the full path at the right line, and so does a quoted path with spaces.
 - `grep -C` context rows (`file.py-244-…`) and `grep -n` rows whose text starts with a URL link to the file and line. Names with the same dashes, such as `server.log-2026-12-24.gz`, stay whole.
 - In Markdown, a table directly below a line of text is drawn as a table, and a `|` in inline code or after a backslash no longer splits its cell. The table ends where a heading, quote, code block or formula starts, even if that line has a `|`.

@@ -1005,7 +1005,8 @@ async function composerHistory(browser, origin) {
   `loading over unsent draft did not offer Undo: ${JSON.stringify(value.composer)}`);
   await historyBtn.click();
   await popover.waitFor({ state: "visible" });
-  await page.locator(".attachment-page__composer-history-load").nth(1).click();
+  // The replaced draft is on the list now.
+  await page.locator(".attachment-page__composer-history-load", { hasText: "first prompt" }).click();
   await composer.type(" --edited");
   assert((await state()).composer.draft === "first prompt --edited" && (await page.locator(".attachment-page__composer-restore").isVisible()),
     "editing a history-loaded prompt lost Undo for original unsent draft");
@@ -1198,8 +1199,8 @@ async function composerHistory(browser, origin) {
   await page.keyboard.press("ArrowUp");
   assert((await composer.inputValue()) === "cmd-three", "entered browse mode before external clear");
   await page.evaluate(() => {
-    localStorage.removeItem("persea-terminal.composer.history.v1");
-    window.dispatchEvent(new StorageEvent("storage", { key: "persea-terminal.composer.history.v1", newValue: null }));
+    for (const key of Object.keys(localStorage)) if (key.startsWith("persea-terminal.composer.history.v2.")) localStorage.removeItem(key);
+    window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null }));
   });
   await composer.fill("");
   await page.keyboard.press("ArrowUp");

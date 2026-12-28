@@ -1,9 +1,13 @@
 export const COMPOSER_OPEN_STORAGE_KEY = "persea-terminal.composer.open.v1";
+// Sessions whose Composer was closed with a draft in it. A session in neither
+// list has no preference.
+export const COMPOSER_CLOSED_STORAGE_KEY = "persea-terminal.composer.closed.v1";
 const MAX_COMPOSER_OPEN_SCOPES = 128;
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
 const memoryOpenScopes = new Map<string, boolean>();
+const memoryClosedScopes = new Map<string, boolean>();
 
 function validScope(scope: unknown): scope is string {
   return typeof scope === "string" && scope.length > 0 && scope.length <= 4096;
@@ -24,11 +28,11 @@ function resolveStorage(storage?: StorageLike | null): StorageLike | undefined {
   }
 }
 
-function readStoredScopes(storage?: StorageLike | null): string[] | undefined {
+function readStoredScopes(key: string, storage?: StorageLike | null): string[] | undefined {
   const store = resolveStorage(storage);
   if (!store) return undefined;
   try {
-    const raw: unknown = JSON.parse(store.getItem(COMPOSER_OPEN_STORAGE_KEY) ?? "[]");
+    const raw: unknown = JSON.parse(store.getItem(key) ?? "[]");
     if (!Array.isArray(raw)) return [];
     const seen = new Set<string>();
     const out: string[] = [];
@@ -54,18 +58,39 @@ function setMemoryScope(map: Map<string, boolean>, scope: string, open: boolean)
   }
 }
 
+function readScope(key: string, scope: string | null | undefined, storage: StorageLike | null | undefined, fallbackMap: Map<string, boolean>): boolean {
+  if (!validScope(scope)) return false;
+  // Prefer the in-tab authoritative map when present so a read-only/full
+  // sessionStorage cannot resurrect a scope that was closed in this tab.
+  if (fallbackMap.has(scope)) return fallbackMap.get(scope) === true;
+  const stored = readStoredScopes(key, storage);
+  if (stored !== undefined) return stored.includes(scope);
+  return false;
+}
+
+function saveScope(key: string, scope: string | null | undefined, listed: boolean, storage: StorageLike | null | undefined, fallbackMap: Map<string, boolean>): boolean {
+  if (!validScope(scope)) return false;
+  setMemoryScope(fallbackMap, scope, listed);
+  const store = resolveStorage(storage);
+  if (!store) return false;
+  try {
+    const existing = readStoredScopes(key, store) ?? [];
+    if (!listed && !existing.includes(scope)) return true;
+    const next = existing.filter((item) => item !== scope);
+    if (listed) next.push(scope);
+    store.setItem(key, JSON.stringify(next.slice(-MAX_COMPOSER_OPEN_SCOPES)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function readComposerSessionOpen(
   scope: string | null | undefined,
   storage?: StorageLike | null,
   fallbackMap: Map<string, boolean> = memoryOpenScopes,
 ): boolean {
-  if (!validScope(scope)) return false;
-  // Prefer the in-tab authoritative map when present so a read-only/full
-  // sessionStorage cannot resurrect a scope that was closed in this tab.
-  if (fallbackMap.has(scope)) return fallbackMap.get(scope) === true;
-  const stored = readStoredScopes(storage);
-  if (stored !== undefined) return stored.includes(scope);
-  return false;
+  return readScope(COMPOSER_OPEN_STORAGE_KEY, scope, storage, fallbackMap);
 }
 
 export function saveComposerSessionOpen(
@@ -74,19 +99,25 @@ export function saveComposerSessionOpen(
   storage?: StorageLike | null,
   fallbackMap: Map<string, boolean> = memoryOpenScopes,
 ): boolean {
-  if (!validScope(scope)) return false;
-  setMemoryScope(fallbackMap, scope, open);
-  const store = resolveStorage(storage);
-  if (!store) return false;
-  try {
-    const existing = readStoredScopes(store) ?? [];
-    const next = existing.filter((item) => item !== scope);
-    if (open) next.push(scope);
-    store.setItem(COMPOSER_OPEN_STORAGE_KEY, JSON.stringify(next.slice(-MAX_COMPOSER_OPEN_SCOPES)));
-    return true;
-  } catch {
-    return false;
-  }
+  return saveScope(COMPOSER_OPEN_STORAGE_KEY, scope, open, storage, fallbackMap);
+}
+
+/** Whether the operator closed the Composer with a draft in it, and has not opened it since. */
+export function readComposerSessionClosed(
+  scope: string | null | undefined,
+  storage?: StorageLike | null,
+  fallbackMap: Map<string, boolean> = memoryClosedScopes,
+): boolean {
+  return readScope(COMPOSER_CLOSED_STORAGE_KEY, scope, storage, fallbackMap);
+}
+
+export function saveComposerSessionClosed(
+  scope: string | null | undefined,
+  closed: boolean,
+  storage?: StorageLike | null,
+  fallbackMap: Map<string, boolean> = memoryClosedScopes,
+): boolean {
+  return saveScope(COMPOSER_CLOSED_STORAGE_KEY, scope, closed, storage, fallbackMap);
 }
 
 /**

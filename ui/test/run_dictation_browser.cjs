@@ -1463,6 +1463,25 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await noDelivery();
       return;
     }
+    if (mode === "other-tab") {
+      // A newer draft from another tab waits until the dictation is over.
+      await field(composer).fill("mine");
+      await page.waitForFunction(() => Object.entries(localStorage).some(([k, v]) => k.includes("composer.draft.v2.") && JSON.parse(v).text === "mine"));
+      await start(composer);
+      await page.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.includes("composer.draft.v2."));
+        const newValue = JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), text: "newer", savedAt: Date.now() });
+        localStorage.setItem(key, newValue);
+        window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+      });
+      await settle();
+      assert.equal(await field(composer).inputValue(), "mine");
+      await click(composer, "cancel");
+      await expectText(composer, "newer");
+      await clean();
+      await noDelivery();
+      return;
+    }
     if (mode === "double" || mode === "guard") {
       const guarded = mode === "guard";
       await page.setViewportSize(guarded ? { width: 844, height: 390 } : { width: 390, height: 844 });
@@ -2732,7 +2751,7 @@ async function main() {
       await scenario(browser, engine, speech, "touch");
       for (const mode of ["more", "fallback", "queue"]) await scenario(browser, engine, speech, mode);
       await scenario(browser, engine, speech, "double");
-      await scenario(browser, engine, speech, "guard");
+      for (const mode of ["guard", "other-tab"]) await scenario(browser, engine, speech, mode);
       await scenario(browser, engine, speech, "workspace");
       await scenario(browser, engine, speech, "quick-split");
       await scenario(browser, engine, speech, "quick-solo-touch");
