@@ -119,14 +119,15 @@ type preferencesWire struct {
 	// undo the operator's choice, so the request is refused like any
 	// incomplete record. A *string reads absent and null alike as nil, and the
 	// schema admits neither.
-	TerminalPosition *string         `json:"terminal_position"`
-	// terminal_font, new_session_size, and start_workspace_id are forward-
+	TerminalPosition *string `json:"terminal_position"`
+	// terminal_font, new_session_size, start_workspace_id and agent_commands are forward-
 	// compatible: when omitted by an older client, PUT preserves the operator's
 	// stored choice (or defaults). When present, invalid shapes are rejected 400.
 	TerminalFont     json.RawMessage `json:"terminal_font"`
 	DefaultSession   json.RawMessage `json:"default_session"`
 	NewSessionSize   json.RawMessage `json:"new_session_size"`
 	StartWorkspaceID json.RawMessage `json:"start_workspace_id"`
+	AgentCommands    json.RawMessage `json:"agent_commands"`
 }
 
 func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +195,16 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prefs.StartWorkspaceID = parsedWS
+	}
+	if wire.AgentCommands == nil {
+		putOpts.preserveAgentCommands = true
+	} else {
+		commands, ok := parseAgentCommandsRaw(wire.AgentCommands)
+		if !ok {
+			http.Error(w, "invalid preferences request", http.StatusBadRequest)
+			return
+		}
+		prefs.AgentCommands = commands
 	}
 	if wire.ComposerFontSize != nil {
 		var size int

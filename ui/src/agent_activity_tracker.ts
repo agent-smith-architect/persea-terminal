@@ -7,19 +7,20 @@ import {
 } from "./agent_catalog";
 import { isAgentOccupantEnabled, type AgentPreferences } from "./agent_preferences";
 import type { DashboardSession } from "./dashboard";
+import type { AgentTerminal } from "./ephemeral_agents";
 
-export type TrackedAgentTransition = Readonly<{
+export type TrackedAgentTransition<T extends AgentTerminal = DashboardSession> = Readonly<{
   key: string;
-  session: DashboardSession;
+  session: T;
   kind: "attention" | "finished";
   title: string;
   providerLabel: string;
 }>;
 
-export type AgentActivityObservation = Readonly<{
-  newlyAttention: readonly TrackedAgentTransition[];
-  newlyFinished: readonly TrackedAgentTransition[];
-  attentionSessions: readonly DashboardSession[];
+export type AgentActivityObservation<T extends AgentTerminal = DashboardSession> = Readonly<{
+  newlyAttention: readonly TrackedAgentTransition<T>[];
+  newlyFinished: readonly TrackedAgentTransition<T>[];
+  attentionSessions: readonly T[];
   finishedChanged: boolean;
 }>;
 
@@ -53,12 +54,12 @@ export function isWindowFocusedForViewed(doc: Document): boolean {
  * Returns live enabled agents currently in "attention" state, sorted oldest-first
  * (`reportedAt` asc) so the longest-waiting approval prompt is always answered first.
  */
-export function orderedAttentionSessions(
-  sessions: readonly DashboardSession[],
+export function orderedAttentionSessions<T extends AgentTerminal>(
+  sessions: readonly T[],
   prefs: AgentPreferences,
   nowMs = Date.now(),
-): readonly DashboardSession[] {
-  const waiting: DashboardSession[] = [];
+): readonly T[] {
+  const waiting: T[] = [];
   for (const session of sessions) {
     if (!isAgentOccupantEnabled(session.agent, prefs)) continue;
     if (presentAgentState(session.agent, nowMs, session.outputActivity).tone === "attention") {
@@ -77,27 +78,26 @@ export function orderedAttentionSessions(
   return Object.freeze(waiting);
 }
 
+/** The last "Next waiting" jump: its target, and the terminal the page was on beside it. */
+export type AttentionJump = Readonly<{ from: string | undefined; to: string }>;
+
 /**
- * Picks the next waiting agent to jump to across panes/workspaces.
- * Prefers `currentScope` when the operator is already looking at a waiting agent
- * (so clicking "Next" never gets stuck on the current pane), otherwise advances
- * past `lastJumpedScope` in oldest-first order, wrapping cleanly to the oldest.
+ * Picks the next waiting agent, oldest first, and starts over after the last.
+ *
+ * `currentScope` is the terminal the page is on. A quick shell opens beside it,
+ * and an agent can open in a window of its own, so a page that has not moved
+ * since the last jump continues after the target of that jump. Once the operator
+ * goes to another terminal, the order continues from there.
  */
-export function pickNextAttentionSession(
-  ordered: readonly DashboardSession[],
-  currentScope: string | null | undefined,
-  lastJumpedScope: string | null | undefined,
-): DashboardSession | undefined {
-  if (ordered.length === 0) return undefined;
-  if (ordered.length === 1) return ordered[0];
-  const anchor = currentScope && ordered.some((s) => s.draftScope === currentScope)
-    ? currentScope
-    : lastJumpedScope && ordered.some((s) => s.draftScope === lastJumpedScope)
-      ? lastJumpedScope
-      : undefined;
-  if (anchor) {
-    const idx = ordered.findIndex((s) => s.draftScope === anchor);
-    if (idx >= 0) return ordered[(idx + 1) % ordered.length];
+export function pickNextAttentionSession<T extends AgentTerminal>(
+  ordered: readonly T[],
+  currentScope: string | undefined,
+  last: AttentionJump | undefined,
+): T | undefined {
+  const stayed = last !== undefined && (currentScope === last.from || currentScope === last.to);
+  for (const scope of stayed ? [last.to, currentScope] : [currentScope, last?.to]) {
+    const index = ordered.findIndex((session) => session.draftScope === scope);
+    if (index >= 0) return ordered[(index + 1) % ordered.length];
   }
   return ordered[0];
 }
@@ -148,15 +148,15 @@ export class AgentActivityTracker {
   private readonly entries = new Map<string, TrackedEntry>();
   private initialized = false;
 
-  observe(
-    sessions: readonly DashboardSession[],
+  observe<T extends AgentTerminal>(
+    sessions: readonly T[],
     prefs: AgentPreferences,
     viewedScopes: ReadonlySet<string>,
     nowMs = Date.now(),
-  ): AgentActivityObservation {
+  ): AgentActivityObservation<T> {
     const attentionSessions = orderedAttentionSessions(sessions, prefs, nowMs);
-    const newlyAttention: TrackedAgentTransition[] = [];
-    const newlyFinished: TrackedAgentTransition[] = [];
+    const newlyAttention: TrackedAgentTransition<T>[] = [];
+    const newlyFinished: TrackedAgentTransition<T>[] = [];
     const seenKeys = new Set<string>();
     let finishedChanged = false;
 
@@ -322,13 +322,13 @@ export class AgentActivityTracker {
   }
 }
 
-export function maybeDispatchAgentNotifications(
-  observation: Pick<AgentActivityObservation, "newlyAttention" | "newlyFinished">,
+export function maybeDispatchAgentNotifications<T extends AgentTerminal>(
+  observation: Pick<AgentActivityObservation<T>, "newlyAttention" | "newlyFinished">,
   opts: Readonly<{
     prefs: AgentPreferences;
     doc?: Document;
     win?: Window;
-    onActivate?: (session: DashboardSession) => void;
+    onActivate?: (session: T) => void;
   }>,
 ): void {
   if (!opts.prefs.enabled || !opts.prefs.browserNotifications) return;

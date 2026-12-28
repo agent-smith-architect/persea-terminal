@@ -1475,7 +1475,7 @@ async function runDashboardAgentsGate(browser) {
         const notifyToggle = page.locator('#dashboard-settings details.dashboard-agents-settings').getByLabel("Browser notifications (waiting & finished)");
         await notifyToggle.waitFor({ state: "visible" });
         assert.equal(await notifyToggle.isChecked(), false, "Browser notifications toggle must default to unchecked (opt-in)");
-        const codexPrefixInput = page.locator('#dashboard-settings input.dashboard-agent-fork-input[data-fork-provider="codex"]');
+        const codexPrefixInput = page.locator('#dashboard-settings input[data-fork-provider="codex"]');
         await codexPrefixInput.fill("codex; rm -rf /");
         await codexPrefixInput.dispatchEvent("change");
         assert.equal(await codexPrefixInput.getAttribute("aria-invalid"), "true", "Unsafe fork prefix must fail validation");
@@ -2403,7 +2403,7 @@ async function runEphemeralAgentLaunchGate(browser) {
     }
     await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
 
-    // 1. Open Dashboard overlay -> Settings -> configure ccdsk launch command, reject unsafe flags!
+    // 1. Open Dashboard overlay -> Settings -> configure my-claude launch command, reject unsafe flags!
     await page.locator(".ws-workspace-dashboard").click();
     await page.locator(".ws-dashboard-overlay[data-open='true']").waitFor({ state: "visible" });
     await page.locator('.ws-dashboard-overlay .dashboard-navigation button[aria-controls="dashboard-settings"]').click();
@@ -2413,9 +2413,9 @@ async function runEphemeralAgentLaunchGate(browser) {
     await claudeLaunchInput.fill("claude --dangerously-skip-permissions");
     await claudeLaunchInput.dispatchEvent("change");
     assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), "true", "Flags must be rejected in bare launch command");
-    await claudeLaunchInput.fill("ccdsk");
+    await claudeLaunchInput.fill("my-claude");
     await claudeLaunchInput.dispatchEvent("change");
-    assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), null, "Bare alias ccdsk must pass validation");
+    assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), null, "Bare alias my-claude must pass validation");
 
     // 2. Dashboard Agents Lineage -> ⋯ menu hit-test (z-index stacking over lower row + flip-up on bottom row),
     //    compact item styling, outside-click dismiss, live search while menu open, Same-folder Clear filter, and keyboard nav!
@@ -2532,7 +2532,7 @@ async function runEphemeralAgentLaunchGate(browser) {
     assert.equal(createPostCount, createsBeforeGone, "focusShellByDraftScope on an ended ephemeral shell must NEVER auto-create a stray shell");
 
     // 4. Open Quick Shell -> open ▾ menu -> launch Claude with source_applied=true & moved pane_path!
-    // Must stage ONLY bare "ccdsk" in Composer (NOT "cd -- '/srv/old-cwd' && ccdsk")!
+    // Must stage ONLY bare "my-claude" in Composer (NOT "cd -- '/srv/old-cwd' && my-claude")!
     await page.locator(".ws-workspace-quick-shell").click();
     await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible" });
     await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1);
@@ -2541,18 +2541,18 @@ async function runEphemeralAgentLaunchGate(browser) {
     await menuBtn.click();
     const claudeMenuItem = page.locator('.persea-quick-shell__realm-menu button[data-launch-provider="claude"]');
     await claudeMenuItem.waitFor({ state: "visible" });
-    assert.ok((await claudeMenuItem.textContent()).includes("ccdsk"), "New agent menu must show saved launch alias ccdsk");
+    assert.ok((await claudeMenuItem.textContent()).includes("my-claude"), "New agent menu must show saved launch alias my-claude");
     nextCreateMode = "stale_source_applied";
     await claudeMenuItem.click();
     await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
     await page.waitForFunction(() => {
       const ta = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-textarea");
-      return ta && ta.value.trim() === "ccdsk";
+      return ta && ta.value.trim() === "my-claude";
     }, undefined, { timeout: 5000 });
     const stagedDraft = await page.evaluate(() => document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-textarea")?.value || "");
-    assert.equal(stagedDraft.trim(), "ccdsk", `source_applied stale CWD must stage bare ccdsk without stale cd, got ${JSON.stringify(stagedDraft)}`);
+    assert.equal(stagedDraft.trim(), "my-claude", `source_applied stale CWD must stage bare my-claude without stale cd, got ${JSON.stringify(stagedDraft)}`);
 
-    // 5. Launch Claude with exact_match -> auto-sends "ccdsk\r" once MODE(CONTROL) settles,
+    // 5. Launch Claude with exact_match -> auto-sends "my-claude\r" once MODE(CONTROL) settles,
     //    AND discover-only refresh preserves the [CC] monogram & alias!
     nextCreateMode = "exact_match";
     discoverAgentVisible = true;
@@ -2563,13 +2563,13 @@ async function runEphemeralAgentLaunchGate(browser) {
     let sawAutoSend = false;
     while (Date.now() < inputDeadline) {
       const st = await snap();
-      if ((st.attachments || []).some((a) => Array.isArray(a.inputs) && a.inputs.includes("ccdsk\r"))) {
+      if ((st.attachments || []).some((a) => Array.isArray(a.inputs) && a.inputs.includes("my-claude\r"))) {
         sawAutoSend = true;
         break;
       }
       await page.waitForTimeout(50);
     }
-    assert.equal(sawAutoSend, true, "exact_match based_on_live must auto-send bare 'ccdsk\\r' over WS once MODE(CONTROL) settles");
+    assert.equal(sawAutoSend, true, "exact_match based_on_live must auto-send bare 'my-claude\\r' over WS once MODE(CONTROL) settles");
     await page.waitForFunction(() => {
       const mono = document.querySelector('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab-agent');
       return mono && !mono.hidden && mono.textContent === "CC";
@@ -2605,7 +2605,7 @@ async function runEphemeralAgentLaunchGate(browser) {
     const qsComposerTa = activeQsPane.locator(".attachment-page__composer-textarea");
     const qsSendBtn = activeQsPane.locator(".attachment-page__composer-send");
     const stagedPastCmd = (await qsComposerTa.inputValue()).trim();
-    assert.equal(stagedPastCmd, "cd -- '/srv/past-repo' && ccdsk", `unexpected staged past command: ${JSON.stringify(stagedPastCmd)}`);
+    assert.equal(stagedPastCmd, "cd -- '/srv/past-repo' && my-claude", `unexpected staged past command: ${JSON.stringify(stagedPastCmd)}`);
     await page.waitForFunction(() => {
       const btn = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-send");
       return Boolean(btn && !btn.disabled);
@@ -2622,13 +2622,13 @@ async function runEphemeralAgentLaunchGate(browser) {
       if (inputs.length > 0) { plainDelivered = inputs.join(""); break; }
       await page.waitForTimeout(40);
     }
-    assert.ok(plainDelivered.includes("cd -- '/srv/past-repo' && ccdsk"), `plain Insert must deliver staged command, got ${JSON.stringify(plainDelivered)}`);
+    assert.ok(plainDelivered.includes("cd -- '/srv/past-repo' && my-claude"), `plain Insert must deliver staged command, got ${JSON.stringify(plainDelivered)}`);
     assert.equal(plainDelivered.endsWith("\r"), false, `plain Insert must NOT append trailing Enter (\\r), got ${JSON.stringify(plainDelivered)}`);
 
     // Shift-click Insert: delivers command WITH trailing \r!
     await activeQsPane.locator(".persea-unified-composer-toggle").click();
     await qsComposerTa.waitFor({ state: "visible" });
-    await qsComposerTa.fill("cd -- '/srv/past-repo' && ccdsk");
+    await qsComposerTa.fill("cd -- '/srv/past-repo' && my-claude");
     await page.waitForFunction(() => {
       const btn = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-send");
       return Boolean(btn && !btn.disabled);
@@ -2642,7 +2642,7 @@ async function runEphemeralAgentLaunchGate(browser) {
       if (inputs.length > 0) { shiftDelivered = inputs.join(""); break; }
       await page.waitForTimeout(40);
     }
-    assert.ok(shiftDelivered.includes("cd -- '/srv/past-repo' && ccdsk"), `Shift-click Insert must deliver staged command, got ${JSON.stringify(shiftDelivered)}`);
+    assert.ok(shiftDelivered.includes("cd -- '/srv/past-repo' && my-claude"), `Shift-click Insert must deliver staged command, got ${JSON.stringify(shiftDelivered)}`);
     assert.equal(shiftDelivered.endsWith("\r"), true, `Shift-click Insert MUST append trailing Enter (\\r), got ${JSON.stringify(shiftDelivered)}`);
 
     await ctx.close();

@@ -109,7 +109,7 @@ function startWorkspaceFixture(ui, options = {}) {
     adoptionBodies: [],         // exact /api/session-adoptions JSON bodies
     attachments: [],            // per WebSocket attachment
     rateLimits: [],             // one-shot 429s: { path, session?, remaining }
-    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true },
+    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, agent_commands: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
     sessionCreateLog: [],
     counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0, notePuts: 0, noteMutates: 0, noteAssetPuts: 0, noteAssetGets: 0 },
@@ -181,7 +181,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.rateLimits = [];
     for (const key of Object.keys(state.counters)) state.counters[key] = 0;
     state.requestsByPath = {};
-    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true };
+    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, agent_commands: null, revision: 0, stored: false, available: true };
     state.preferencesCorrupt = false;
     state.sessionCreateLog = [];
     state.usageGauge = false;
@@ -199,6 +199,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.noteAssets = new Map(); // `${realm}/${name}` -> { mime, bytes }
     state.imageStaging = false;
     state.canCreateEphemeral = false;
+    state.inventoryScopes = true;
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
     state.holdEphemeralCreateMs = 0;
@@ -207,6 +208,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.ephemeralShells = new Map();
     state.ephemeralCreateLog = [];
     state.ephemeralScrapLog = [];
+    state.agentRecords = [];
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -278,13 +280,24 @@ function startWorkspaceFixture(ui, options = {}) {
         realm: REALM, server: SERVER, server_status: "ok", session_id: session.sessionId, name: session.name,
         width: session.columns, height: session.rows, attached: session.lease ? 1 : 0, activity: 1_700_000_000 + nextSessionSerial,
         ...(session.panePath ? { pane_path: session.panePath } : {}),
+        ...(session.agent ? { agent: session.agent, pane_command: session.agent.kind } : {}),
         authority: session.authority, unified,
       });
     }
+    // As the front door does: only the shells that run an agent, and no handles.
+    const ephemeralAgents = [...state.ephemeralShells.values()].filter((shell) => shell.agent).map((shell) => ({
+      realm: REALM, server: SERVER, session_id: shell.sessionId, name: shell.name, authority: shell.authority,
+      ...(shell.workspaceScope && state.inventoryScopes ? { workspace_scope: shell.workspaceScope } : {}),
+      workspace_scope_known: state.inventoryScopes,
+      output_activity: 1_700_000_000 + nextSessionSerial,
+      pane_command: shell.agent.kind,
+      ...(shell.panePath ? { pane_path: shell.panePath } : {}),
+      agent: shell.agent,
+    }));
     return {
       image_upload: state.imageStaging === true,
       handle_ttl_seconds: 120,
-      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: state.imageStaging === true, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), sessions }] }],
+      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: state.imageStaging === true, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), ...(ephemeralAgents.length ? { ephemeral_agents: ephemeralAgents } : {}), sessions }] }],
       aliases,
     };
   };
@@ -307,7 +320,7 @@ function startWorkspaceFixture(ui, options = {}) {
     heldWorkspaceLists: state.heldWorkspaceListResolvers.length,
     ephemeralShells: [...state.ephemeralShells.values()].map((s) => ({
       name: s.name, sessionId: s.sessionId, panePath: s.panePath || "", busyCommand: s.busyCommand || "",
-      width: s.width, height: s.height, workspaceScope: s.workspaceScope || "",
+      width: s.width, height: s.height, workspaceScope: s.workspaceScope || "", draftScope: draftScopeFor(s.authority),
       liveAttachments: state.attachments.filter((a) => a.sessionId === s.sessionId && a.socket && !a.socket.closed).length,
     })),
     ephemeralCreateLog: state.ephemeralCreateLog.slice(),
@@ -445,7 +458,24 @@ function startWorkspaceFixture(ui, options = {}) {
             });
           }
         }
+        // Registry records of agents that ended.
+        if (Array.isArray(input.agentRecords)) state.agentRecords = input.agentRecords;
+        // Quick shells that already run: [{ name, workspaceScope?, agent? }].
+        for (const { name, ...patch } of input.quickShells || []) {
+          const shell = makeSession(name, { ephemeral: true, width: 120, height: 36, busyCommand: "", panePath: "/srv/project", output: [Buffer.from(`quick-shell ${name} ready\r\n`)], ...patch });
+          state.ephemeralShells.set(shell.sessionId, shell);
+        }
+        // Agent occupants by session name; null removes one.
+        if (input.agents && typeof input.agents === "object") {
+          for (const [name, agent] of Object.entries(input.agents)) {
+            for (const session of [...state.sessions.values(), ...state.ephemeralShells.values()]) {
+              if (session.name === name) session.agent = agent || undefined;
+            }
+          }
+        }
         if (typeof input.canCreateEphemeral === "boolean") state.canCreateEphemeral = input.canCreateEphemeral;
+        // false: a broker of an earlier release, whose inventory does not say where a quick shell belongs.
+        if (typeof input.inventoryScopes === "boolean") state.inventoryScopes = input.inventoryScopes;
         if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
         if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
         if (typeof input.holdEphemeralCreateMs === "number") state.holdEphemeralCreateMs = input.holdEphemeralCreateMs;
@@ -464,6 +494,15 @@ function startWorkspaceFixture(ui, options = {}) {
           for (const s of state.ephemeralShells.values()) {
             if (!targetSession || s.name === targetSession || s.sessionId === targetSession) {
               s.workspaceScope = "";
+            }
+          }
+        }
+        if (input.ephemeralScopes && typeof input.ephemeralScopes === "object") {
+          for (const [targetSession, nextScope] of Object.entries(input.ephemeralScopes)) {
+            for (const s of state.ephemeralShells.values()) {
+              if (s.name === targetSession || s.sessionId === targetSession) {
+                s.workspaceScope = typeof nextScope === "string" ? nextScope : "";
+              }
             }
           }
         }
@@ -620,7 +659,7 @@ function startWorkspaceFixture(ui, options = {}) {
       state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify({ items: [], counts: { live: 0, past: 0, subagents: 0 } }));
+      response.end(JSON.stringify({ items: state.agentRecords, counts: { live: 0, past: state.agentRecords.length, subagents: 0 } }));
       return;
     }
     if ((request.method === "GET" || request.method === "POST") && url.pathname.startsWith("/api/files/")) {
@@ -912,6 +951,9 @@ function startWorkspaceFixture(ui, options = {}) {
       if (!["top-center", "top-left", "center"].includes(body.terminal_position)) {
         response.writeHead(400); response.end("invalid preferences request\n"); return;
       }
+      if ("agent_commands" in body && (!body.agent_commands?.launch || !body.agent_commands?.fork)) {
+        response.writeHead(400); response.end("invalid preferences request\n"); return;
+      }
       state.preferences = {
         version: 1, theme: body.theme, font_size: body.font_size,
         // An absent composer face is the default, exactly as the front door
@@ -923,6 +965,7 @@ function startWorkspaceFixture(ui, options = {}) {
         default_session: body.default_session,
         new_session_size: body.new_session_size ?? state.preferences.new_session_size ?? { mode: "server" },
         start_workspace_id: body.start_workspace_id === undefined ? (state.preferences.start_workspace_id ?? null) : body.start_workspace_id,
+        agent_commands: body.agent_commands ?? state.preferences.agent_commands ?? null,
         revision: state.preferences.revision + 1, stored: true, available: true,
       };
       response.setHeader("ETag", `"${state.preferences.revision}"`);
@@ -1498,6 +1541,7 @@ function startWorkspaceFixture(ui, options = {}) {
           pane_command: s.busyCommand || "bash",
           busy: Boolean(s.busyCommand),
           can_stage_images: false,
+          ...(s.agent ? { agent: s.agent } : {}),
           unified: { state: "open", origin: "birth" },
         });
       }

@@ -308,6 +308,17 @@ body[data-persea-theme="rose-pine-dawn"],
   display: block;
 }
 
+/* header_menu_layer.ts opens header menus as popovers. This undoes the look the
+ * browser gives a popover, at zero specificity so every menu keeps its own. */
+:where([data-header-menu-layer]) {
+  height: auto;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+}
+
 /* Shared Agents dropdown menu (anchored under workspace header or standalone toolbar). */
 .persea-agents-menu {
   position: absolute;
@@ -337,16 +348,14 @@ body[data-persea-theme="rose-pine-dawn"],
 }
 .persea-agents-menu__bar {
   flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto var(--pc-h);
+  display: flex;
   gap: 6px;
   align-items: center;
 }
-.persea-agents-menu__bar:has(> .persea-agents-menu__subagents[hidden]) {
-  grid-template-columns: minmax(0, 1fr) var(--pc-h);
-}
+.persea-agents-menu__bar > button { flex: none; }
 .persea-agents-menu__search {
   box-sizing: border-box;
+  flex: 1 1 0;
   min-width: 0;
   height: var(--pc-h);
   padding: 0 8px;
@@ -460,7 +469,8 @@ body[data-persea-theme="rose-pine-dawn"],
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding-top: 6px;
   border-top: 1px solid var(--pc-border);
   font: 500 11px/16px Inter, ui-sans-serif, system-ui, sans-serif;
@@ -473,8 +483,8 @@ body[data-persea-theme="rose-pine-dawn"],
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-workspace-header .persea-agents-menu button.persea-agents-menu__all-link,
-.persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link,
+.ws-workspace-header .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
+.persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
 .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link {
   display: inline-flex;
   align-items: center;
@@ -489,8 +499,8 @@ body[data-persea-theme="rose-pine-dawn"],
   white-space: nowrap;
   cursor: pointer;
 }
-.ws-workspace-header .persea-agents-menu button.persea-agents-menu__all-link:hover,
-.persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link:hover,
+.ws-workspace-header .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure):hover,
+.persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure):hover,
 .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link:hover {
   border-color: var(--pc-border-strong);
   background: var(--pc-chrome);
@@ -498,8 +508,8 @@ body[data-persea-theme="rose-pine-dawn"],
 .persea-agents-menu__all-link svg { width: 12px; height: 12px; flex: 0 0 12px; }
 @media (pointer: coarse) {
   .persea-agents-menu__foot-hint { display: none; }
-  .ws-workspace-header .persea-agents-menu button.persea-agents-menu__all-link,
-  .persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link,
+  .ws-workspace-header .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
+  .persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
   .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link {
     min-height: 44px;
     padding: 0 10px;
@@ -583,7 +593,10 @@ body[data-persea-theme="rose-pine-dawn"],
 
 /* Unified compact 2-line Agent row (44px fine, 52px coarse) with fixed action slot. */
 .persea-agent-row {
-  --slot: calc(var(--pc-h-sm) * 2 + 6px);
+  --acts: 2;
+  --lineage-act: 0;
+  --keep-act: 0;
+  --slot: calc((var(--acts) + var(--lineage-act) + var(--keep-act)) * (var(--pc-h-sm) + 2px) + 2px);
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--slot);
   align-items: center;
@@ -591,23 +604,13 @@ body[data-persea-theme="rose-pine-dawn"],
   border-radius: var(--pc-r);
   position: relative;
 }
-.persea-agent-row[data-action-count="3"],
-.persea-agent-row[data-has-lineage-action="true"] {
-  --slot: calc(var(--pc-h-sm) * 3 + 8px);
-}
-.persea-agent-row[data-action-count="3"][data-has-lineage-action="true"] {
-  --slot: calc(var(--pc-h-sm) * 4 + 10px);
-}
+.persea-agent-row[data-action-count="3"] { --acts: 3; }
+.persea-agent-row[data-has-lineage-action="true"] { --lineage-act: 1; }
+.persea-agent-row[data-has-keep-action="true"] { --keep-act: 1; }
 @media (pointer: coarse) {
-  .persea-agent-row,
-  .persea-agent-row[data-action-count="3"] {
-    --slot: calc(var(--pc-h-sm) * 2 + 6px);
-    min-height: 52px;
-  }
-  .persea-agent-row[data-has-lineage-action="true"],
-  .persea-agent-row[data-action-count="3"][data-has-lineage-action="true"] {
-    --slot: calc(var(--pc-h-sm) * 3 + 8px);
-  }
+  .persea-agent-row { min-height: 52px; }
+  .persea-agent-row[data-action-count="3"] { --acts: 2; }
+  .persea-agent-row[data-has-keep-action="true"] { --keep-act: 0; }
 }
 .persea-agent-surface a.persea-agent-row__main,
 .persea-agent-surface div.persea-agent-row__main,
@@ -699,7 +702,8 @@ body[data-persea-theme="rose-pine-dawn"],
   flex: none;
   white-space: nowrap;
 }
-.persea-agent-row__part--dir {
+.persea-agent-row__part--dir,
+.persea-agent-row__place {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -778,7 +782,10 @@ body[data-persea-theme="rose-pine-dawn"],
 .persea-agent-row__edit-coarse { display: none; }
 .persea-agent-row__edit-fine { display: inline-grid; place-items: center; }
 @media (pointer: coarse) {
-  .persea-agent-row[data-action-count="3"] .persea-agent-row__act[data-ref-action="copy"] {
+  /* Neither fits beside the title. Copy is in the edit form, and Keep is in the
+     header of the quick shell itself. */
+  .persea-agent-row[data-action-count="3"] .persea-agent-row__act[data-ref-action="copy"],
+  .persea-agent-row[data-has-keep-action="true"] .persea-agent-row__act[data-ref-action="keep"] {
     display: none;
   }
   .persea-agent-row__edit-fine { display: none; }

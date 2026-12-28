@@ -41,6 +41,10 @@ export type UnifiedQuickShellUIState = Readonly<{
   live: boolean;
   liveCount: number;
   minimized: boolean;
+  /** The quick shell on screen, by its draft scope. */
+  shownScope?: string;
+  /** Where a quick shell belongs, as the server last listed it. */
+  listedShell?: (draftScope: string) => Readonly<{ workspaceScope?: string }> | undefined;
   detachedTtlSeconds?: number;
 }>;
 
@@ -146,7 +150,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
     workspaceNamesForSession?(session: DashboardSession): readonly string[];
     activeWorkspaceLabel?(): string | undefined;
     agentGroupOrder?(): AgentGroupOrderSource | undefined;
-    onOpenAllAgents?(): void;
+    onOpenAllAgents?(query?: string): void;
     getFinishedKeys?(): ReadonlySet<string>;
     onJumpNextAttention?(): void;
   }>;
@@ -211,6 +215,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
   onOpenNotes?(realm: string): void;
   // Optional toggle for opening or resuming the document host's ephemeral Quick
   // Shell drawer on standalone /terminal. Never passed to workspace cells or
-  // Quick Shell's own inner terminal, preventing nested Quick Shells.
-  onQuickShell?(): void;
+  // Quick Shell's own inner terminal, preventing nested Quick Shells. With a
+  // target it opens that shell instead, moving it here if it belongs elsewhere.
+  onQuickShell?(target?: Readonly<{ draftScope: string; keep: boolean; movesFrom?: string }>): void;
 }>;

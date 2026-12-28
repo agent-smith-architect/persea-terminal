@@ -377,41 +377,41 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(isAgentPathCopyable(""), false);
 
   // 7. Ephemeral agent launcher command word validation, preferences & based-on-past builder.
-  equal(EPHEMERAL_LAUNCH_PROVIDERS.join(","), "claude,codex,antigravity");
+  equal(EPHEMERAL_LAUNCH_PROVIDERS.join(","), "claude,codex,antigravity,cursor,grok-build,opencode");
   equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.claude, "claude");
   equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.codex, "codex");
   equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.antigravity, "agy");
 
-  const validWord = validateLaunchCommandWord("ccdsk");
-  assert(validWord.ok && validWord.value === "ccdsk", "bare alias ccdsk accepted");
+  const validWord = validateLaunchCommandWord("my-claude");
+  assert(validWord.ok && validWord.value === "my-claude", "bare alias my-claude accepted");
   const validPath = validateLaunchCommandWord("/usr/local/bin/codex");
   assert(validPath.ok && validPath.value === "/usr/local/bin/codex", "bare path accepted");
   const blankWord = validateLaunchCommandWord("   ");
   assert(blankWord.ok && blankWord.value === "", "blank resets to default");
   equal(validateLaunchCommandWord("claude --dangerously-skip-permissions").ok, false, "flags rejected in bare command word");
-  equal(validateLaunchCommandWord("ccdsk; id").ok, false, "shell metachars rejected");
-  equal(validateLaunchCommandWord("ccdsk\nid").ok, false, "newlines rejected");
+  equal(validateLaunchCommandWord("my-claude; id").ok, false, "shell metachars rejected");
+  equal(validateLaunchCommandWord("my-claude\nid").ok, false, "newlines rejected");
   equal(validateLaunchCommandWord("-bad").ok, false, "leading dash rejected");
   equal(validateLaunchCommandWord("a".repeat(65)).ok, false, "over-length command rejected");
 
   const withLaunch = writeAgentPreferences(
-    setAgentLaunchCommand(setAgentLaunchCommand(DEFAULT_AGENT_PREFERENCES, "claude", "ccdsk"), "antigravity", "agdsk"),
+    setAgentLaunchCommand(setAgentLaunchCommand(DEFAULT_AGENT_PREFERENCES, "claude", "my-claude"), "antigravity", "my-agy"),
     store,
   );
-  equal(effectiveAgentLaunchCommand(withLaunch, "claude"), "ccdsk");
+  equal(effectiveAgentLaunchCommand(withLaunch, "claude"), "my-claude");
   equal(effectiveAgentLaunchCommand(withLaunch, "codex"), "codex");
-  equal(effectiveAgentLaunchCommand(withLaunch, "antigravity"), "agdsk");
-  equal(effectiveAgentForkPrefix(withLaunch, "claude"), "ccdsk", "fork prefix inherits launchCommand when unset");
+  equal(effectiveAgentLaunchCommand(withLaunch, "antigravity"), "my-agy");
+  equal(effectiveAgentForkPrefix(withLaunch, "claude"), "my-claude", "fork prefix inherits launchCommand when unset");
   equal(effectiveAgentForkPrefix(withLaunch, "codex"), undefined, "fork prefix stays undefined when both unset");
   const withExplicitFork = setAgentForkCommandPrefix(withLaunch, "claude", "claude --model=opus");
   equal(effectiveAgentForkPrefix(withExplicitFork, "claude"), "claude --model=opus", "explicit forkCommandPrefix overrides launchCommand");
   const rereadLaunch = readAgentPreferences(store);
-  equal(rereadLaunch.launchCommand.claude, "ccdsk", "launchCommand persists across reloads");
-  equal(rereadLaunch.launchCommand.antigravity, "agdsk", "antigravity launchCommand persists across reloads");
+  equal(rereadLaunch.launchCommand.claude, "my-claude", "launchCommand persists across reloads");
+  equal(rereadLaunch.launchCommand.antigravity, "my-agy", "antigravity launchCommand persists across reloads");
 
-  const pastCmd = buildBasedOnPastAgentCommand({ provider: "claude", launchCwd: "/srv/team/my'app", commandWord: "ccdsk" });
+  const pastCmd = buildBasedOnPastAgentCommand({ provider: "claude", launchCwd: "/srv/team/my'app", commandWord: "my-claude" });
   assert(pastCmd.ok, "based-on-past builds safe cd && cmd");
-  equal(pastCmd.command, `cd -- '/srv/team/my'\\''app' && ccdsk`);
+  equal(pastCmd.command, `cd -- '/srv/team/my'\\''app' && my-claude`);
   const pastDefault = buildBasedOnPastAgentCommand({ provider: "antigravity", launchCwd: "/srv/team/app" });
   assert(pastDefault.ok && pastDefault.command === `cd -- '/srv/team/app' && agy`, "based-on-past uses default agy word");
   equal(buildBasedOnPastAgentCommand({ provider: "codex", launchCwd: "" }).ok, false, "empty cwd rejected");

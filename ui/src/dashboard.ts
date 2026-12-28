@@ -53,12 +53,15 @@ import {
   renderLineageForestDOM,
 } from "./agent_lineage_view";
 import {
+  QUICK_SHELL_AGENT_GROUP_KEY,
+  QUICK_SHELL_AGENT_GROUP_LABEL,
   UNASSIGNED_AGENT_GROUP_KEY,
   UNASSIGNED_AGENT_GROUP_LABEL,
   buildSavedWorkspaceIdsIndex,
   groupAgentsByWorkspace,
   savedWorkspaceGroupSpecs,
   type AgentGroupCurrentWorkspace,
+  type AgentGroupKind,
 } from "./agent_groups";
 import {
   COMPOSER_FONT_SIZE_MAX,
@@ -123,7 +126,7 @@ import {
 import {
   DEFAULT_LAUNCH_COMMAND_BY_PROVIDER,
   EPHEMERAL_LAUNCH_PROVIDERS,
-  FORK_SUPPORTED_PROVIDERS,
+  LAUNCH_COMMAND_MAX_LEN,
   agentDisplayTitle,
   agentProviderDescriptor,
   agentRoleLabel,
@@ -151,6 +154,7 @@ import {
   validateLaunchCommandWord,
   type AgentRole,
   type EphemeralLaunchProvider,
+  type LaunchCommandValidation,
   type SessionAgentOccupant,
 } from "./agent_catalog";
 export type { SessionAgentOccupant } from "./agent_catalog";
@@ -165,21 +169,34 @@ import {
   materializeAgentRef,
   type AgentRegistryCounts,
   type AgentRegistryRecord,
+  type AgentRegistryTerminal,
 } from "./agent_registry_client";
 import {
   effectiveAgentForkPrefix,
   effectiveAgentLaunchCommand,
+  ephemeralLaunchProviders,
   isAgentOccupantEnabled,
   isAgentProviderEnabled,
   knownAgentProviderKinds,
   readAgentPreferences,
-  setAgentForkCommandPrefix,
-  setAgentLaunchCommand,
   setAgentProviderEnabled,
   subscribeAgentPreferences,
   writeAgentPreferences,
   type AgentPreferences,
 } from "./agent_preferences";
+import { saveAgentCommand, syncAgentCommands } from "./agent_commands";
+import {
+  inventoryEphemeralAgents,
+  isEphemeralAgent,
+  parseEphemeralAgents,
+  quickShellHomeName,
+  quickShellPlace,
+  withAgentRecord,
+  withListedScopes,
+  workspaceIdOfScope,
+  type AgentTerminal,
+  type EphemeralAgent,
+} from "./ephemeral_agents";
 import type { EphemeralAgentLaunchOutcome, EphemeralAgentLaunchRequest } from "./quick_shell_drawer";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 
@@ -211,12 +228,14 @@ type ListMode = typeof LIST_MODES[number][0];
 type SessionSortMode = "output" | "name";
 export type DashboardSection = "sessions" | "agents" | "workspaces" | "settings";
 export type DashboardAgentViewMode = "list" | "lineage";
+export type DashboardSettingsPanel = "agent-commands";
 export type DashboardOpenTarget = Readonly<{
   section?: DashboardSection;
   agent?: string;
   terminal?: string;
   view?: DashboardAgentViewMode;
   query?: string;
+  panel?: DashboardSettingsPanel;
 }>;
 const AGENT_PAST_PAGE_STEP = 10;
 const TERMINAL_AGENTS_CACHE_MS = 60_000;
@@ -255,12 +274,15 @@ function parseDashboardHash(hash: string): DashboardOpenTarget | undefined {
   const terminal = params.get("terminal");
   const view = params.get("view");
   const parsedView: DashboardAgentViewMode | undefined = view === "lineage" ? "lineage" : view === "list" ? "list" : undefined;
+  const query = params.get("query")?.slice(0, 200);
   if (!isDashboardSection(sec) && !agent && !terminal && !parsedView) return undefined;
   return Object.freeze({
     ...(isDashboardSection(sec) ? { section: sec } : {}),
     ...(agent && validAgentHandle(agent) ? { agent } : {}),
     ...(terminal ? { terminal } : {}),
     ...(parsedView ? { view: parsedView } : {}),
+    ...(query ? { query } : {}),
+    ...(params.get("panel") === "agent-commands" ? { panel: "agent-commands" as const } : {}),
   });
 }
 function makeTimeEl(unixSeconds: number | undefined, text: string): HTMLElement {
@@ -285,7 +307,7 @@ export function resolvablePanePath(session: Pick<DashboardSession, "panePath" | 
   return session.panePath;
 }
 export type UnifiedDevLaunch = Readonly<{ state: "create"; name: string }>;
-export type DashboardServer = Readonly<{ realm: string; label: string; status: string; error?: string; canCreate: boolean; canCreateEphemeral?: true; sessions: readonly DashboardSession[]; unifiedDev?: UnifiedDevLaunch }>;
+export type DashboardServer = Readonly<{ realm: string; label: string; status: string; error?: string; canCreate: boolean; canCreateEphemeral?: true; sessions: readonly DashboardSession[]; ephemeralAgents?: readonly EphemeralAgent[]; unifiedDev?: UnifiedDevLaunch }>;
 export type DashboardRealm = Readonly<{ name: string; displayName: string; uid?: number; error?: string; servers: readonly DashboardServer[] }>;
 // favoritesRevision is the revision of this operator's favorites after the
 // inventory moved them with their sessions (absent when favorites are unavailable).
@@ -453,7 +475,8 @@ const matchingAliases = aliasesByAuthority.get(authority.key) ?? [];
         return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), ...(paneCommand ? { paneCommand } : {}), ...(panePath ? { panePath } : {}), ...(panePathLossy ? { panePathLossy: true as const } : {}), ...(alternateScreen ? { alternateScreen: true } : {}), ...(role ? { role } : {}), ...(note ? { note } : {}), ...(isProtected ? { protected: true } : {}), ...(metadataRevision !== undefined ? { metadataRevision } : {}), ...(agentActive ? { agentActive } : {}), ...(humanPaused ? { humanPaused: true } : {}), ...(agent ? { agent } : {}), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
       });
       const unifiedDev = parseUnifiedDev(server.unified_dev, `${sp}.unified_dev`);
-      return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), ...(canCreateEphemeral ? { canCreateEphemeral: true as const } : {}), sessions, ...(unifiedDev ? { unifiedDev } : {}) };
+      const ephemeralAgents = parseEphemeralAgents(server.ephemeral_agents);
+      return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), ...(canCreateEphemeral ? { canCreateEphemeral: true as const } : {}), sessions, ...(ephemeralAgents.length > 0 ? { ephemeralAgents } : {}), ...(unifiedDev ? { unifiedDev } : {}) };
     });
     return { name, displayName, ...(realmUID === undefined ? {} : { uid: realmUID }), ...(error ? { error } : {}), servers };
   });
@@ -701,6 +724,7 @@ type UnifiedAgentEntry = Readonly<{
   terminalKey?: string;
   terminalAlive: boolean;
   liveSession?: DashboardSession;
+  quickShell?: EphemeralAgent;
   record?: AgentRegistryRecord;
 }>;
 
@@ -719,6 +743,10 @@ export type DashboardHost =
       activeWorkspaceSaveLabel: () => string | undefined;
       activeSessionScopes: () => ReadonlySet<string>;
       activeSessionLeafOrder?: () => readonly string[];
+      /** The scope that this page gives its quick shells. */
+      quickShellScope?: () => string | undefined;
+      /** This page's own list of quick shells, which names the workspace when a broker does not. */
+      listedQuickShell?: (draftScope: string) => Readonly<{ workspaceScope?: string }> | undefined;
       canAddSessionPane: (session: DashboardSession) => boolean;
       onClose: () => void;
       onOpenWorkspace: (record: WorkspaceRecord) => Promise<WorkspaceSwitchOutcome>;
@@ -849,6 +877,7 @@ export class Dashboard {
   private readonly agentRefTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
   private statusTransientTimer?: ReturnType<typeof setTimeout>;
   private syncAgentSettings?: () => void;
+  private revealAgentCommands?: () => void;
   private cachedWorkspaceIndexSource?: readonly WorkspaceRecord[];
   private cachedWorkspacesBySession = new Map<string, readonly string[]>();
   private cachedWorkspaceIdsBySession = new Map<string, ReadonlySet<string>>();
@@ -968,6 +997,7 @@ export class Dashboard {
     this.workspaceAPI = host.kind === "overlay" ? host.workspaceAPI : new WorkspaceAPI(injected);
     this.favorites = new DashboardFavorites(fetch);
     this.preferences = host.kind === "overlay" ? host.preferences : (preferences ?? new OperatorPreferencesService({ fetch }));
+    syncAgentCommands(this.preferences);
     this.clipboard = new ClipboardPanel({
       text: host.kind === "overlay" ? host.snippets : new SnippetService({ fetch, origin: deviceOrigin(window) }),
       images: new ClipboardImages({ fetch, origin: deviceOrigin(window) }),
@@ -1421,6 +1451,7 @@ export class Dashboard {
       this.agentSearchInput.focus({ preventScroll: true });
       return;
     }
+    if (!this.settingsPanel.hidden && this.settingsPanel.contains(document.activeElement)) return;
     const navCurrent = this.root.querySelector<HTMLButtonElement>('.dashboard-navigation button[aria-current="page"]');
     (navCurrent ?? this.root.querySelector<HTMLElement>(".dashboard-overlay-close"))?.focus({ preventScroll: true });
   }
@@ -1581,84 +1612,103 @@ export class Dashboard {
     const providersList = element("div", "dashboard-agent-provider-chips");
     providersWrap.append(providersHeading, providersList);
 
-    const launchWrap = element("div", "dashboard-agent-fork-prefs");
-    const launchHeading = element("span", "dashboard-appearance__caption", "Quick agent launch command (optional)");
-    const launchNote = element(
+    const commandsWrap = element("div", "dashboard-agent-commands");
+    commandsWrap.id = "dashboard-agent-commands";
+    commandsWrap.tabIndex = -1;
+    commandsWrap.setAttribute("role", "group");
+    const commandsHeading = element("span", "dashboard-appearance__caption", "Agent commands");
+    commandsHeading.id = "dashboard-agent-commands-title";
+    commandsWrap.setAttribute("aria-labelledby", commandsHeading.id);
+    const commandsNote = element(
       "p",
       "dashboard-appearance__note",
-      "Single command word or shell alias (e.g. ccdsk, cxdsk, agdsk). Antigravity is launch-only; Claude and Codex also inherit this for Fork unless overridden below.",
+      "Shared by all your devices. Launch is one word: a program, a path or a shell alias that holds the options. Fork may have options and is placed in Composer for you to check; when empty, it uses the launch command. Cursor, Grok Build and OpenCode are offered once you set their command.",
     );
-    const launchGrid = element("div", "dashboard-agent-fork-grid");
-    const launchStatus = element("span", "dashboard-agents-settings__status");
-    launchStatus.setAttribute("role", "status");
-    launchStatus.setAttribute("aria-live", "polite");
-    const launchInputs = new Map<EphemeralLaunchProvider, HTMLInputElement>();
+    const commandsGrid = element("div", "dashboard-agent-commands__grid");
+    const columnHeads = element("div", "dashboard-agent-commands__heads");
+    columnHeads.setAttribute("aria-hidden", "true");
+    columnHeads.append(element("span", undefined, "Launch"), element("span", undefined, "Fork"));
+    commandsGrid.append(columnHeads);
+    const commandStatus = element("span", "dashboard-agents-settings__status");
+    commandStatus.setAttribute("role", "status");
+    commandStatus.setAttribute("aria-live", "polite");
+    let commandSaves = 0;
+    const saveCommand = async (label: string, edit: Parameters<typeof saveAgentCommand>[1]): Promise<void> => {
+      const serial = ++commandSaves;
+      assignText(commandStatus, "Saving…");
+      const result = await saveAgentCommand(this.preferences, edit);
+      if (this.destroyed || serial !== commandSaves || result === "superseded") return;
+      assignText(commandStatus, result === "shared"
+        ? (edit.value ? `Saved ${label}.` : `Reset ${label} to the default.`)
+        : result === "device"
+          ? "Used on this device only: the server could not save it."
+          : "Commands changed on another device. Check them and try again.");
+    };
+    const commandInputs: Array<Readonly<{ input: HTMLInputElement; saved: () => string; placeholder: () => string }>> = [];
+    const commandInput = (
+      label: string,
+      check: (value: string) => LaunchCommandValidation,
+      commit: (value: string) => void,
+      saved: () => string,
+      placeholder: () => string,
+    ): HTMLInputElement => {
+      const input = element("input", "dashboard-agent-commands__input");
+      input.type = "text";
+      input.maxLength = LAUNCH_COMMAND_MAX_LEN;
+      input.autocomplete = "off";
+      input.autocapitalize = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", label);
+      input.addEventListener("change", () => {
+        const checked = check(input.value);
+        if (!checked.ok) {
+          commandSaves += 1;
+          assignText(commandStatus, checked.reason);
+          input.setAttribute("aria-invalid", "true");
+          return;
+        }
+        input.removeAttribute("aria-invalid");
+        commit(checked.value);
+      });
+      commandInputs.push({ input, saved, placeholder });
+      return input;
+    };
     for (const provider of EPHEMERAL_LAUNCH_PROVIDERS) {
-      const desc = agentProviderDescriptor(provider);
-      const field = element("label", "dashboard-agent-fork-field");
-      const caption = element("span", undefined, provider === "antigravity" ? `${desc.label} (launch only)` : desc.label);
-      const input = element("input", "dashboard-agent-fork-input");
-      input.type = "text";
-      input.placeholder = DEFAULT_LAUNCH_COMMAND_BY_PROVIDER[provider];
-      input.maxLength = 64;
-      input.autocomplete = "off";
-      input.spellcheck = false;
-      input.dataset.launchProvider = provider;
-      input.setAttribute("aria-label", `${desc.label} quick agent launch command`);
-      const commitLaunch = (): void => {
-        const checked = validateLaunchCommandWord(input.value);
-        if (!checked.ok) {
-          assignText(launchStatus, checked.reason);
-          input.setAttribute("aria-invalid", "true");
-          return;
-        }
-        input.removeAttribute("aria-invalid");
-        assignText(launchStatus, checked.value ? `Saved ${desc.label} launch command.` : `Reset ${desc.label} launch command to default.`);
-        writeAgentPreferences(setAgentLaunchCommand(this.agentPrefs, provider, checked.value));
-      };
-      input.addEventListener("change", commitLaunch);
-      field.append(caption, input);
-      launchGrid.append(field);
-      launchInputs.set(provider, input);
+      const { label } = agentProviderDescriptor(provider);
+      const row = element("div", "dashboard-agent-commands__row");
+      const launchLabel = `${label} launch command`;
+      const launch = commandInput(
+        launchLabel,
+        validateLaunchCommandWord,
+        (value) => void saveCommand(launchLabel, { group: "launch", provider, value }),
+        () => this.agentPrefs.launchCommand[provider] ?? "",
+        () => DEFAULT_LAUNCH_COMMAND_BY_PROVIDER[provider],
+      );
+      launch.dataset.launchProvider = provider;
+      row.append(element("span", "dashboard-agent-commands__name", label), launch);
+      if (isForkSupportedProvider(provider)) {
+        const forkLabel = `${label} fork command`;
+        const fork = commandInput(
+          forkLabel,
+          (value) => validateForkCommandPrefix(value, provider),
+          (value) => void saveCommand(forkLabel, { group: "fork", provider, value }),
+          () => this.agentPrefs.forkCommandPrefix[provider] ?? "",
+          () => effectiveAgentLaunchCommand(this.agentPrefs, provider),
+        );
+        fork.dataset.forkProvider = provider;
+        row.append(fork);
+      }
+      commandsGrid.append(row);
     }
-    launchWrap.append(launchHeading, launchNote, launchGrid, launchStatus);
-
-    const forkWrap = element("div", "dashboard-agent-fork-prefs");
-    const forkHeading = element("span", "dashboard-appearance__caption", "Fork command prefix (optional)");
-    const forkGrid = element("div", "dashboard-agent-fork-grid");
-    const forkStatus = element("span", "dashboard-agents-settings__status");
-    forkStatus.setAttribute("role", "status");
-    forkStatus.setAttribute("aria-live", "polite");
-    const forkInputs = new Map<string, HTMLInputElement>();
-    for (const provider of FORK_SUPPORTED_PROVIDERS) {
-      const desc = agentProviderDescriptor(provider);
-      const field = element("label", "dashboard-agent-fork-field");
-      const caption = element("span", undefined, desc.label);
-      const input = element("input", "dashboard-agent-fork-input");
-      input.type = "text";
-      input.placeholder = provider;
-      input.maxLength = 64;
-      input.autocomplete = "off";
-      input.spellcheck = false;
-      input.dataset.forkProvider = provider;
-      input.setAttribute("aria-label", `${desc.label} fork command prefix`);
-      const commitPrefix = (): void => {
-        const checked = validateForkCommandPrefix(input.value, provider);
-        if (!checked.ok) {
-          assignText(forkStatus, checked.reason);
-          input.setAttribute("aria-invalid", "true");
-          return;
-        }
-        input.removeAttribute("aria-invalid");
-        assignText(forkStatus, checked.value ? `Saved ${desc.label} fork prefix.` : `Reset ${desc.label} fork prefix to default.`);
-        writeAgentPreferences(setAgentForkCommandPrefix(this.agentPrefs, provider, checked.value));
-      };
-      input.addEventListener("change", commitPrefix);
-      field.append(caption, input);
-      forkGrid.append(field);
-      forkInputs.set(provider, input);
-    }
-    forkWrap.append(forkHeading, forkGrid, forkStatus);
+    commandsWrap.append(commandsHeading, commandsNote, commandsGrid, commandStatus);
+    this.revealAgentCommands = () => {
+      card.open = true;
+      const first = commandInputs[0]?.input;
+      // On a touch screen the keyboard would cover the panel.
+      const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
+      (first && !first.disabled && !coarse ? first : commandsWrap).focus({ preventScroll: true });
+      commandsWrap.scrollIntoView({ block: "start" });
+    };
 
     const sync = (): void => {
       const prefs = this.agentPrefs;
@@ -1670,19 +1720,15 @@ export class Dashboard {
       compactCodexToggle.input.checked = prefs.compactCodexCalls;
       notifToggle.input.checked = prefs.browserNotifications;
       notifToggle.input.disabled = !prefs.enabled;
-      for (const [provider, input] of launchInputs) {
+      for (const { input, saved, placeholder } of commandInputs) {
         input.disabled = !prefs.enabled;
-        if (document.activeElement !== input) {
-          input.value = prefs.launchCommand[provider] ?? "";
-          input.removeAttribute("aria-invalid");
-        }
-      }
-      for (const [provider, input] of forkInputs) {
-        input.disabled = !prefs.enabled;
-        if (document.activeElement !== input) {
-          input.value = prefs.forkCommandPrefix[provider] ?? "";
-          input.removeAttribute("aria-invalid");
-        }
+        input.placeholder = placeholder();
+        // Text that the operator is typing stays; text they have not touched
+        // follows a change from another device even while it has focus.
+        if (document.activeElement === input && input.value !== input.dataset.saved) continue;
+        input.dataset.saved = saved();
+        input.value = input.dataset.saved;
+        input.removeAttribute("aria-invalid");
       }
 
       const observed = new Set<string>();
@@ -1729,7 +1775,7 @@ export class Dashboard {
     this.syncAgentSettings = sync;
     sync();
 
-    body.append(note, togglesGrid, notifStatus, providersWrap, launchWrap, forkWrap);
+    body.append(note, togglesGrid, notifStatus, providersWrap, commandsWrap);
     card.append(summary, body);
     return card;
   }
@@ -1757,6 +1803,18 @@ export class Dashboard {
   private workspaceNamesForSession(session: Pick<DashboardSession, "realm" | "server" | "name">): readonly string[] {
     this.ensureWorkspaceSessionIndex();
     return this.cachedWorkspacesBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name })) ?? [];
+  }
+
+  private workspaceNamesForTerminal(terminal: AgentTerminal): readonly string[] {
+    if (!isEphemeralAgent(terminal)) return this.workspaceNamesForSession(terminal);
+    const home = this.quickShellHome(terminal);
+    return home ? [home.name] : [];
+  }
+
+  /** The saved workspace that a quick shell belongs to. */
+  private quickShellHome(agent: EphemeralAgent | undefined): WorkspaceRecord | undefined {
+    const id = workspaceIdOfScope(agent?.workspaceScope);
+    return id ? this.workspaceRecords.find((record) => record.workspaceId === id) : undefined;
   }
 
   private sessionInWorkspace(session: Pick<DashboardSession, "realm" | "server" | "name" | "draftScope">, workspaceId: string): boolean {
@@ -4572,9 +4630,10 @@ export class Dashboard {
       }
       if (this.host.kind === "overlay" && this.host.onLaunchEphemeralAgent && this.agentPrefs.enabled) {
         let visibleCount = 0;
+        const offered = ephemeralLaunchProviders(this.agentPrefs);
         for (const btn of Array.from(quickAgentBar.querySelectorAll<HTMLButtonElement>("button[data-quick-agent-provider]"))) {
           const prov = btn.dataset.quickAgentProvider as EphemeralLaunchProvider | undefined;
-          const show = Boolean(prov && isAgentProviderEnabled(prov, this.agentPrefs));
+          const show = Boolean(prov && offered.includes(prov));
           btn.hidden = !show;
           if (show && prov) {
             visibleCount += 1;
@@ -5183,6 +5242,7 @@ export class Dashboard {
     if (section === "settings") {
       this.syncQuickShellSettings?.();
       this.syncAgentSettings?.();
+      if (target.panel === "agent-commands") this.revealAgentCommands?.();
     }
     if (section === "agents") {
       if (target.view) {
@@ -5535,6 +5595,8 @@ export class Dashboard {
     this.renderAgentsSection();
   }
 
+  // Where an entry without an ordinary session goes: a quick shell by the scope
+  // it belongs to, a past agent by the workspace it was last seen in.
   private resolveRecordWorkspacePlacement(
     entry: UnifiedAgentEntry,
     currentWs: AgentGroupCurrentWorkspace | undefined,
@@ -5542,85 +5604,33 @@ export class Dashboard {
   ): Readonly<{
     groupKey: string;
     workspaceKey: string;
-    kind: "current" | "saved" | "none";
+    kind: AgentGroupKind;
     workspaceId?: string;
     label: string;
     scratch: boolean;
     deletedWorkspaceName?: string;
   }> {
-    const lw = entry.record?.lastWorkspace;
-    if (lw) {
-      if (lw.deleted) {
-        return Object.freeze({
-          groupKey: UNASSIGNED_AGENT_GROUP_KEY,
-          workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
-          kind: "none" as const,
-          label: UNASSIGNED_AGENT_GROUP_LABEL,
-          scratch: false,
-          deletedWorkspaceName: lw.name,
-        });
-      }
-      if (currentWs && !currentWs.scratch && currentWs.id === lw.id) {
-        return Object.freeze({
-          groupKey: `current:${lw.id}`,
-          workspaceKey: lw.id,
-          kind: "current" as const,
-          workspaceId: lw.id,
-          label: currentWs.name,
-          scratch: false,
-        });
-      }
-      const saved = workspaceById.get(lw.id);
-      if (saved) {
-        return Object.freeze({
-          groupKey: `saved:${lw.id}`,
-          workspaceKey: lw.id,
-          kind: "saved" as const,
-          workspaceId: lw.id,
-          label: saved.name,
-          scratch: false,
-        });
-      }
-      return Object.freeze({
-        groupKey: UNASSIGNED_AGENT_GROUP_KEY,
-        workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
-        kind: "none" as const,
-        label: UNASSIGNED_AGENT_GROUP_LABEL,
-        scratch: false,
-        deletedWorkspaceName: lw.name,
-      });
-    }
-    const fallbackRef = entry.record?.currentWorkspaces[0] ?? entry.record?.workspaces[0];
-    if (fallbackRef) {
-      if (currentWs && !currentWs.scratch && currentWs.id === fallbackRef.id) {
-        return Object.freeze({
-          groupKey: `current:${fallbackRef.id}`,
-          workspaceKey: fallbackRef.id,
-          kind: "current" as const,
-          workspaceId: fallbackRef.id,
-          label: currentWs.name,
-          scratch: false,
-        });
-      }
-      const saved = workspaceById.get(fallbackRef.id);
-      if (saved) {
-        return Object.freeze({
-          groupKey: `saved:${fallbackRef.id}`,
-          workspaceKey: fallbackRef.id,
-          kind: "saved" as const,
-          workspaceId: fallbackRef.id,
-          label: saved.name,
-          scratch: false,
-        });
-      }
-    }
-    return Object.freeze({
+    const inWorkspace = (id: string | undefined) => {
+      if (id === undefined) return undefined;
+      const isCurrent = currentWs !== undefined && !currentWs.scratch && currentWs.id === id;
+      const label = isCurrent ? currentWs.name : workspaceById.get(id)?.name;
+      if (label === undefined) return undefined;
+      const kind = isCurrent ? "current" as const : "saved" as const;
+      return Object.freeze({ groupKey: `${kind}:${id}`, workspaceKey: id, kind, workspaceId: id, label, scratch: false });
+    };
+    const unassigned = (deletedWorkspaceName?: string) => Object.freeze({
       groupKey: UNASSIGNED_AGENT_GROUP_KEY,
       workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
       kind: "none" as const,
       label: UNASSIGNED_AGENT_GROUP_LABEL,
       scratch: false,
+      ...(deletedWorkspaceName ? { deletedWorkspaceName } : {}),
     });
+
+    const last = entry.record?.lastWorkspace;
+    if (last) return (last.deleted ? undefined : inWorkspace(last.id)) ?? unassigned(last.name);
+    const visited = entry.record?.currentWorkspaces[0] ?? entry.record?.workspaces[0];
+    return inWorkspace(visited?.id) ?? unassigned();
   }
 
   private async loadMorePastAgents(): Promise<void> {
@@ -5745,13 +5755,11 @@ export class Dashboard {
       return;
     }
     const nowMs = Date.now();
-    const allSessions: DashboardSession[] = [];
-    for (const realm of this.inventory.realms) {
-      for (const srv of realm.servers) {
-        for (const sess of srv.sessions) allSessions.push(sess);
-      }
-    }
-    const obs = this.agentTracker.observe(allSessions, this.agentPrefs, new Set(), nowMs);
+    const terminals: readonly AgentTerminal[] = [
+      ...this.inventory.realms.flatMap((realm) => realm.servers.flatMap((srv) => srv.sessions)),
+      ...inventoryEphemeralAgents(this.inventory),
+    ];
+    const obs = this.agentTracker.observe(terminals, this.agentPrefs, new Set(), nowMs);
     const attentionCount = obs.attentionSessions.length;
     if (this.host.kind === "page") {
       document.title = formatAttentionDocumentTitle("Persea Terminal", attentionCount);
@@ -5818,27 +5826,11 @@ export class Dashboard {
     const realms = this.inventory.realms.map((realm) => {
       let realmChanged = false;
       const servers = realm.servers.map((server) => {
-        let serverChanged = false;
-        const sessions = server.sessions.map((session) => {
-          if (session.agent?.handle !== record.handle) return session;
-          serverChanged = true;
-          const nextAlias = record.alias;
-          const nextLineage = record.lineage;
-          const nextRev = Number.parseInt(record.revision, 10);
-          const { alias: _prevAlias, lineage: _prevLineage, ...restAgent } = session.agent;
-          return {
-            ...session,
-            agent: Object.freeze({
-              ...restAgent,
-              ...(nextAlias ? { alias: nextAlias } : {}),
-              ...(nextLineage ? { lineage: nextLineage } : {}),
-              ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
-            }),
-          };
-        });
-        if (!serverChanged) return server;
+        const sessions = withAgentRecord(server.sessions, record);
+        const ephemeralAgents = withAgentRecord(server.ephemeralAgents ?? [], record);
+        if (sessions === server.sessions && ephemeralAgents === (server.ephemeralAgents ?? ephemeralAgents)) return server;
         realmChanged = true;
-        return { ...server, sessions };
+        return { ...server, sessions, ephemeralAgents };
       });
       if (!realmChanged) return realm;
       changed = true;
@@ -5898,17 +5890,21 @@ export class Dashboard {
   }> {
     const live: UnifiedAgentEntry[] = [];
     const seenLiveHandles = new Set<string>();
+    const seenQuickShells = new Set<string>();
     let totalLiveSubagents = 0;
 
+    const listedQuickShell = this.host.kind === "overlay" ? this.host.listedQuickShell : undefined;
     for (const realm of this.inventory?.realms ?? []) {
       for (const srv of realm.servers) {
-        for (const session of srv.sessions) {
+        for (const session of [...srv.sessions, ...withListedScopes(srv.ephemeralAgents ?? [], listedQuickShell)]) {
+          const quickShell = isEphemeralAgent(session) ? session : undefined;
+          if (quickShell) seenQuickShells.add(quickShell.draftScope);
           if (!isAgentOccupantEnabled(session.agent, this.agentPrefs)) continue;
           const occ = session.agent;
           const handle = occ.handle;
           if (handle) seenLiveHandles.add(handle);
           const reg = handle ? this.agentRegistryRecords.get(handle) : undefined;
-          const role = occ.role ?? (reg?.role === "ephemeral" ? undefined : reg?.role);
+          const role = [quickShell && occ.role === "ephemeral" ? undefined : occ.role, reg?.role === "ephemeral" ? undefined : reg?.role].find(Boolean);
           if (isSubagentRole(role)) totalLiveSubagents += 1;
           const provider = agentProviderDescriptor(occ.kind);
           const stateInfo = presentAgentState(occ, nowMs, session.outputActivity);
@@ -5956,7 +5952,9 @@ export class Dashboard {
             terminalName: session.name,
             terminalKey: `${session.realm}/${session.server}/${session.name}`,
             terminalAlive: true,
-            liveSession: session,
+            ...(isEphemeralAgent(session)
+              ? { ephemeral: true, ephemeralDraftScope: session.draftScope, quickShell: session }
+              : { liveSession: session }),
             ...(reg ? { record: reg } : {}),
           }));
         }
@@ -5989,8 +5987,9 @@ export class Dashboard {
     for (const rawRec of combinedRecords) {
       if (seenLiveHandles.has(rawRec.handle) || seenPastHandles.has(rawRec.handle)) continue;
       if (rawRec.status === "live") {
-        // Surface live agents running inside Quick Shells (not part of ordinary srv.sessions).
-        if (!rawRec.live?.ephemeral) continue;
+        // A broker from an earlier release does not list quick-shell agents, so
+        // only the registry knows them.
+        if (!rawRec.live?.ephemeral || seenQuickShells.has(rawRec.live.draftScope ?? "")) continue;
         if (!isAgentProviderEnabled(rawRec.provider.kind, this.agentPrefs)) continue;
         seenLiveHandles.add(rawRec.handle);
         const rec = rawRec;
@@ -6083,6 +6082,7 @@ export class Dashboard {
         stateLabel: isUnknown ? "Unverified" : "Ended",
         ...(lastTerm ? { terminalName: lastTerm.name, terminalKey: `${lastTerm.realm}/${lastTerm.server}/${lastTerm.name}` } : {}),
         terminalAlive,
+        ...(lastTerm?.ephemeral ? { ephemeral: true } : {}),
         ...(liveTermSession ? { liveSession: liveTermSession } : {}),
         record: rec,
       });
@@ -6100,7 +6100,7 @@ export class Dashboard {
     if (this.agentTerminalIncarnationFilter) {
       const targetScope = this.agentTerminalIncarnationFilter.draftScope;
       if (entry.status === "live") {
-        if (entry.liveSession?.draftScope !== targetScope) return false;
+        if ((entry.liveSession?.draftScope ?? entry.ephemeralDraftScope) !== targetScope) return false;
       } else {
         const hitScope = entry.record?.terminals.some((t) => t.draftScope === targetScope) ?? false;
         if (!hitScope) return false;
@@ -6123,6 +6123,8 @@ export class Dashboard {
     if (this.agentWorkspaceFilterId) {
       if (entry.status === "live" && entry.liveSession) {
         if (!this.sessionInWorkspace(entry.liveSession, this.agentWorkspaceFilterId)) return false;
+      } else if (entry.quickShell?.workspaceScope) {
+        if ((this.quickShellHome(entry.quickShell)?.workspaceId ?? UNASSIGNED_AGENT_GROUP_KEY) !== this.agentWorkspaceFilterId) return false;
       } else if (entry.record) {
         const lw = entry.record.lastWorkspace;
         const liveWsIds = new Set(this.workspaceRecords.map((r) => r.workspaceId));
@@ -6141,10 +6143,9 @@ export class Dashboard {
       }
     }
     if (queryLower) {
-      if (entry.status === "live" && entry.liveSession) {
-        const wsNames = this.workspaceNamesForSession(entry.liveSession);
-        if (sessionMatchesAgentSearch(entry.liveSession, queryLower, wsNames)) return true;
-      }
+      const terminal = entry.status === "live" ? entry.liveSession ?? entry.quickShell : undefined;
+      if (terminal && sessionMatchesAgentSearch(terminal, queryLower, this.workspaceNamesForTerminal(terminal))) return true;
+      if (entry.ephemeral && "quick shell".includes(queryLower)) return true;
       const haystacks: string[] = [
         entry.displayTitle,
         entry.providerKind,
@@ -6244,16 +6245,8 @@ export class Dashboard {
             this.collapsedGroups.delete(`agents:${gk}`);
           }
         } else if (targetEntry.status === "live") {
-          const wsByIdTmp = new Map(this.workspaceRecords.map((r) => [r.workspaceId, r]));
-          const activeIdTmp = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
-          const activeNameTmp = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
-          const liveScopesTmp = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
-          const curWsTmp: AgentGroupCurrentWorkspace | undefined = this.host.kind === "overlay" && liveScopesTmp && liveScopesTmp.size > 0
-            ? Object.freeze({ id: activeIdTmp ?? "scratch", name: activeNameTmp ?? "Current workspace", scratch: !activeIdTmp, liveScopes: liveScopesTmp })
-            : undefined;
-          const p = this.resolveRecordWorkspacePlacement(targetEntry, curWsTmp, wsByIdTmp);
-          this.deepLinkedAgentGroups.add(p.groupKey);
-          this.collapsedGroups.delete(`agents:${p.groupKey}`);
+          this.deepLinkedAgentGroups.add(QUICK_SHELL_AGENT_GROUP_KEY);
+          this.collapsedGroups.delete(`agents:${QUICK_SHELL_AGENT_GROUP_KEY}`);
         }
       }
     }
@@ -6415,7 +6408,7 @@ export class Dashboard {
       type WorkspaceAgentBucket = {
         groupKey: string;
         workspaceKey: string;
-        kind: "current" | "saved" | "none";
+        kind: AgentGroupKind;
         workspaceId?: string;
         label: string;
         scratch: boolean;
@@ -6430,7 +6423,7 @@ export class Dashboard {
       const ensureBucket = (spec: Readonly<{
         groupKey: string;
         workspaceKey: string;
-        kind: "current" | "saved" | "none";
+        kind: AgentGroupKind;
         workspaceId?: string;
         label: string;
         scratch: boolean;
@@ -6439,6 +6432,8 @@ export class Dashboard {
         if (!bucket) {
           const orderRank = spec.kind === "current"
             ? -1
+            : spec.kind === "ephemeral"
+            ? -0.5
             : spec.kind === "saved" && spec.workspaceId
               ? (workspaceOrderById.get(spec.workspaceId) ?? 10_000)
               : 100_000;
@@ -6491,11 +6486,21 @@ export class Dashboard {
             }));
           }
         }
-        for (const entry of matchedLive) {
-          if (entry.liveSession !== undefined) continue;
-          const p = this.resolveRecordWorkspacePlacement(entry, currentWs, workspaceById);
-          const bucket = ensureBucket(p);
-          bucket.liveItems.push(Object.freeze({ entry, extraWorkspaces: [] }));
+        // Same place and order as the quick shells in the header menu.
+        const pageScope = this.host.kind === "overlay" ? this.host.quickShellScope?.() : undefined;
+        const belongsHere = (entry: UnifiedAgentEntry) => pageScope !== undefined && entry.quickShell?.workspaceScope === pageScope;
+        const quickShellEntries = matchedLive.filter((entry) => entry.liveSession === undefined)
+          .sort((a, b) => Number(b.tone === "attention") - Number(a.tone === "attention")
+            || Number(belongsHere(b)) - Number(belongsHere(a))
+            || (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+        for (const entry of quickShellEntries) {
+          ensureBucket({
+            groupKey: QUICK_SHELL_AGENT_GROUP_KEY,
+            workspaceKey: QUICK_SHELL_AGENT_GROUP_KEY,
+            kind: "ephemeral",
+            label: QUICK_SHELL_AGENT_GROUP_LABEL,
+            scratch: false,
+          }).liveItems.push(Object.freeze({ entry, extraWorkspaces: [] }));
         }
       }
 
@@ -6669,10 +6674,12 @@ export class Dashboard {
 
         gv.el.dataset.groupKind = bucket.kind;
         gv.el.dataset.pastOnly = isPastOnly ? "true" : "false";
-        const folderVariant = bucket.kind === "current" ? (bucket.scratch ? "scratch" : "open") : "closed";
-        if (gv.iconHost.dataset.variant !== folderVariant) {
-          gv.iconHost.dataset.variant = folderVariant;
-          gv.iconHost.replaceChildren(workspaceFolderIcon(folderVariant, "agent-group__folder-icon"));
+        const iconVariant = bucket.kind === "ephemeral" ? "shell" : bucket.kind === "current" ? (bucket.scratch ? "scratch" : "open") : "closed";
+        if (gv.iconHost.dataset.variant !== iconVariant) {
+          gv.iconHost.dataset.variant = iconVariant;
+          gv.iconHost.replaceChildren(iconVariant === "shell"
+            ? shellIcon("agent-group__folder-icon")
+            : workspaceFolderIcon(iconVariant, "agent-group__folder-icon"));
         }
         assignText(gv.titleEl, bucket.label);
         gv.titleEl.title = bucket.label;
@@ -6772,7 +6779,7 @@ export class Dashboard {
         const cards: HTMLElement[] = [];
         if (this.agentStatusFilter !== "past") {
           for (const item of bucket.liveItems) {
-            const scope = item.entry.liveSession?.draftScope;
+            const scope = item.entry.liveSession?.draftScope ?? item.entry.ephemeralDraftScope;
             const earlierCount = scope ? (earlierCountByDraftScope.get(scope) ?? 0) : 0;
             cards.push(this.createAgentCardElement(
               item.entry,
@@ -7028,7 +7035,7 @@ export class Dashboard {
     titleEl.title = entry.displayTitle;
     line1.append(titleEl);
     if (entry.status === "live" && entry.tone !== "attention" && entry.tone !== "working"
-      && this.agentTracker.isFinished(entry.handle ?? entry.liveSession?.draftScope)) {
+      && this.agentTracker.isFinished(entry.handle ?? entry.liveSession?.draftScope ?? entry.ephemeralDraftScope)) {
       line1.append(element("span", "persea-pill persea-pill--done", "Done"));
     }
     if (isSubagentRole(entry.role)) {
@@ -7061,7 +7068,11 @@ export class Dashboard {
       stateSpan.dataset.agentTone = entry.tone;
       addMetaPart(stateSpan);
       if (entry.ephemeral) {
-        addMetaPart(element("span", "persea-pill", "Quick shell"));
+        addMetaPart(element("span", "persea-pill", "Quick shell"), "agent-card__meta-shell");
+        const home = quickShellHomeName(entry.quickShell ?? { scopeUnknown: true }, this.workspaceRecords);
+        const badge = element("span", "persea-pill agent-card__home", home);
+        badge.title = entry.quickShell?.workspaceScope?.startsWith("ws:") ? `Workspace: ${home}` : home;
+        addMetaPart(badge);
       }
       if (isSubagentRole(entry.role)) {
         addMetaPart(element("span", undefined, agentRoleLabel(entry.role)), "agent-card__meta-role");
@@ -7129,7 +7140,7 @@ export class Dashboard {
         wasEl.title = `Deleted workspace: ${cardOpts.deletedWorkspaceName}`;
       }
     }
-    const entryLineage = entry.liveSession?.agent?.lineage ?? entry.record?.lineage;
+    const entryLineage = (entry.liveSession ?? entry.quickShell)?.agent?.lineage ?? entry.record?.lineage;
     if (entryLineage && (entryLineage.parentHandle || entryLineage.parentAgentId)) {
       const parentText = entryLineage.parentLabel || entryLineage.parentHandle || shortAgentID(entryLineage.parentAgentId, 8);
       if (parentText) {
@@ -7163,10 +7174,10 @@ export class Dashboard {
       forkChip.addEventListener("click", () => this.jumpToLineageHandle(entry.handle!));
       addMetaPart(forkChip);
     }
-    if (cardOpts?.earlierTerminalCount && cardOpts.earlierTerminalCount > 0 && entry.liveSession) {
+    const scope = entry.liveSession?.draftScope ?? entry.ephemeralDraftScope;
+    if (cardOpts?.earlierTerminalCount && cardOpts.earlierTerminalCount > 0 && scope) {
       const count = cardOpts.earlierTerminalCount;
-      const scope = entry.liveSession.draftScope;
-      const label = entry.liveSession.aliases[0]?.displayAlias || entry.terminalName || "terminal";
+      const label = entry.liveSession?.aliases[0]?.displayAlias || entry.terminalName || "terminal";
       const earlierChip = element("button", "agent-card__chip agent-card__chip--earlier", `${count} earlier`);
       earlierChip.type = "button";
       earlierChip.dataset.focusSlot = "earlier-chip";
@@ -7185,9 +7196,10 @@ export class Dashboard {
     meta.append(metaInner);
 
     const actions = element("div", "session-secondary-actions agent-card__actions");
+    const liveTerminal = entry.status === "live" ? entry.liveSession ?? entry.quickShell : undefined;
     const buildFallbackText = (crossRealm: boolean): string => (
-      entry.status === "live" && entry.liveSession
-        ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession), { crossRealm, omitCwd: crossRealm })
+      liveTerminal
+        ? formatAgentHandoffBlock(liveTerminal, this.workspaceNamesForTerminal(liveTerminal), { crossRealm, omitCwd: crossRealm })
         : entry.record
           ? formatRecordFallbackRefText(entry.record, { crossRealm })
           : formatAgentRefLine({
@@ -7198,10 +7210,10 @@ export class Dashboard {
           })
     );
     const fallbackText = buildFallbackText(false);
-    const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
+    const sourceRealm = liveTerminal?.realm ?? entry.record?.realm ?? entry.liveSession?.realm;
 
     // Order actions as ⓘ · [Insert ref] · Copy ref · Open (matching Sessions).
-    const uniqueSuffix = (entry.liveSession?.draftScope ?? entry.status).replace(/[^a-zA-Z0-9_-]/g, "").slice(-10);
+    const uniqueSuffix = (scope ?? entry.status).replace(/[^a-zA-Z0-9_-]/g, "").slice(-10);
     const detailsId = `agent-details-${entry.key.replace(/[^a-zA-Z0-9_-]/g, "_")}-${uniqueSuffix}`;
     const disclosure = element("button", "session-disclosure agent-card__disclosure");
     disclosure.type = "button";
@@ -7263,7 +7275,8 @@ export class Dashboard {
     actionStatus.setAttribute("role", "status");
     if (entry.status === "live" && entry.ephemeral && entry.ephemeralDraftScope && this.host.kind === "overlay" && this.host.onFocusQuickShell) {
       const focusQuickShell = this.host.onFocusQuickShell;
-      const scope = entry.ephemeralDraftScope;
+      const quickShellScope = entry.ephemeralDraftScope;
+      const place = quickShellPlace(entry.quickShell ?? { scopeUnknown: true }, this.host.quickShellScope?.(), this.workspaceRecords, true);
       const qsBtn = element("button", "action session-open-action agent-card__open-terminal");
       qsBtn.type = "button";
       qsBtn.dataset.focusSlot = "open";
@@ -7272,12 +7285,33 @@ export class Dashboard {
         element("span", "agent-card__open-label--full", "Quick Shell"),
         element("span", "agent-card__open-label--short", "Shell"),
       );
-      qsBtn.title = "Open in Quick Shell";
+      qsBtn.title = place.workspaceId
+        ? `Open in ${place.label}`
+        : place.unknown ? "Open in the workspace it belongs to"
+        : place.moves ? `Move here from ${place.label}` : "Open in Quick Shell";
       qsBtn.setAttribute("aria-label", `Open ${entry.displayTitle} in Quick Shell`);
       qsBtn.addEventListener("click", () => {
-        void focusQuickShell(scope);
+        void focusQuickShell(quickShellScope);
       });
       openSlot.append(qsBtn);
+    } else if (entry.status === "live" && this.host.kind === "page" && this.quickShellHome(entry.quickShell)) {
+      // A quick shell opens inside its workspace; this page has no drawer.
+      const home = this.quickShellHome(entry.quickShell)!;
+      const wsLink = element("a", "action session-open-action agent-card__open-terminal");
+      wsLink.href = workspaceURL(window.location.href, home.name);
+      wsLink.dataset.focusSlot = "open";
+      wsLink.append(
+        shellIcon("agent-card__term-icon"),
+        element("span", "agent-card__open-label--full", "Open workspace"),
+        element("span", "agent-card__open-label--short", "Open"),
+      );
+      wsLink.title = `Open ${home.name}, where this quick shell runs`;
+      wsLink.setAttribute("aria-label", `Open workspace ${home.name} for ${entry.displayTitle}`);
+      wsLink.addEventListener("click", (event) => {
+        if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        try { stageWorkspaceOpenIntent(window.sessionStorage, home.workspaceId); } catch { /* best-effort direct open */ }
+      });
+      openSlot.append(wsLink);
     } else if (entry.status === "live" && entry.liveSession?.unified) {
       this.renderUnifiedPrimary(entry.liveSession, entry.liveSession.unified, openSlot, actionStatus, () => entry.liveSession!);
       const openControl = openSlot.querySelector<HTMLElement>("a, button");
@@ -7410,10 +7444,12 @@ export class Dashboard {
     children.push(facts);
 
     // Terminals list (aligned grid with clearer status phrasing).
-    const terminals = entry.record?.terminals ?? (entry.liveSession ? [{
-      realm: entry.liveSession.realm,
-      server: entry.liveSession.server,
-      name: entry.liveSession.name,
+    const ownTerminal = entry.liveSession ?? entry.quickShell;
+    const terminals: readonly AgentRegistryTerminal[] = entry.record?.terminals ?? (ownTerminal ? [{
+      realm: ownTerminal.realm,
+      server: ownTerminal.server,
+      name: ownTerminal.name,
+      ...(entry.quickShell ? { ephemeral: true } : {}),
       visits: 1,
       firstSeenAt: entry.firstSeenAt ?? Math.floor(nowMs / 1000),
       lastSeenAt: entry.lastActiveAt ?? Math.floor(nowMs / 1000),
@@ -7426,7 +7462,7 @@ export class Dashboard {
       for (const term of terminals) {
         const li = element("li", "agent-card__terminal-item");
         const liveSess = term.alive ? this.findLiveSessionByTerminal(term.realm, term.server, term.name, term.draftScope) : undefined;
-        const alive = Boolean(liveSess);
+        const alive = Boolean(liveSess) || Boolean(term.alive && term.ephemeral);
         const relTime = formatAgentTime(term.lastSeenAt, nowMs);
         const seenPhrase = relTime === "now" ? "active now" : `seen ${relTime}`;
         li.append(
@@ -7493,8 +7529,8 @@ export class Dashboard {
 
     const jsonFallback = entry.record
       ? buildAgentRecordDescriptorJSON(entry.record)
-      : entry.liveSession
-        ? buildAgentDescriptorJSON(entry.liveSession, this.workspaceNamesForSession(entry.liveSession))
+      : ownTerminal
+        ? buildAgentDescriptorJSON(ownTerminal, this.workspaceNamesForTerminal(ownTerminal))
         : JSON.stringify({ schema: "persea.terminal-snapshot/v1", provider: { kind: entry.providerKind, label: entry.providerLabel, monogram: entry.monogram } }, null, 2);
     const jsonBtn = element("button", "session-ref-btn agent-ref-btn");
     jsonBtn.type = "button";
@@ -7554,7 +7590,7 @@ export class Dashboard {
         bar.append(disabledFork);
       } else if (this.host.kind === "overlay" && this.host.onStageForkCommand) {
         const stageFork = this.host.onStageForkCommand;
-        const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
+        const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm ?? entry.quickShell?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
         const forkBtn = element("button", "session-ref-btn session-ref-btn--primary agent-ref-btn agent-card__fork-btn");
         forkBtn.type = "button";
         forkBtn.dataset.refAction = "fork";
@@ -7629,14 +7665,15 @@ export class Dashboard {
 
     if (this.host.kind === "overlay" && this.host.onLaunchEphemeralAgent && this.agentPrefs.enabled) {
       const launchAgent = this.host.onLaunchEphemeralAgent;
-      const enabledProviders = EPHEMERAL_LAUNCH_PROVIDERS.filter((provider) => isAgentProviderEnabled(provider, this.agentPrefs));
-      if (enabledProviders.length > 0) {
+      const enabledProviders = ephemeralLaunchProviders(this.agentPrefs);
+      // Without a handle there is no way to name a quick shell as the source.
+      if (enabledProviders.length > 0 && (entry.handle || !entry.quickShell)) {
         const basedSec = element("section", "agent-card__section");
         basedSec.append(element("h5", "agent-card__section-title", "Based on this agent"));
         const basedBar = element("div", "session-ref-actions agent-card__detail-actions");
         const isLive = entry.status === "live";
-        const targetRealm = (isLive ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
-        const targetServer = (isLive ? entry.liveSession?.server : undefined) ?? entry.record?.live?.server ?? entry.liveSession?.server;
+        const targetRealm = (isLive ? ownTerminal?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
+        const targetServer = (isLive ? ownTerminal?.server : undefined) ?? entry.record?.live?.server ?? entry.liveSession?.server;
         for (const provider of enabledProviders) {
           const desc = agentProviderDescriptor(provider);
           const cmdWord = effectiveAgentLaunchCommand(this.agentPrefs, provider);

@@ -110,6 +110,10 @@ type Preferences struct {
 	DefaultSession   *DefaultSession `json:"default_session"`
 	NewSessionSize   NewSessionSize  `json:"new_session_size"`
 	StartWorkspaceID *string         `json:"start_workspace_id"`
+	// AgentCommands is nil until the operator first saves a command. A saved
+	// record without entries means "use the defaults" and is not nil: a device
+	// that still holds older commands uploads them only while this is nil.
+	AgentCommands *AgentCommands `json:"agent_commands"`
 }
 
 // PreferenceRecord is what GET/PUT return: the record (or the defaults when
@@ -145,9 +149,12 @@ type preferenceEntry struct {
 	DefaultSession   *DefaultSession `json:"default_session"`
 	NewSessionSize   json.RawMessage `json:"new_session_size,omitempty"`
 	StartWorkspaceID json.RawMessage `json:"start_workspace_id,omitempty"`
-	Revision         uint64          `json:"revision"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
+	// Written only once a command is saved, so that a store without one stays
+	// readable by earlier releases, which refuse unknown fields.
+	AgentCommands *AgentCommands `json:"agent_commands,omitempty"`
+	Revision      uint64         `json:"revision"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
 }
 
 type preferencesStoreFile struct {
@@ -341,7 +348,7 @@ func validatePreferences(p Preferences) error {
 	if p.Version != preferencesStoreVersion || !preferenceThemes[p.Theme] || !validFontSize(p.FontSize) ||
 		!validComposerFontSize(p.ComposerFontSize) || !preferenceTerminalPositions[p.TerminalPosition] ||
 		!preferenceTerminalFonts[p.TerminalFont] || !validDefaultSession(p.DefaultSession) ||
-		!validNewSessionSize(p.NewSessionSize) || !validStartWorkspaceID(p.StartWorkspaceID) {
+		!validNewSessionSize(p.NewSessionSize) || !validStartWorkspaceID(p.StartWorkspaceID) || !validAgentCommands(p.AgentCommands) {
 		return errPreferencesValidation
 	}
 	return nil
@@ -387,7 +394,7 @@ func (s *preferencesStore) load() error {
 		if !okSize || !okWS {
 			return errors.New("invalid preferences record")
 		}
-		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), TerminalFont: terminalFontOf(e.TerminalFont), DefaultSession: e.DefaultSession, NewSessionSize: newSize, StartWorkspaceID: startWS}); err != nil {
+		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), TerminalFont: terminalFontOf(e.TerminalFont), DefaultSession: e.DefaultSession, NewSessionSize: newSize, StartWorkspaceID: startWS, AgentCommands: e.AgentCommands}); err != nil {
 			return errors.New("invalid preferences record")
 		}
 		s.records[e.Operator] = e
@@ -431,6 +438,7 @@ func recordOf(e preferenceEntry) PreferenceRecord {
 		DefaultSession:   copySession(e.DefaultSession),
 		NewSessionSize:   newSize,
 		StartWorkspaceID: copyStringPtr(startWS),
+		AgentCommands:    copyAgentCommands(e.AgentCommands),
 	}, Revision: e.Revision, Stored: true}
 }
 
@@ -456,6 +464,7 @@ type preferencesPutOptions struct {
 	preserveTerminalFont     bool
 	preserveNewSessionSize   bool
 	preserveStartWorkspaceID bool
+	preserveAgentCommands    bool
 }
 
 func (s *preferencesStore) putWithOptions(operator string, p Preferences, revision uint64, opts preferencesPutOptions) (PreferenceRecord, error) {
@@ -481,6 +490,9 @@ func (s *preferencesStore) putWithOptions(operator string, p Preferences, revisi
 	}
 	if opts.preserveStartWorkspaceID {
 		p.StartWorkspaceID = copyStringPtr(current.StartWorkspaceID)
+	}
+	if opts.preserveAgentCommands {
+		p.AgentCommands = current.AgentCommands
 	}
 	if err := validatePreferences(p); err != nil {
 		return PreferenceRecord{}, err
@@ -508,7 +520,7 @@ func (s *preferencesStore) putWithOptions(operator string, p Preferences, revisi
 	if err != nil {
 		return PreferenceRecord{}, err
 	}
-	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, TerminalFont: terminalFont, DefaultSession: copySession(p.DefaultSession), NewSessionSize: newSessionSize, StartWorkspaceID: startWorkspaceID, Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
+	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, TerminalFont: terminalFont, DefaultSession: copySession(p.DefaultSession), NewSessionSize: newSessionSize, StartWorkspaceID: startWorkspaceID, AgentCommands: copyAgentCommands(p.AgentCommands), Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
 	if exists {
 		next.CreatedAt = old.CreatedAt
 	}

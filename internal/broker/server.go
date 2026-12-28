@@ -2415,6 +2415,7 @@ func (s *Server) handleConn(conn net.Conn) {
 					proto.BrokerCapabilityCreateSize,
 					proto.BrokerCapabilityAgentWitness,
 					proto.BrokerCapabilityAgentWitnessV2,
+					proto.BrokerCapabilityAgentWitnessV3,
 					proto.BrokerCapabilityAgentSnapshot,
 					proto.BrokerCapabilitySnapshotFacts,
 					proto.BrokerCapabilityAgentInputPanePin,
@@ -2655,8 +2656,9 @@ func (s *Server) inventory(writer *lockedWriter) {
 }
 
 func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) {
-	includeWitness := witnessMode == proto.BrokerCapabilityAgentWitness || witnessMode == proto.BrokerCapabilityAgentWitnessV2
-	witnessV2 := witnessMode == proto.BrokerCapabilityAgentWitnessV2
+	includeWitness := witnessMode != ""
+	includeScope := witnessMode == proto.BrokerCapabilityAgentWitnessV3
+	witnessV2 := includeScope || witnessMode == proto.BrokerCapabilityAgentWitnessV2
 	result := make([]proto.ServerInventory, 0, len(s.config.Servers))
 	remaining := InventorySessionLimit
 	turn := 0
@@ -2807,7 +2809,7 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 	s.updateStickyCodex(discovered.Matched, seenCodexKeys)
 
 	for i, server := range s.config.Servers {
-		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness, witnessV2, discovered, deadStickyCodex)
+		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness, witnessV2, includeScope, discovered, deadStickyCodex)
 		remaining -= len(r.Sessions)
 		result = append(result, r)
 	}
@@ -2863,7 +2865,7 @@ func (s *Server) inventoryServer(server config.TmuxServer, limit int) proto.Serv
 }
 
 func (s *Server) inventoryServerWithOwnerBudget(server config.TmuxServer, limit, budget int) proto.ServerInventory {
-	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false, false, batchDiscoveryResult{}, nil)
+	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false, false, false, batchDiscoveryResult{}, nil)
 }
 
 func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inventoryServerSnapshot {
@@ -2912,7 +2914,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	nonShadowFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
 	ephemeralFlag := "0"
 	if s.ephemeralEnabledForSelector(server) {
-		ephemeralFlag = "#{?#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}},1,0}"
+		ephemeralFlag = "#{?#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}},1#{=" + strconv.Itoa(proto.EphemeralWorkspaceScopeMaxLen+1) + ":" + ephemeralWorkspaceOption + "},0}"
 	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
 	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}" + colSent + ephemeralFlag
@@ -2974,7 +2976,8 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 						rawPath:   parts[2],
 						pathLossy: sanitizedPath != parts[2],
 					}
-					isEphem := false
+					// "0", or "1" and the scope tag of an ephemeral session.
+					scope, isEphem := "", false
 					if len(parts) >= 8 {
 						if proto.ValidAgentPaneID(parts[3]) {
 							fact.paneID = parts[3]
@@ -2986,16 +2989,21 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 						sanitizedTitle := sanitizePaneFact(parts[6], 160)
 						fact.title = sanitizedTitle
 						fact.titleLossy = sanitizedTitle != parts[6] || len([]rune(parts[6])) >= 160
-						isEphem = parts[7] == "1"
+						scope, isEphem = strings.CutPrefix(parts[7], "1")
 					} else if len(parts) == 4 {
-						isEphem = parts[3] == "1"
+						scope, isEphem = strings.CutPrefix(parts[3], "1")
 					}
 					snapshot.paneFacts[sid] = fact
 					if isEphem {
-						if snapshot.ephemeralIDs == nil {
-							snapshot.ephemeralIDs = map[string]bool{}
+						if snapshot.ephemeralScopes == nil {
+							snapshot.ephemeralScopes = map[string]string{}
 						}
-						snapshot.ephemeralIDs[sid] = true
+						// Another program can write the option, so a value outside
+						// the grammar counts as no scope.
+						if !proto.ValidEphemeralWorkspaceScope(scope) {
+							scope = ""
+						}
+						snapshot.ephemeralScopes[sid] = scope
 					}
 				}
 			}
@@ -3018,6 +3026,7 @@ func (s *Server) projectInventoryServer(
 	snapshot inventoryServerSnapshot,
 	includeWitness bool,
 	witnessV2 bool,
+	includeScope bool,
 	discovered batchDiscoveryResult,
 	deadStickyCodex map[string][2]uint64,
 ) proto.ServerInventory {
@@ -3042,7 +3051,7 @@ func (s *Server) projectInventoryServer(
 		if internal {
 			continue
 		}
-		isEphemeral := len(p) >= 1 && snapshot.ephemeralIDs[p[0]]
+		ephemeralScope, isEphemeral := snapshot.ephemeralScopes[p[0]]
 		if isEphemeral {
 			if ephemeralCount >= config.MaxEphemeralMaxSessions {
 				continue
@@ -3141,6 +3150,9 @@ func (s *Server) projectInventoryServer(
 			row.AgentWitness = agentWitness
 		}
 		if isEphemeral {
+			if includeScope {
+				row.WorkspaceScope = ephemeralScope
+			}
 			r.EphemeralSessions = append(r.EphemeralSessions, row)
 			ephemeralCount++
 			continue

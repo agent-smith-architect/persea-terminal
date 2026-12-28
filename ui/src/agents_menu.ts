@@ -19,8 +19,17 @@ import {
   savedWorkspaceGroupSpecs,
   type AgentGroupCurrentWorkspace,
   type AgentGroupableItem,
+  groupQuickShellAgents,
   type AgentWorkspaceGroup,
 } from "./agent_groups";
+import {
+  isEphemeralAgent,
+  quickShellPlace,
+  workspaceIdOfScope,
+  type AgentTerminal,
+  type EphemeralAgent,
+  type QuickShellPlace,
+} from "./ephemeral_agents";
 import {
   AGENT_PATCHED_EVENT,
   fetchAgentSessionDetail,
@@ -28,6 +37,7 @@ import {
   filterPastAgentRecords,
   type AgentRegistryRecord,
 } from "./agent_registry_client";
+import { hideHeaderMenu, showHeaderMenu } from "./header_menu_layer";
 import {
   createAgentEditForm,
   type AgentEditDraft,
@@ -70,6 +80,16 @@ export type AgentsMenuPreviewTarget = Readonly<{
   workspaceId?: string;
 }>;
 
+/** The quick shells that run an agent, and how this page opens one. */
+export type AgentsMenuQuickShells = Readonly<{
+  agents: () => readonly EphemeralAgent[];
+  /** The scope that this page gives its quick shells. */
+  scope: () => string | undefined;
+  /** The quick shell on screen, if there is one. */
+  shown: () => string | undefined;
+  open: (agent: EphemeralAgent, keep: boolean) => void;
+}>;
+
 export type AgentsMenuOptions = Readonly<{
   doc?: Document;
   win?: Window;
@@ -77,6 +97,7 @@ export type AgentsMenuOptions = Readonly<{
   id?: string;
   trigger: HTMLButtonElement;
   getSessions: () => readonly DashboardSession[];
+  quickShells?: AgentsMenuQuickShells;
   getInventoryAgeMs: () => number;
   getCurrentWorkspace?: () => AgentGroupCurrentWorkspace | undefined;
   getSavedWorkspaces: () => readonly WorkspaceRecord[];
@@ -90,7 +111,7 @@ export type AgentsMenuOptions = Readonly<{
   onOpenWorkspace?: (record: WorkspaceRecord, focusDraftScope: string) => void;
   onFocusCurrentPane?: (session: DashboardSession) => void;
   onSelectSession?: (session: DashboardSession) => void;
-  onInsertRef?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
+  onInsertRef?: (text: string, session?: AgentTerminal, expectedScope?: string) => AgentRefInsertResult;
   canInsertRef?: () => boolean;
   insertDisabledTitle?: () => string | undefined;
   getDestinationRealm?: () => string | undefined;
@@ -116,7 +137,7 @@ const PAST_RECENT_LIMIT = 3;
 const PAST_SEARCH_LIMIT = 10;
 
 type NavEntry =
-  | Readonly<{ kind: "live"; key: string; handle: AgentRowHandle; scope: string }>
+  | Readonly<{ kind: "live"; key: string; handle: AgentRowHandle<AgentTerminal>; scope: string }>
   | Readonly<{ kind: "past"; key: string; handle: PastAgentRowHandle; record: AgentRegistryRecord; canNavigate: boolean }>;
 
 function readPastExpandedPref(storage: Storage | undefined, fallback: boolean): boolean {
@@ -136,7 +157,8 @@ function writePastExpandedPref(storage: Storage | undefined, expanded: boolean):
   } catch { /* ignore storage refusal */ }
 }
 
-function findLiveSessionForPastRecord(
+/** The running session that holds a past agent's last terminal, never another one that reuses its name. */
+export function findLiveSessionForPastRecord(
   record: AgentRegistryRecord,
   sessions: readonly DashboardSession[],
 ): DashboardSession | undefined {
@@ -188,6 +210,7 @@ export class AgentsMenu {
   private readonly win: Window;
   private readonly menuId: string;
   private readonly trigger: HTMLButtonElement;
+  private invoker?: HTMLElement;
   private readonly search: HTMLInputElement;
   private readonly nextAttnBtn: HTMLButtonElement;
   private readonly subagentsBtn: HTMLButtonElement;
@@ -197,7 +220,7 @@ export class AgentsMenu {
   private readonly listEl: HTMLDivElement;
   private readonly liveEl: HTMLDivElement;
 
-  private readonly rows = new Map<string, AgentRowHandle>();
+  private readonly rows = new Map<string, AgentRowHandle<AgentTerminal>>();
   private readonly pastRows = new Map<string, PastAgentRowHandle>();
   private readonly groupEls = new Map<string, HTMLElement>();
   private readonly groupHeadEls = new Map<string, HTMLDivElement>();
@@ -334,7 +357,21 @@ export class AgentsMenu {
     const footHint = this.doc.createElement("span");
     footHint.className = "persea-agents-menu__foot-hint";
     footHint.textContent = agentShortcutHint(true);
-    footEl.append(allLink, footHint);
+    footEl.append(allLink);
+    if (this.options.onOpenAgentSettings) {
+      const configure = this.doc.createElement("button");
+      configure.type = "button";
+      configure.className = "persea-agents-menu__configure";
+      configure.textContent = "Configure\u2026";
+      configure.title = "Agent settings";
+      configure.addEventListener("click", () => {
+        if (this.disposed) return;
+        this.close(false);
+        this.options.onOpenAgentSettings?.();
+      });
+      footEl.append(configure);
+    }
+    footEl.append(footHint);
 
     const liveEl = this.doc.createElement("div");
     liveEl.className = "persea-agents-menu__live";
@@ -486,8 +523,13 @@ export class AgentsMenu {
     return this.win.matchMedia?.("(pointer: coarse)").matches === true;
   }
 
+  /** Every terminal that can have a live row: sessions, then quick shells. */
+  private terminals(): readonly AgentTerminal[] {
+    return [...this.options.getSessions(), ...(this.options.quickShells?.agents() ?? [])];
+  }
+
   summary(): AgentsMenuSummary {
-    const sessions = this.options.getSessions();
+    const sessions = this.terminals();
     const nowMs = Date.now();
     let total = 0;
     let subagentCount = 0;
@@ -539,11 +581,13 @@ export class AgentsMenu {
     return info;
   }
 
-  open(): void {
+  /** `invoker` gets the focus back when the trigger is not on screen. */
+  open(invoker?: HTMLElement): void {
     if (this.disposed || this.openState) return;
     this.options.onBeforeOpen?.();
     this.openState = true;
-    this.element.hidden = false;
+    this.invoker = invoker;
+    showHeaderMenu(this.element);
     this.trigger.setAttribute("aria-expanded", "true");
     this.search.value = "";
     this.activeNavKey = undefined;
@@ -576,7 +620,7 @@ export class AgentsMenu {
     this.stopOpenPolling();
     this.closeEditor(false);
     this.openState = false;
-    this.element.hidden = true;
+    hideHeaderMenu(this.element);
     this.trigger.setAttribute("aria-expanded", "false");
     this.pinnedOrder = undefined;
     this.activeNavKey = undefined;
@@ -590,8 +634,11 @@ export class AgentsMenu {
     this.element.removeAttribute("aria-activedescendant");
     this.sync();
     this.options.onOpenChange?.(false);
-    if (restoreFocus && this.trigger.isConnected && !this.trigger.hidden) {
-      this.trigger.focus({ preventScroll: true });
+    const invoker = this.invoker;
+    this.invoker = undefined;
+    if (restoreFocus) {
+      [this.trigger, invoker].find((control) => control?.isConnected && control.getBoundingClientRect().width > 0)
+        ?.focus({ preventScroll: true });
     }
   }
 
@@ -823,7 +870,7 @@ export class AgentsMenu {
       list.push(child);
       childrenByParent.set(parent, list);
     };
-    for (const session of this.options.getSessions()) {
+    for (const session of this.terminals()) {
       const occ = session.agent;
       if (!occ?.handle) continue;
       const patched = this.patchedRecords.get(occ.handle);
@@ -852,7 +899,7 @@ export class AgentsMenu {
   private buildParentOptions(excludeHandle: string, targetRealm?: string): readonly AgentParentOption[] {
     const seen = this.collectDescendants(excludeHandle);
     const options: AgentParentOption[] = [];
-    for (const session of this.options.getSessions()) {
+    for (const session of this.terminals()) {
       const occ = session.agent;
       if (!occ?.handle || seen.has(occ.handle)) continue;
       if (targetRealm && session.realm !== targetRealm) continue;
@@ -911,10 +958,10 @@ export class AgentsMenu {
     if (this.openState) this.render();
   }
 
-  private findRowHandleByAgentHandle(handle: string): AgentRowHandle | PastAgentRowHandle | undefined {
+  private findRowHandleByAgentHandle(handle: string): AgentRowHandle<AgentTerminal> | PastAgentRowHandle | undefined {
     const pastRow = this.pastRows.get(handle);
     if (pastRow) return pastRow;
-    for (const session of this.options.getSessions()) {
+    for (const session of this.terminals()) {
       if (session.agent?.handle === handle) {
         return this.rows.get(session.draftScope);
       }
@@ -956,7 +1003,7 @@ export class AgentsMenu {
     }
   }
 
-  private openEditorForLive(session: DashboardSession): void {
+  private openEditorForLive(session: AgentTerminal): void {
     const occ = session.agent;
     const handle = occ?.handle;
     if (!occ || !handle) return;
@@ -1125,8 +1172,12 @@ export class AgentsMenu {
     if (message) this.liveEl.textContent = message;
   }
 
-  private activateSession(session: DashboardSession, group: AgentWorkspaceGroup<AgentGroupableItem> | undefined): void {
+  private activateSession(session: AgentTerminal, group: AgentWorkspaceGroup<AgentGroupableItem> | undefined): void {
     if (this.disposed) return;
+    if (isEphemeralAgent(session)) {
+      this.openQuickShell(session, false);
+      return;
+    }
     if (this.options.host === "workspace") {
       if (group?.kind === "current") {
         this.close(false);
@@ -1150,6 +1201,11 @@ export class AgentsMenu {
     if (!selectable) return;
     this.close(false);
     this.options.onSelectSession?.(session);
+  }
+
+  private openQuickShell(agent: EphemeralAgent, keep: boolean): void {
+    this.close(false);
+    this.options.quickShells?.open(agent, keep);
   }
 
   private activatePastRecord(record: AgentRegistryRecord, event: MouseEvent): void {
@@ -1279,7 +1335,7 @@ export class AgentsMenu {
         return;
       }
       const group = this.rowGroupByScope.get(entry.scope);
-      const session = this.options.getSessions().find((s) => s.draftScope === entry.scope);
+      const session = this.terminals().find((s) => s.draftScope === entry.scope);
       if (!session) return;
       if (entry.handle.mainLink.target === "_blank") {
         entry.handle.mainLink.click();
@@ -1425,8 +1481,22 @@ export class AgentsMenu {
     const distinctServers = new Set<string>();
     const distinctRealms = new Set<string>();
     const visibleItems: AgentGroupableItem[] = [];
+    const visibleShells: AgentGroupableItem[] = [];
+    const hereScope = this.options.quickShells?.scope();
+    const shownQuickShell = this.options.quickShells?.shown();
+    const placeOf = (session: AgentTerminal): QuickShellPlace | undefined => isEphemeralAgent(session)
+      ? quickShellPlace(session, hereScope, savedRecords, this.options.host === "workspace")
+      : undefined;
+    const workspaceNamesOf = (session: AgentTerminal): string[] => {
+      const ids = isEphemeralAgent(session) ? [workspaceIdOfScope(session.workspaceScope) ?? ""] : savedIdsForSession(session);
+      const names = ids.map((id) => savedNameById.get(id)).filter((name): name is string => Boolean(name));
+      if (currentWs?.scratch && currentWs.liveScopes.has(session.draftScope) && !names.includes(currentWs.name)) {
+        names.unshift(currentWs.name);
+      }
+      return names;
+    };
 
-    for (const session of sessions) {
+    for (const session of this.terminals()) {
       distinctServers.add(`${session.realm}\0${session.server}`);
       distinctRealms.add(session.realm);
       if (!isAgentOccupantEnabled(session.agent, this.prefs)) continue;
@@ -1434,15 +1504,11 @@ export class AgentsMenu {
       if (isSubagentRole(session.agent.role)) totalSubagents += 1;
       if (!isAgentVisibleInAgentsView(session.agent, this.prefs, showSubagents)) continue;
 
-      const allNames = savedIdsForSession(session)
-        .map((id) => savedNameById.get(id))
-        .filter((name): name is string => Boolean(name));
-      if (currentWs?.scratch && currentWs.liveScopes.has(session.draftScope) && !allNames.includes(currentWs.name)) {
-        allNames.unshift(currentWs.name);
-      }
-      if (!sessionMatchesAgentSearch(session, query, allNames)) continue;
+      const place = placeOf(session);
+      const searchNames = place ? [...workspaceNamesOf(session), "Quick shell", place.label ?? ""] : workspaceNamesOf(session);
+      if (!sessionMatchesAgentSearch(session, query, searchNames)) continue;
       const tone = presentAgentState(session.agent, nowMs, session.outputActivity).tone;
-      visibleItems.push({ session, tone });
+      (place ? visibleShells : visibleItems).push({ session, tone });
     }
 
     this.subagentsBtn.hidden = totalSubagents === 0;
@@ -1453,12 +1519,14 @@ export class AgentsMenu {
       this.statusEl.textContent = "";
     }
 
-    const groups = groupAgentsByWorkspace(visibleItems, {
+    const groups = [...groupAgentsByWorkspace(visibleItems, {
       ...(currentWs ? { current: currentWs } : {}),
       saved: savedWorkspaceGroupSpecs(savedRecords, currentWs && !currentWs.scratch ? currentWs.id : undefined),
       savedIdsForSession,
       ...(this.pinnedOrder ? { pinnedOrder: this.pinnedOrder } : {}),
-    });
+    })];
+    const shellGroup = groupQuickShellAgents(visibleShells, (item) => !placeOf(item.session)?.label, this.pinnedOrder);
+    if (shellGroup) groups.splice(groups[0]?.kind === "current" ? 1 : 0, 0, shellGroup);
 
     const showServerLabel = distinctServers.size > 1;
     const showRealmPrefix = distinctRealms.size > 1;
@@ -1785,6 +1853,7 @@ export class AgentsMenu {
       for (const item of group.items) {
         const { session } = item;
         const scope = session.draftScope;
+        const place = placeOf(session);
         seenScopes.add(scope);
         nextOrderedScopes.push(scope);
         this.rowGroupByScope.set(scope, group);
@@ -1792,32 +1861,30 @@ export class AgentsMenu {
           this.previewTargetByNavKey.set(scope, Object.freeze({ scope }));
         } else if (group.kind === "saved" && group.workspaceId) {
           this.previewTargetByNavKey.set(scope, Object.freeze({ scope, workspaceId: group.workspaceId }));
-        }
-
-        const allNames = savedIdsForSession(session)
-          .map((id) => savedNameById.get(id))
-          .filter((name): name is string => Boolean(name));
-        if (currentWs?.scratch && currentWs.liveScopes.has(scope) && !allNames.includes(currentWs.name)) {
-          allNames.unshift(currentWs.name);
+        } else if (place?.workspaceId) {
+          this.previewTargetByNavKey.set(scope, Object.freeze({ scope, workspaceId: place.workspaceId }));
         }
 
         const isWorkspaceHost = this.options.host === "workspace";
-        const isCurrent = isWorkspaceHost
-          ? (activeDraftScope !== null && scope === activeDraftScope)
-          : (currentDraftScope !== null && scope === currentDraftScope);
+        const isCurrent = place
+          ? scope === shownQuickShell
+          : isWorkspaceHost
+            ? (activeDraftScope !== null && scope === activeDraftScope)
+            : (currentDraftScope !== null && scope === currentDraftScope);
         const inPane = isWorkspaceHost && group.kind === "current" && !isCurrent;
-        const openInNewTab = isWorkspaceHost && group.kind === "none" && isOpenableSession(session);
-        const selectable = isWorkspaceHost
+        const openInNewTab = isWorkspaceHost && group.kind === "none" && !isEphemeralAgent(session) && isOpenableSession(session);
+        const selectable = isEphemeralAgent(session) || (isWorkspaceHost
           ? (group.kind === "none" ? openInNewTab : true)
-          : (!isCurrent && (this.options.isSelectable ? this.options.isSelectable(session) : isOpenableSession(session)));
+          : !isCurrent && (this.options.isSelectable ? this.options.isSelectable(session) : isOpenableSession(session)));
 
         let href = "#";
-        if (isWorkspaceHost && group.kind === "saved" && group.workspaceId) {
-          const rec = savedRecById.get(group.workspaceId);
+        const homeId = place ? place.workspaceId : isWorkspaceHost && group.kind === "saved" ? group.workspaceId : undefined;
+        if (homeId) {
+          const rec = savedRecById.get(homeId);
           if (rec) {
             try { href = workspaceURL(this.win.location.href, rec.name); } catch { href = "#"; }
           }
-        } else {
+        } else if (!isEphemeralAgent(session)) {
           try { href = unifiedAdoptURL(this.win.location.href, session, scrollback, "control"); } catch { href = "#"; }
         }
 
@@ -1847,20 +1914,21 @@ export class AgentsMenu {
         const handleChanged = Boolean(prevHandleForScope && occHandle && prevHandleForScope !== occHandle);
         if (occHandle) this.lastHandleByScope.set(scope, occHandle);
 
-        const model: AgentRowModel = {
+        const model: AgentRowModel<AgentTerminal> = {
           session: effectiveSession,
           rowId: buildRowId(this.menuId, scope, rowIndex++),
           href,
           selectable,
           current: isCurrent,
-          currentLabel: isWorkspaceHost ? "Active" : "Current",
+          currentLabel: place ? "Open" : isWorkspaceHost ? "Active" : "Current",
+          ...(place ? { quickShell: place } : {}),
           inPane,
           ...(paneState ? { paneState } : {}),
           ...(finished ? { finished: true } : {}),
           ...(patched?.alias !== undefined ? { aliasOverride: patched.alias } : {}),
           editing: isEditingThis,
           ...(isEditingThis && this.editingForm ? { editFormId: this.editingForm.element.id } : {}),
-          workspaceNames: allNames,
+          workspaceNames: workspaceNamesOf(session),
           extraWorkspaces: group.extraWorkspaces.get(scope) ?? [],
           showServerLabel,
           ...(showServerLabel ? { serverDisplayLabel: showRealmPrefix ? `${session.realm}/${session.server}` : session.server } : {}),
@@ -1872,13 +1940,18 @@ export class AgentsMenu {
 
         let handle = this.rows.get(scope);
         if (!handle) {
-          handle = createAgentRow(model, {
+          handle = createAgentRow<AgentTerminal>(model, {
             onActivate: (targetSession) => {
               const targetGroup = this.rowGroupByScope.get(targetSession.draftScope);
               this.activateSession(targetSession, targetGroup);
             },
             ...(this.options.onInsertRef ? { onInsertRef: this.options.onInsertRef } : {}),
             onEdit: (targetSession) => this.openEditorForLive(targetSession),
+            ...(this.options.quickShells ? {
+              onKeep: (targetSession: AgentTerminal) => {
+                if (isEphemeralAgent(targetSession)) this.openQuickShell(targetSession, true);
+              },
+            } : {}),
             ...(this.options.onOpenLineage ? {
               onOpenLineage: (targetHandle: string) => {
                 this.close(false);

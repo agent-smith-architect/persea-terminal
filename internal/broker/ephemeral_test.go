@@ -1111,6 +1111,62 @@ func TestEphemeralInventoryIsolationAndBusyReaperGuard(t *testing.T) {
 	}
 }
 
+func TestInventorySendsEphemeralScopeOnlyWhenAsked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux inventory check")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+	const scope = "ws:0123456789abcdef0123456789abcdef"
+	created := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main", WorkspaceScope: scope})
+	})
+	if created.Type != proto.ControlEphemeralCreateOk || created.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", created)
+	}
+	sessionID := created.Ephemeral.Authority.SessionID
+	// row returns the ephemeral session as a front door that asks for mode
+	// receives it.
+	row := func(mode string) proto.Session {
+		t.Helper()
+		inv := callBrokerControl(t, func(w *lockedWriter) { h.server.inventoryWithWitness(w, mode) })
+		if inv.Type != "inventory_ok" || len(inv.Servers) != 1 || len(inv.Servers[0].EphemeralSessions) != 1 {
+			t.Fatalf("mode %q: unexpected inventory %+v", mode, inv)
+		}
+		got := inv.Servers[0].EphemeralSessions[0]
+		if got.Authority.SessionID != sessionID {
+			t.Fatalf("mode %q: ephemeral session = %+v", mode, got)
+		}
+		return got
+	}
+	for mode, want := range map[string]string{
+		"":                                   "",
+		proto.BrokerCapabilityAgentWitness:   "",
+		proto.BrokerCapabilityAgentWitnessV2: "",
+		proto.BrokerCapabilityAgentWitnessV3: scope,
+	} {
+		if got := row(mode).WorkspaceScope; got != want {
+			t.Errorf("mode %q: scope = %q, want %q", mode, got, want)
+		}
+	}
+
+	// The option can be written from inside the shell. A value outside the
+	// grammar must not leave the broker, and must not hide the session.
+	for _, value := range []string{
+		"", "ws:short", "standalone,1", "#{pid}", "standalone\nstandalone",
+		scope + "0", "scratch:" + strings.Repeat("a", 65),
+	} {
+		h.disposable.run("set-option", "-t", "="+sessionID+":", ephemeralWorkspaceOption, value)
+		if got := row(proto.BrokerCapabilityAgentWitnessV3).WorkspaceScope; got != "" {
+			t.Errorf("option %q: scope = %q, want none", value, got)
+		}
+	}
+	longest := "scratch:" + strings.Repeat("a", 64)
+	h.disposable.run("set-option", "-t", "="+sessionID+":", ephemeralWorkspaceOption, longest)
+	if got := row(proto.BrokerCapabilityAgentWitnessV3).WorkspaceScope; got != longest {
+		t.Errorf("longest scope = %q, want %q", got, longest)
+	}
+}
+
 func TestEphemeralCreateSourceUsesForegroundProcessCWD(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real tmux foreground cwd check")

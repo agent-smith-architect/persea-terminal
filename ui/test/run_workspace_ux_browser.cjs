@@ -2132,7 +2132,7 @@ async function main() {
         ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')).fontSize,
         zoomHiddenInEdit: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom')).display === "none",
       }));
-      assert.equal(duringEditGeo.editorPos, "absolute", "desktop Edit overlay must float via position: absolute");
+      assert.equal(duringEditGeo.editorPos, "fixed", "desktop Edit overlay must float above the panes, out of the page flow");
       assert.equal(duringEditGeo.hostH, beforeEditGeo.hostH, "floating Edit overlay must not shrink .ws-layout-host");
       assert.equal(duringEditGeo.ws01VpH, beforeEditGeo.ws01VpH, "floating Edit overlay must not change terminal scroll viewport height");
       assert.equal(duringEditGeo.ws01Font, beforeEditGeo.ws01Font, "floating Edit overlay must not trigger terminal font refit");
@@ -2886,7 +2886,7 @@ async function main() {
       assert.deepEqual(errors, [], `v0.1.39 desktop polish & Cool Pool errors: ${JSON.stringify(errors)}`);
       await context.close();
 
-      // 15g. Coarse tablet posture (Chromium touch): hides .ws-cell__zoom, keeps top-bar Maximize (>= 44px), docks Edit in flow.
+      // 15g. Coarse tablet posture (Chromium touch): hides .ws-cell__zoom, keeps top-bar Maximize (>= 44px), floats Edit as a desktop does.
       if (ENGINE === "chromium") {
         const tabletContext = await browser.newContext(contextOptions({
           viewport: { width: 1024, height: 768 },
@@ -2913,7 +2913,7 @@ async function main() {
         await tabletPage.locator(".ws-workspace-edit").click();
         await tabletPage.locator(".ws-editor:not([hidden])").waitFor();
         const tabletEditorPos = await tabletPage.evaluate(() => getComputedStyle(document.querySelector(".ws-editor")).position);
-        assert.equal(tabletEditorPos, "static", "coarse tablet Edit drawer must remain docked in-flow (position: static)");
+        assert.equal(tabletEditorPos, "fixed", "coarse tablet Edit must float, so that a docked Quick Shell cannot cover it");
         assert.deepEqual(tabletErrors, [], `Coarse tablet workspace errors: ${JSON.stringify(tabletErrors)}`);
         await tabletContext.close();
       }

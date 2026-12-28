@@ -21,7 +21,8 @@ import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFrom
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
 import { ensureTerminalFontsLoaded } from "./terminal_typography";
-import { WorkspaceAPI } from "./workspace_api";
+import { workspaceIdOfScope } from "./ephemeral_agents";
+import { WorkspaceAPI, type WorkspaceRecord } from "./workspace_api";
 import { workspacePosture } from "./workspace_layout";
 import { leaf, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
 import { stablePostureEnvironment } from "./workspace_posture";
@@ -33,6 +34,7 @@ import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { NotesDrawer } from "./notes_drawer";
+import { syncAgentCommands } from "./agent_commands";
 import { claimSide, estimatePanelWidthPx, placeOnOpen, type HorizontalSide, type SidePanelAdapter } from "./panel_placement";
 import {
   discoverEphemeralShells,
@@ -294,6 +296,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   // construction so the authoritative font baseline precedes the first fit.
   // Failure resolves to bounded defaults; it never blocks attachment use.
   const preferences = params.preferences ?? new OperatorPreferencesService();
+  syncAgentCommands(preferences);
   const capabilities = readDocumentCapabilities(document);
   try {
     await Promise.all([
@@ -315,6 +318,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
+  let savedWorkspaces: readonly WorkspaceRecord[] = [];
   const posture = workspacePosture(stablePostureEnvironment(window));
   const desktopWorkspaceCapable = mode === "control" && posture === "desktop";
   const phoneQuickShellTakeover = mode === "control" && posture === "phone";
@@ -341,6 +345,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       live: quickShellState.live,
       liveCount: quickShellState.liveCount,
       minimized: quickShellState.minimized,
+      ...(quickShellDrawer?.shownScope ? { shownScope: quickShellDrawer.shownScope } : {}),
+      listedShell: (draftScope: string) => quickShellDrawer?.listedShell(draftScope),
       ...(quickShellState.detachedTtlSeconds !== undefined ? { detachedTtlSeconds: quickShellState.detachedTtlSeconds } : {}),
     }));
   };
@@ -476,7 +482,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
       onOpenChange: (open) => {
-        if (open && fileDrawer) claimSide(sidePanelAdapters(), "files", fileDrawer.side, "open");
+        if (!open) return;
+        mountedController?.closeHeaderMenus();
+        if (fileDrawer) claimSide(sidePanelAdapters(), "files", fileDrawer.side, "open");
       },
       onSideChange: (side, explicitByUser) => {
         if (explicitByUser && fileDrawer?.isOpen) {
@@ -495,7 +503,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
       onOpenChange: (open) => {
-        if (open && notesDrawer) claimSide(sidePanelAdapters(), "notes", notesDrawer.side, "open");
+        if (!open) return;
+        mountedController?.closeHeaderMenus();
+        if (notesDrawer) claimSide(sidePanelAdapters(), "notes", notesDrawer.side, "open");
       },
       onSideChange: (side, explicitByUser) => {
         if (explicitByUser && notesDrawer?.isOpen) {
@@ -553,8 +563,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         resolveWorkspaceScopeLabel: (scope) => (
           scope === "standalone" ? "Standalone terminal"
             : scope.startsWith("scratch:") ? "Scratch workspace"
-              : scope.startsWith("ws:") ? "Workspace"
-                : undefined
+              : savedWorkspaces.find((record) => record.workspaceId === workspaceIdOfScope(scope))?.name
         ),
         phoneFullScreen: phoneQuickShellTakeover,
         speechToText: capabilities.speechToText,
@@ -591,6 +600,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         },
         onPresentationChange: (open) => {
           if (open) {
+            mountedController?.closeHeaderMenus();
             mountedController?.syncFreshPanePath();
           }
           if (open && quickShellDrawer && !quickShellDrawer.isPhone
@@ -625,6 +635,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           quickShellState = state;
           pushQuickShellUIState();
         },
+        onShellsChanged: () => mountedController?.quickShellsChanged(),
         onRestoreWorkspaceFocus: () => {
           if (mountGen !== terminalMountGeneration || !mountedController || mountedController.state().disposed) return;
           const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
@@ -635,6 +646,12 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         },
         onPromoted: (event) => { void handleQuickShellPromoted(event); },
         onToast: (message) => showStandaloneToast(message),
+        onOpenAgentSettings: () => {
+          // On a phone the drawer covers the page, and with it the question
+          // about unsent Composer text.
+          if (phoneQuickShellTakeover) quickShellDrawer?.minimize();
+          mountedController?.openAgentSettings();
+        },
         ...(fileDrawer ? {
           beginFileActivation: () => fileDrawer.beginActivation(),
           onOpenFile: (target, anchor) => {
@@ -833,15 +850,25 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       },
     } : {}),
     ...(mode === "control" ? {
-      onQuickShell: () => {
-        void ensureQuickShellDrawer()?.toggle();
+      onQuickShell: (target) => {
+        const drawer = ensureQuickShellDrawer();
+        if (target) {
+          void drawer?.focusShellByDraftScope(target.draftScope, {
+            openKeep: target.keep,
+            ...(target.movesFrom ? { movesFrom: target.movesFrom } : {}),
+          });
+        }
+        else void drawer?.toggle();
       },
     } : {}),
     claimFocusOnCommit: (context) => {
       if (quickShellDrawer?.isOpen || fileDrawer?.containsFocus() || notesDrawer?.containsFocus()) return false;
       return context.pointerRuleClaims;
     },
-    loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
+    loadWorkspaces: async (signal: AbortSignal) => {
+      savedWorkspaces = (await workspaceAPI.list(signal)).items;
+      return savedWorkspaces;
+    },
     ...(desktopWorkspaceCapable ? {
       canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {
         if (promoting || currentScope === null || target.draftScope === currentScope) return false;
@@ -1410,7 +1437,7 @@ async function bootCurrentRoute(): Promise<void> {
     && !query.has("engine")
     && !query.has("adopt");
   if (isDashboardRoute && query.has("section")) {
-    const allowedDashboard = new Set(["section", "agent", "terminal"]);
+    const allowedDashboard = new Set(["section", "agent", "terminal", "view", "query", "panel"]);
     const dashboardSections = new Set(["sessions", "agents", "workspaces", "settings"]);
     query.forEach((_value, key) => {
       if (!allowedDashboard.has(key) || seen.has(key)) {

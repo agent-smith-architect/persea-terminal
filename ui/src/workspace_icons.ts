@@ -26,6 +26,7 @@ const CHECK_PATH = "M5.5 12.5l4.2 4.2L18.5 7.5";
 const EXTERNAL_LINK_PATH = "M14 4.5h5.5V10 M10.5 13.5l9-9 M18.5 13.5v4.5a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V7A1.5 1.5 0 0 1 6 5.5h4.5";
 const ARROW_RIGHT_PATH = "M5 12h14 M13 6l6 6-6 6";
 const EDIT_PENCIL_PATH = "M16.5 4.5l3 3L8 19l-4 1 1-4L16.5 4.5z";
+const KEEP_PIN_PATH = "M9 4h6 M10 4l-.5 6L6.5 13v2h11v-2l-3-3L14 4 M12 15v5.5";
 const MORE_DOTS_PATH = "M6 12h.01 M12 12h.01 M18 12h.01";
 const FORK_BRANCH_PATH = "M7 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M17 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 9v6 M17 9v1a3 3 0 0 1-3 3H7";
 const SPAWN_ARROW_PATH = "M6 5v7a3 3 0 0 0 3 3h9 M14 11l4 4-4 4";
@@ -172,6 +173,10 @@ export function arrowRightIcon(className?: string, doc: Document = document): SV
 
 export function editIcon(className?: string, doc: Document = document): SVGSVGElement {
   return createStrokeIcon(EDIT_PENCIL_PATH, "persea-ui-icon persea-ui-icon--edit", className, doc);
+}
+
+export function keepIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(KEEP_PIN_PATH, "persea-ui-icon persea-ui-icon--keep", className, doc);
 }
 
 export function moreDotsIcon(className?: string, doc: Document = document): SVGSVGElement {

@@ -1,12 +1,13 @@
 import type { AgentStatePresentation } from "./agent_catalog";
 import type { DashboardSession } from "./dashboard";
+import type { AgentTerminal } from "./ephemeral_agents";
 import type { WorkspaceRecord } from "./workspace_api";
 import { leafEntries, sessionKey } from "./workspace_model";
 
 export type AgentTone = AgentStatePresentation["tone"];
 
 export type AgentGroupableItem = Readonly<{
-  session: DashboardSession;
+  session: AgentTerminal;
   tone: AgentTone;
 }>;
 
@@ -26,9 +27,11 @@ export type AgentGroupSavedWorkspace = Readonly<{
   leafSessionKeys?: readonly string[];
 }>;
 
+export type AgentGroupKind = "current" | "saved" | "none" | "ephemeral";
+
 export type AgentWorkspaceGroup<T extends AgentGroupableItem> = Readonly<{
   key: string;
-  kind: "current" | "saved" | "none";
+  kind: AgentGroupKind;
   workspaceId?: string;
   label: string;
   scratch: boolean;
@@ -41,7 +44,7 @@ export type AgentWorkspaceGroup<T extends AgentGroupableItem> = Readonly<{
 export type AgentGroupingContext = Readonly<{
   current?: AgentGroupCurrentWorkspace;
   saved: readonly AgentGroupSavedWorkspace[];
-  savedIdsForSession: (session: DashboardSession) => readonly string[];
+  savedIdsForSession: (session: Pick<DashboardSession, "realm" | "server" | "name">) => readonly string[];
   // Optional pre-captured scope order for stable rendering while a menu stays open.
   pinnedOrder?: ReadonlyMap<string, number>;
 }>;
@@ -53,6 +56,8 @@ export type AgentGroupOrderSource = Readonly<{
 
 export const UNASSIGNED_AGENT_GROUP_KEY = "__none__";
 export const UNASSIGNED_AGENT_GROUP_LABEL = "Not in a workspace";
+export const QUICK_SHELL_AGENT_GROUP_KEY = "ephemeral";
+export const QUICK_SHELL_AGENT_GROUP_LABEL = "Quick shells";
 
 export function savedWorkspaceGroupSpecs(
   records: readonly WorkspaceRecord[],
@@ -119,6 +124,30 @@ function orderWithPin<T extends AgentGroupableItem>(
     if (rankA !== undefined && rankB === undefined) return -1;
     if (rankA === undefined && rankB !== undefined) return 1;
     return fallbackCompare(a, b);
+  });
+}
+
+/**
+ * The quick shells of an agent list, as one group: waiting agents first, then
+ * the shells that belong to this page, then the most recent output.
+ */
+export function groupQuickShellAgents<T extends AgentGroupableItem>(
+  items: readonly T[],
+  isHere: (item: T) => boolean,
+  pinnedOrder?: ReadonlyMap<string, number>,
+): AgentWorkspaceGroup<T> | undefined {
+  if (items.length === 0) return undefined;
+  const ordered = orderWithPin([...items], (a, b) => Number(b.tone === "attention") - Number(a.tone === "attention")
+    || Number(isHere(b)) - Number(isHere(a))
+    || defaultUnassignedCompare(a, b), pinnedOrder);
+  return Object.freeze({
+    key: QUICK_SHELL_AGENT_GROUP_KEY,
+    kind: "ephemeral",
+    label: QUICK_SHELL_AGENT_GROUP_LABEL,
+    scratch: false,
+    items: Object.freeze(ordered),
+    attention: ordered.some((item) => item.tone === "attention"),
+    extraWorkspaces: new Map(),
   });
 }
 

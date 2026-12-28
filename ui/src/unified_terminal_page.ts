@@ -19,7 +19,7 @@ import { dashboardIcon as createDashboardIcon, agentsIcon, attachIcon, chevronDo
 import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
-import { AgentsMenu, type AgentsMenuSummary } from "./agents_menu";
+import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuSummary } from "./agents_menu";
 import {
   AgentActivityTracker,
   buildPaneAgentBadge,
@@ -28,6 +28,7 @@ import {
   maybeDispatchAgentNotifications,
   orderedAttentionSessions,
   pickNextAttentionSession,
+  type AttentionJump,
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import { validateLaunchCommandWord, type PaneAgentBadge } from "./agent_catalog";
@@ -56,6 +57,7 @@ import { browserTransportLivenessRuntime } from "./transport_liveness";
 import { UnifiedKeyboardBaseline } from "./unified_keyboard_baseline";
 import { SessionSwitcherView, type SessionSwitcherHostCallbacks, type SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
+import { isEphemeralAgent, withAgentRecord, withListedScopes, type AgentTerminal, type EphemeralAgent } from "./ephemeral_agents";
 import { saveAlias, type DashboardAlias } from "./alias_client";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import "./alias_editor.css";
@@ -82,6 +84,7 @@ import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } fr
 import { ensureRealmHomeDirLoaded, getRealmHomeDir } from "./realm_home_dirs";
 import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
 import { isDoubleTapWindow, pointToRectDistance, shouldTouchTapSummonKeyboard, touchLinkSlopOffsets, type TouchTapAnchor } from "./unified_touch_tap_policy";
+import { hideHeaderMenu, showHeaderMenu } from "./header_menu_layer";
 import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
@@ -449,7 +452,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private agentsTile?: HTMLButtonElement;
   private readonly standaloneAgentTracker = new AgentActivityTracker();
   private paneAgentBadge?: PaneAgentBadge;
-  private standaloneLastAttentionJumpScope?: string;
+  private standaloneLastAttentionJump?: AttentionJump;
   private standaloneAttentionCount = 0;
   private agentsWorkspaceCache: readonly WorkspaceRecord[] = Object.freeze([]);
   private agentsWorkspacesLoaded = false;
@@ -860,6 +863,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // list read after it can show that save, so an older list never sets alias
   // state and is never reused for a refresh.
   private aliasFence = 0;
+  private quickShellFence = 0;
   private readonly insetViewport?: UnifiedViewportInsetSource;
   private readonly keyBar: HTMLDivElement;
   private readonly keyBankToggle: HTMLButtonElement;
@@ -1597,6 +1601,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           host: "standalone",
           trigger: agentsBtn,
           getSessions: () => this.sessionInventory?.sessions ?? [],
+          quickShells: {
+            agents: () => this.quickShellAgents(),
+            scope: () => "standalone",
+            shown: () => this.quickShellState.shownScope,
+            open: (agent, keep) => { this.openQuickShell(agent, keep, true); },
+          },
           getInventoryAgeMs: () => this.sessionInventoryFetchedAtMs > 0
             ? Math.max(0, Date.now() - this.sessionInventoryFetchedAtMs)
             : Number.POSITIVE_INFINITY,
@@ -1616,7 +1626,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           onSelectSession: (session) => {
             void this.selectSession(session);
           },
-          onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
+          onInsertRef: (text, _session, expectedScope) => {
             const currentScope = this.currentInsertTarget()?.scope;
             if (!expectedScope || !currentScope || expectedScope !== currentScope) return "target_changed";
             return this.stageComposerText(text, {
@@ -1629,11 +1639,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           getDestinationRealm: () => this.currentPaneRealm(),
           getInsertTarget: () => this.currentInsertTarget(),
           onActivatePastTerminal: (record: AgentRegistryRecord) => {
-            const last = record.terminals[0];
-            if (!last || !last.alive) return;
-            const session = (this.sessionInventory?.sessions ?? []).find(
-              (s) => s.realm === last.realm && s.server === last.server && s.name === last.name,
-            );
+            const session = findLiveSessionForPastRecord(record, this.sessionInventory?.sessions ?? []);
             if (!session) return;
             const currentScope = this.options.sessionSwitch?.currentDraftScope() ?? null;
             if (session.draftScope === currentScope) return;
@@ -1644,9 +1650,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           onAgentPatched: (record: AgentRegistryRecord) => {
             this.applyAgentPatchedToInventory(record);
           },
-          onOpenAllAgents: () => {
-            this.navigateStandaloneUrl("/#section=agents", "Agents");
-          },
+          onOpenAllAgents: (query) => this.openAllAgentsPage(query),
+          onOpenAgentSettings: () => this.openAgentSettings(),
           onBeforeOpen: () => {
             this.claimPopover("none");
             if (!this.agentsWorkspacesLoaded && switchOpts.loadWorkspaces) {
@@ -1697,7 +1702,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           const cleared = (curSess?.agent?.handle ? this.standaloneAgentTracker.markViewed(curSess.agent.handle) : false)
             || this.standaloneAgentTracker.markViewed(activeScope);
           if (cleared && this.sessionInventory) {
-            this.syncStandaloneAgentsState(this.sessionInventory.sessions);
+            this.syncStandaloneAgentsState(this.sessionInventory);
             this.agentsMenu?.sync();
           }
         };
@@ -3745,7 +3750,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       (event) => {
         if (!event.isTrusted || this.closed || agentsTile.hidden) return;
         this.setSheet(false);
-        this.openAgentSwitcher();
+        if (this.agentsMenu) this.agentsMenu.open(this.quickActionsToggle);
+        else this.openAgentSwitcher();
       },
       () => !this.closed && !agentsTile.hidden,
       () => this.keyInteractionGeneration,
@@ -4030,16 +4036,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private async loadSessionInventory(refresh: boolean): Promise<boolean> {
     const source = this.options.aliasSession ?? this.options.sessionSwitch;
     if (this.closed || !source) return false;
+    const readAfter = Math.max(this.aliasFence, this.quickShellFence);
     if (this.sessionInventoryRequest) {
-      if (this.sessionInventoryReadAfter === this.aliasFence) {
+      if (this.sessionInventoryReadAfter === readAfter) {
         await this.sessionInventoryRequest;
         return this.sessionInventoryLoaded;
       }
-      // That request may predate the latest alias save. Stop waiting for it;
-      // a shared read it joined still serves its other callers.
+      // That request may predate the latest alias save or quick-shell change.
+      // Stop waiting for it; a shared read it joined still serves its other callers.
       this.sessionInventoryAbort?.abort();
     }
-    const readAfter = this.sessionInventoryReadAfter = this.aliasFence;
+    this.sessionInventoryReadAfter = readAfter;
     const loading = refresh ? "Refreshing sessions…" : "Loading sessions…";
     this.identitySessionStatus.textContent = loading;
     const controller = new AbortController();
@@ -4056,7 +4063,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         ok = true;
         if ((inventory.readOrder ?? 0) > this.aliasFence) this.updateAliasSession(inventory);
         this.identitySessionSwitcher?.setInventory(inventory);
-        this.syncStandaloneAgentsState(inventory.sessions);
+        this.syncStandaloneAgentsState(inventory);
         if (this.options.workspaceCell) {
           const currentScope = this.pinnedAliasScope() ?? this.sessionDraftScope ?? null;
           const currentSession = currentScope ? inventory.sessions.find((s) => s.draftScope === currentScope) : undefined;
@@ -4086,56 +4093,58 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private applyAgentPatchedToInventory(record: AgentRegistryRecord): void {
     const inv = this.sessionInventory;
     if (!inv) return;
-    let changed = false;
-    const patchList = (sessions: readonly DashboardSession[]): readonly DashboardSession[] => {
-      let listChanged = false;
-      const next = sessions.map((session) => {
-        if (session.agent?.handle !== record.handle) return session;
-        listChanged = true;
-        const nextRev = Number.parseInt(record.revision, 10);
-        const { alias: _prevAlias, lineage: _prevLineage, ...rest } = session.agent;
-        return {
-          ...session,
-          agent: Object.freeze({
-            ...rest,
-            ...(record.alias ? { alias: record.alias } : {}),
-            ...(record.lineage ? { lineage: record.lineage } : {}),
-            ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
-          }),
-        };
-      });
-      if (!listChanged) return sessions;
-      changed = true;
-      return Object.freeze(next);
-    };
-    const nextSessions = patchList(inv.sessions);
+    const nextSessions = withAgentRecord(inv.sessions, record);
+    const ephemeralAgents = withAgentRecord(inv.ephemeralAgents ?? [], record);
+    if (nextSessions === inv.sessions && ephemeralAgents === (inv.ephemeralAgents ?? ephemeralAgents)) return;
     const nextGroups = inv.groups?.map((g) => {
-      const updated = patchList(g.sessions);
+      const updated = withAgentRecord(g.sessions, record);
       return updated === g.sessions ? g : Object.freeze({ ...g, sessions: updated });
     });
-    if (!changed) return;
     this.sessionInventory = Object.freeze({
       ...inv,
       sessions: nextSessions,
+      ephemeralAgents,
       ...(nextGroups ? { groups: Object.freeze(nextGroups) } : {}),
     });
     this.identitySessionSwitcher?.setInventory(this.sessionInventory);
-    this.syncStandaloneAgentsState(this.sessionInventory.sessions);
+    this.syncStandaloneAgentsState(this.sessionInventory);
     this.agentsMenu?.sync();
     this.syncAgentsTile();
   }
 
-  private syncStandaloneAgentsState(sessions: readonly DashboardSession[]): void {
+  /** A quick shell was kept, closed or moved: the list must come from a read after that. */
+  quickShellsChanged(): void {
+    if (this.closed) return;
+    this.quickShellFence = nextInventoryReadOrder();
+    void this.loadSessionInventory(true);
+  }
+
+  private quickShellAgents(): readonly EphemeralAgent[] {
+    if (!this.quickShellState.available) return [];
+    return withListedScopes(this.sessionInventory?.ephemeralAgents ?? [], this.quickShellState.listedShell);
+  }
+
+  private openQuickShell(agent: EphemeralAgent, keep = false, confirmedMove = false): void {
+    this.standaloneAgentTracker.markViewed(agent.agent.handle ?? agent.draftScope);
+    const movesFrom = confirmedMove && !agent.scopeUnknown && agent.workspaceScope ? agent.workspaceScope : undefined;
+    this.onQuickShellCb?.({ draftScope: agent.draftScope, keep, ...(movesFrom ? { movesFrom } : {}) });
+  }
+
+  private syncStandaloneAgentsState({ sessions }: SessionSwitcherInventory): void {
     if (this.closed || this.options.workspaceCell) return;
     const prefs = readAgentPreferences(window.localStorage);
     const currentScope = this.pinnedAliasScope() ?? this.sessionDraftScope ?? null;
     const viewed = new Set<string>();
-    if (currentScope && isWindowFocusedForViewed(document)) viewed.add(currentScope);
+    const shownScope = this.quickShellState.shownScope;
+    if (isWindowFocusedForViewed(document)) {
+      if (currentScope) viewed.add(currentScope);
+      if (shownScope) viewed.add(shownScope);
+    }
     const nowMs = Date.now();
-    const obs = this.standaloneAgentTracker.observe(sessions, prefs, viewed, nowMs);
+    const obs = this.standaloneAgentTracker.observe<AgentTerminal>([...sessions, ...this.quickShellAgents()], prefs, viewed, nowMs);
     this.standaloneAttentionCount = obs.attentionSessions.length;
     if (this.nextAttnToolbarBtn) {
-      const otherWaiting = obs.attentionSessions.filter((s) => s.draftScope !== currentScope);
+      const otherWaiting = obs.attentionSessions.filter((s) => s.draftScope !== currentScope && s.draftScope !== shownScope);
       this.nextAttnToolbarBtn.hidden = otherWaiting.length === 0;
       if (!this.nextAttnToolbarBtn.hidden) {
         this.nextAttnToolbarBtn.textContent = `${otherWaiting.length} waiting`;
@@ -4156,28 +4165,55 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       doc: document,
       win: window,
       onActivate: (session) => {
-        if (session.draftScope !== currentScope) void this.selectSession(session);
+        if (isEphemeralAgent(session)) this.openQuickShell(session);
+        else if (session.draftScope !== currentScope) void this.selectSession(session);
       },
     });
   }
 
-  private jumpToNextAttentionStandalone(): void {
+  // An open Quick Shell keeps the focus while the terminal changes, and the last
+  // jump may have put it there. What the operator types next is for the agent of
+  // this jump.
+  private focusTerminalAfterJump(): void {
+    if (this.coarsePointerQuery?.matches !== true) this.focusTerminalPreservingKeyboard();
+  }
+
+  private async jumpToNextAttentionStandalone(): Promise<void> {
     if (this.closed || !this.options.sessionSwitch) return;
-    const sessions = this.sessionInventory?.sessions ?? [];
+    if (this.sessionInventoryFetchedAtMs === 0) {
+      await this.loadSessionInventory(true);
+      if (this.closed || !this.options.sessionSwitch) return;
+    }
+    const terminals: readonly AgentTerminal[] = [...(this.sessionInventory?.sessions ?? []), ...this.quickShellAgents()];
     const prefs = readAgentPreferences(window.localStorage);
-    const ordered = orderedAttentionSessions(sessions, prefs, Date.now());
-    const currentScope = this.options.sessionSwitch.currentDraftScope() ?? this.sessionDraftScope ?? null;
-    const target = pickNextAttentionSession(ordered, currentScope, this.standaloneLastAttentionJumpScope);
+    const ordered = orderedAttentionSessions(terminals, prefs, Date.now());
+    const sessionScope = this.options.sessionSwitch.currentDraftScope() ?? this.sessionDraftScope ?? undefined;
+    const inQuickShell = Boolean(document.activeElement?.closest(".persea-quick-shell"));
+    const currentScope = (inQuickShell ? this.quickShellState.shownScope : undefined) ?? sessionScope;
+    const target = pickNextAttentionSession(ordered, currentScope, this.standaloneLastAttentionJump);
     if (!target) return;
-    this.standaloneLastAttentionJumpScope = target.draftScope;
+    const previousJump = this.standaloneLastAttentionJump;
+    this.standaloneLastAttentionJump = { from: sessionScope, to: target.draftScope };
     this.standaloneAgentTracker.markViewed(target.agent?.handle ?? target.draftScope);
-    if (target.draftScope === currentScope) {
+    if (isEphemeralAgent(target)) {
+      this.openQuickShell(target);
+      return;
+    }
+    if (target.draftScope === sessionScope) {
       this.setIdentityDetails(false);
+      this.focusTerminalAfterJump();
       this.showToast("This terminal's agent needs attention", 1_800);
       return;
     }
     if (target.unified === undefined || target.unified.state === "open" || target.unified.state === "adoptable") {
-      void this.selectSession(target);
+      await this.selectSession(target);
+      if (this.closed) return;
+      if (this.options.sessionSwitch?.currentDraftScope() !== target.draftScope) {
+        // Refused, for example during a reconnect: the next click tries it again.
+        this.standaloneLastAttentionJump = previousJump;
+        return;
+      }
+      this.focusTerminalAfterJump();
     } else {
       this.showToast(`${target.name} is open in another window`, 2_200);
     }
@@ -4294,6 +4330,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
+  private openAllAgentsPage(query?: string): void {
+    this.navigateStandaloneUrl(query ? `/#section=agents&query=${encodeURIComponent(query)}` : "/#section=agents", "Agents");
+  }
+
+  openAgentSettings(): void {
+    this.navigateStandaloneUrl("/#section=settings&panel=agent-commands", "Settings");
+  }
+
   private navigateStandaloneUrl(url: string, label?: string): void {
     this.guardStandaloneNavigation(label, () => { window.location.assign(url); });
   }
@@ -4325,9 +4369,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.sessionInventoryFetchedAtMs = 0;
       this.identitySessionSwitcher?.render();
-      if (this.sessionInventory) this.syncStandaloneAgentsState(this.sessionInventory.sessions);
+      if (this.sessionInventory) this.syncStandaloneAgentsState(this.sessionInventory);
       this.agentsMenu?.sync();
       if (this.agentsMenu?.isOpen()) void this.agentsMenu.refresh(true);
+      else void this.loadSessionInventory(true);
       this.setIdentityDetails(false);
     } finally {
       this.sessionSwitchPending = false;
@@ -4346,7 +4391,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (open) this.keysPanel.setOpen(false);
     if (open && !coordinated) this.claimPopover("sheet");
     this.sheetOpen = open;
-    this.sheet.hidden = !open;
+    // On a phone a drawer covers the whole page, so the sheet and a drawer are
+    // never on screen together and the sheet stays inside its pane.
+    if (!open) hideHeaderMenu(this.sheet);
+    else if (workspacePosture(stablePostureEnvironment(window)) === "phone") this.sheet.hidden = false;
+    else showHeaderMenu(this.sheet, { edge: "bottom" });
     this.quickActionsToggle.setAttribute("aria-expanded", open ? "true" : "false");
     this.quickActionsToggle.dataset.open = open ? "true" : "false";
     if (open) {
@@ -7638,8 +7687,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   setQuickShellState(state: UnifiedQuickShellUIState): void {
     if (this.closed) return;
+    const previous = this.quickShellState;
     this.quickShellState = Object.freeze({ ...state });
     this.syncQuickShellControls();
+    if ((state.available !== previous.available || state.shownScope !== previous.shownScope) && this.sessionInventory?.ephemeralAgents?.length) {
+      this.syncStandaloneAgentsState(this.sessionInventory);
+      this.agentsMenu?.sync();
+    }
   }
 
   private syncQuickShellControls(): void {
@@ -8031,28 +8085,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // A press on a row of its session list belongs to the panel as shown.
     this.keyInteractionGeneration++;
     if (open && !coordinated) this.claimPopover("tag");
-    this.identityDetails.hidden = !open;
-    if (open) {
+    if (!open) hideHeaderMenu(this.identityDetails);
+    else {
+      this.identityDetails.hidden = false;
       this.renderIdentityDetails(this.connectionPhase());
       if (this.options.aliasSession || this.options.sessionSwitch) void this.loadSessionInventory(true);
-    } else {
+      showHeaderMenu(this.identityDetails);
+    }
+    if (!open) {
       this.identityAgents.onPopoverClose();
       this.identitySessionSwitcher?.onClose();
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
-    }
-    if (open && this.workspaceCellMode) {
-      const toolbarRect = this.identityTag.closest(".persea-unified-toolbar")?.getBoundingClientRect() ?? this.identityTag.getBoundingClientRect();
-      const visibleBottom = this.visualViewportHeight ?? window.innerHeight;
-      const available = Math.max(160, Math.floor(visibleBottom - toolbarRect.bottom - 16));
-      this.identityDetails.style.setProperty("--persea-identity-max-height", `${available}px`);
-      this.identityDetails.removeAttribute("data-workspace-align");
-      const detailsRect = this.identityDetails.getBoundingClientRect();
-      if (detailsRect.left < 8 && window.innerWidth - toolbarRect.left >= toolbarRect.right) {
-        this.identityDetails.dataset.workspaceAlign = "start";
-      }
-    } else if (!open) {
-      this.identityDetails.style.removeProperty("--persea-identity-max-height");
-      this.identityDetails.removeAttribute("data-workspace-align");
     }
     if (open) this.identitySessionSwitcher?.onOpen();
     this.identityAgents.setInfoVisible(open && this.identityInfoOpen);
@@ -8221,7 +8264,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       document.activeElement.blur();
     }
     this.viewPopoverOpen = open;
-    this.viewPopover.hidden = !open;
+    if (open) showHeaderMenu(this.viewPopover);
+    else hideHeaderMenu(this.viewPopover);
     // The Fit width measurement depends on the current viewport, so refresh
     // the block's availability as the popover opens.
     if (open) this.updateGeometryControl();
@@ -8269,7 +8313,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       detail.textContent = rows[0]?.detail ?? "";
       this.explainerBody.replaceChildren(detail);
     }
-    this.explainerPopover.hidden = false;
+    showHeaderMenu(this.explainerPopover);
   }
 
   private traceInput(kind: string, fields: Record<string, unknown>): void {
@@ -8316,7 +8360,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private closeExplainer(coordinated = false): void {
     if (this.explainerPopover.hidden) return;
-    this.explainerPopover.hidden = true;
+    hideHeaderMenu(this.explainerPopover);
     this.explainerReturnFocus = undefined;
     if (!coordinated && this.popoverOwner === "explainer") this.popoverOwner = "none";
   }
@@ -9352,8 +9396,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   /**
-   * Sends a validated bare operator launcher command word (e.g. "ccdsk",
-   * "cxdsk", "agdsk") followed by CR over an active Control channel. Rejects
+   * Sends a validated bare operator launcher command word (e.g. "my-claude",
+   * "codex-fast", "my-agy") followed by CR over an active Control channel. Rejects
    * whitespace, flags, or shell metacharacters as defense-in-depth, and verifies
    * the transport actually accepted the frame (falling back cleanly without
    * latching typingPaused if dropped during refit/select/uncommitted state).
@@ -9390,6 +9434,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.showToast(message);
   }
 
+  /** Closes this terminal's menus because a drawer is about to cover them. */
+  closeHeaderMenus(): void {
+    if (!this.closed) this.claimPopover("none");
+  }
+
   private buildSwitcherHostCallbacks(): SessionSwitcherHostCallbacks {
     const callbacks = this.sessionSwitchHostCallbacks;
     return Object.freeze({
@@ -9416,10 +9465,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       onOpenAllAgents: (query?: string) => {
         if (callbacks.onOpenAllAgents) {
           this.setIdentityDetails(false);
-          callbacks.onOpenAllAgents();
+          callbacks.onOpenAllAgents(query);
         } else {
-          const url = query ? `/#section=agents&query=${encodeURIComponent(query)}` : "/#section=agents";
-          this.navigateStandaloneUrl(url, "Agents");
+          this.openAllAgentsPage(query);
         }
       },
       onAgentPatched: (record: AgentRegistryRecord) => {
@@ -9762,7 +9810,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     workspaceNamesForSession?: SessionSwitcherHostCallbacks["workspaceNamesForSession"];
     activeWorkspaceLabel?: SessionSwitcherHostCallbacks["activeWorkspaceLabel"];
     agentGroupOrder?: () => AgentGroupOrderSource | undefined;
-    onOpenAllAgents?: () => void;
+    onOpenAllAgents?: (query?: string) => void;
     getFinishedKeys?: () => ReadonlySet<string>;
     onJumpNextAttention?: () => void;
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];

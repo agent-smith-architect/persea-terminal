@@ -6,6 +6,7 @@
 // inert except for reading a presentation-only local hint. Server authority
 // always replaces that hint before a pane is constructed by the production
 // boot paths.
+import { agentCommandsToWire, parseAgentCommands, type AgentCommands } from "./agent_commands";
 import { csrfTokenOrRefresh } from "./csrf_refresh";
 import { boundedFetch, boundedFetchWithin } from "./bounded_fetch";
 import { DEFAULT_UNIFIED_THEME, isUnifiedThemeID, type UnifiedThemeID } from "./unified_themes";
@@ -85,6 +86,8 @@ export function resolveNewSessionBirthSize(
 // revision covers it like any other field. No number in 9…24 is spent as a
 // sentinel, so every size in the range stays a choice an operator can make.
 // terminalPosition places a terminal grid that is smaller than its space.
+// agentCommands is null until the operator first saves a command, and absent
+// when the front door is older than the field.
 export type OperatorPreferences = Readonly<{
   version: 1;
   theme: UnifiedThemeID;
@@ -95,6 +98,7 @@ export type OperatorPreferences = Readonly<{
   defaultSession: DefaultSessionPreference | null;
   newSessionSize: NewSessionSizePreference;
   startWorkspaceId: string | null;
+  agentCommands?: AgentCommands | null;
 }>;
 
 export const DEFAULT_OPERATOR_PREFERENCES: OperatorPreferences = Object.freeze({
@@ -138,12 +142,17 @@ export type OperatorPreferencePatch = Readonly<{
   defaultSession?: DefaultSessionPreference | null;
   newSessionSize?: NewSessionSizePreference;
   startWorkspaceId?: string | null;
+  // Computed from the stored commands when the write runs, so that a queued or
+  // repeated edit changes its own entry only. Returning undefined aborts a
+  // stale queued retry without issuing a PUT.
+  agentCommands?: (current: AgentCommands | null) => AgentCommands | undefined;
 }>;
 
 export type OperatorPreferencePort = Readonly<{
   snapshot(): OperatorPreferenceSnapshot;
   subscribe(listener: (snapshot: OperatorPreferenceSnapshot) => void): OperatorPreferenceSubscription;
   load(): Promise<void>;
+  refresh?(): Promise<void>;
   preview?(patch: OperatorPreferencePatch): OperatorPreferencePreviewToken | undefined;
   update(patch: OperatorPreferencePatch, preview?: OperatorPreferencePreviewToken): Promise<OperatorPreferenceOutcome>;
 }>;
@@ -244,6 +253,7 @@ function freezePreferences(preferences: OperatorPreferences): OperatorPreference
     defaultSession: preferences.defaultSession === null ? null : Object.freeze({ ...preferences.defaultSession }),
     newSessionSize: newSize,
     startWorkspaceId: preferences.startWorkspaceId,
+    ...(preferences.agentCommands === undefined ? {} : { agentCommands: preferences.agentCommands }),
   });
 }
 
@@ -278,10 +288,12 @@ function parseRecord(value: unknown, etag: string | null): ParsedRecord | undefi
   if (newSessionSize === undefined) return undefined;
   const startWorkspaceId = object.start_workspace_id === undefined ? null : object.start_workspace_id;
   if (!isStartWorkspaceId(startWorkspaceId)) return undefined;
+  const agentCommands = object.agent_commands === undefined ? undefined : parseAgentCommands(object.agent_commands);
   return Object.freeze({
     preferences: freezePreferences({
       version: 1, theme: object.theme, fontSize: object.font_size, composerFontSize: object.composer_font_size,
       terminalPosition: object.terminal_position, terminalFont, defaultSession, newSessionSize, startWorkspaceId,
+      ...(agentCommands === undefined ? {} : { agentCommands }),
     }),
     revision,
     stored: object.stored,
@@ -300,7 +312,8 @@ function objectWithOptional(value: unknown, required: readonly string[], optiona
 
 // The hint is a device-local paint before the server answers and a cross-tab
 // signal after it; it is never a source of record truth, so it
-// carries no revision and nothing in it is adopted after load.
+// carries no revision and nothing in it is adopted after load. agent_commands
+// is there for the signal alone and is not read back.
 function readHint(storage: OperatorPreferencesServiceOptions["storage"]): OperatorPreferences | undefined {
   if (storage === undefined) return undefined;
   try {
@@ -309,7 +322,7 @@ function readHint(storage: OperatorPreferencesServiceOptions["storage"]): Operat
     const object = objectWithOptional(
       JSON.parse(raw),
       ["version", "theme", "font_size", "default_session"],
-      ["composer_font_size", "terminal_position", "terminal_font", "new_session_size", "start_workspace_id"],
+      ["composer_font_size", "terminal_position", "terminal_font", "new_session_size", "start_workspace_id", "agent_commands"],
     );
     if (object === undefined || object.version !== 1 || !isUnifiedThemeID(object.theme)) return undefined;
     const defaultSession = parseDefaultSession(object.default_session);
@@ -340,6 +353,7 @@ function writeHint(storage: OperatorPreferencesServiceOptions["storage"], prefer
       default_session: preferences.defaultSession,
       new_session_size: preferences.newSessionSize,
       start_workspace_id: preferences.startWorkspaceId,
+      ...(preferences.agentCommands ? { agent_commands: agentCommandsToWire(preferences.agentCommands) } : {}),
     }));
   } catch { /* the server record remains authoritative */ }
 }
@@ -535,6 +549,14 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
     patch: OperatorPreferencePatch,
     base: OperatorPreferences = this.authoritative.record.preferences,
   ): OperatorPreferences | undefined {
+    let agentCommandsField: { agentCommands?: AgentCommands | null } = {};
+    if (patch.agentCommands) {
+      const computed = patch.agentCommands(base.agentCommands ?? null);
+      if (computed === undefined) return undefined;
+      agentCommandsField = { agentCommands: computed };
+    } else if (base.agentCommands !== undefined) {
+      agentCommandsField = { agentCommands: base.agentCommands };
+    }
     const preferences = freezePreferences({
       version: 1,
       theme: patch.theme ?? base.theme,
@@ -545,6 +567,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
       defaultSession: patch.defaultSession === undefined ? base.defaultSession : patch.defaultSession,
       newSessionSize: patch.newSessionSize ?? base.newSessionSize,
       startWorkspaceId: patch.startWorkspaceId === undefined ? base.startWorkspaceId : patch.startWorkspaceId,
+      ...agentCommandsField,
     });
     return validPreferences(preferences) ? preferences : undefined;
   }
@@ -562,6 +585,8 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
       this.unavailable(next);
       return "unavailable";
     }
+    // An older front door refuses a record with a field it does not know.
+    if (patch.agentCommands && authority.preferences.agentCommands === undefined) return "refused";
     const revision = authority.revision;
     this.counters.puts += 1;
     // The attempt owns every fallible transport step; publication happens after
@@ -572,7 +597,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
     // no-op that never issues another PUT. The exception still leaves through
     // this same operation, so the direct caller keeps its synchronous-commit
     // rejection.
-    const settlement = await this.attempt(next, revision);
+    const settlement = await this.attempt(next, revision, patch.agentCommands !== undefined);
     if (settlement.kind === "conflict") {
       this.counters.conflicts += 1;
       this.publish(settlement.record, "conflict", CONFLICT);
@@ -587,7 +612,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
     return "unavailable";
   }
 
-  private async attempt(next: OperatorPreferences, revision: number): Promise<WriteSettlement> {
+  private async attempt(next: OperatorPreferences, revision: number, sendAgentCommands: boolean): Promise<WriteSettlement> {
     try {
       const tokenOrPromise = this.csrf();
       const token = typeof tokenOrPromise === "string" ? tokenOrPromise : await tokenOrPromise;
@@ -604,6 +629,9 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
           version: 1, theme: next.theme, font_size: next.fontSize, composer_font_size: next.composerFontSize,
           terminal_position: next.terminalPosition, terminal_font: next.terminalFont, default_session: next.defaultSession,
           new_session_size: next.newSessionSize, start_workspace_id: next.startWorkspaceId,
+          // Left out of other saves: the front door then keeps the stored
+          // commands, including any that this release cannot read.
+          ...(sendAgentCommands && next.agentCommands ? { agent_commands: agentCommandsToWire(next.agentCommands) } : {}),
         }),
       });
       if (response.status === 412) {

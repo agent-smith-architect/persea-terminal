@@ -105,6 +105,25 @@ Session rows share their metadata wording with the terminal's session menu:
   **Start Dashboard on Agents**, include sub-agents by default, and enable or
   disable individual coding-agent providers (all enabled by default, including
   custom lowercase slugs).
+- **Agent commands** in the same panel are shared between devices through
+  `agent_commands` in `/api/preferences`. A launch command is one word (a
+  program, path or shell alias), because it is typed into a new quick shell with
+  Enter. A fork command may have up to four words from a per-provider list of
+  options, because it is only placed in Composer. The front door and the browser
+  apply the same rules (`internal/frontdoor/testdata/agent_command_law.json`
+  tests both), and no request that creates a session carries a command. A
+  device's older local commands are uploaded only while the server has none. A
+  save that lost to another one is retried only while it is still the newest
+  edit of its command, and commands that the browser's storage does not take
+  still apply until the page closes.
+- **Agents in quick shells** arrive in `ephemeral_agents`, beside `sessions` in
+  each inventory server, and never among the sessions. They count, sort, filter
+  and notify like other agents. The list has one **Quick shells** group for them,
+  after the current workspace as in the Agents menu, and each card names the
+  workspace of its shell. The overlay opens the shell in the drawer; the full
+  page offers **Open workspace** when that workspace is saved. A broker of an
+  earlier release does not say where a shell belongs: `workspace_scope_known` is
+  then false, and the card reads **Workspace unknown**.
 - **API input and Take over:** while an agent is actively writing through the
   Agent API, the session row shows an **API input** pill with a one-click
   **Take over** button (`/api/agent-takeover`) that immediately pauses API
