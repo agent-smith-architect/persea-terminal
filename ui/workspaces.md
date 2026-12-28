@@ -272,27 +272,49 @@ trusted **Open workspace** click.
     (`quick_shell_keep.ts`): one that fails does not stop the rest, and a single
     notice says what is left to do. Opening another workspace in the meantime
     leaves that workspace untouched.
-- **Quick Shell split view:** the drawer shows two shells, stacked when it is
-  docked left or right and side by side at the top or bottom. The active shell
-  has the ring. Focus in a slot makes it active; a tab outside the pair, `+` and
-  a shell opened from elsewhere replace the active slot. Arrow keys in the tab
-  strip only move the focus while split, and Enter or Space selects.
-  - Panes never move in the document: slots are CSS `order`, and Swap changes
-    only that. Splitting, dragging and minimizing send no resize to tmux, and
-    each shell keeps its scroll row or keeps following its output.
+- **Quick Shell split view:** the drawer shows up to four shells in nested rows
+  and columns. The active shell has the ring. Focus in a pane makes it active; a
+  tab that is not on screen, `+` and a shell opened from elsewhere replace the
+  active pane. Arrow keys in the tab strip only move the focus while split, and
+  Enter or Space selects.
+  - **Split** shows two shells, stacked in a left or right drawer and side by
+    side at the top or bottom. Such a pair turns with the dock. A drop at an edge
+    or a directional move makes the layout the operator's own, which then keeps
+    its form at every dock.
+  - Drag a tab or a pane's label onto a pane: an edge splits it, the center swaps
+    two panes or shows a hidden shell instead. Only zones with room are offered.
+    Escape, leaving the page and the end of either shell cancel the drag. The zones are those of the workspace grid
+    (`dock_zones.ts`). Touch scrolls the tabs and does not drag.
+  - The label's menu does the same by click, key or tap: move, swap, add a hidden
+    shell, **Only this shell**, **Remove from view**. `Shift`+arrow keys on the
+    label move the pane. The menu closes when shells or the room change, and every
+    action checks both again. **Only this shell** keeps the layout: Split shows `1/3`
+    and brings it back. On a layout of the operator's own, Split turns it off and
+    on in the same way.
+  - Every seam has its own divider: drag it, use its arrow keys, or double-click
+    it for equal sizes. Escape during a drag puts the sizes back. Only the share of a plain pair is stored, with the
+    drawer's dock and size.
+  - A pane is at least 180 px high and 320 px wide where the layout divides that
+    direction. In a smaller drawer rows and columns change places; if that does
+    not fit either, the active shell shows alone. The layout returns with the
+    room.
+  - `quick_shell_layout.ts` holds the tree and turns it into one box per pane.
+    Panes never move in the document. Arranging, dragging and minimizing send no
+    resize to tmux, and each shell keeps its scroll row or keeps following its
+    output.
   - Splitting prefers a partner that is attached. A paused one shows **Attach
     shell** until it is pressed, because attaching takes the shell over from
-    another tab or device. That holds when it is alone on screen too, and opening
-    the drawer again never presses it. For the same reason the pair is kept
-    across Minimize and workspace switches but not across a reload.
-  - A slot is at least 180 px high or 320 px wide. In a smaller drawer the active
-    shell shows alone, and the pair returns with the room. The divider's position
-    is stored with the drawer's dock and size.
-  - When one of the pair ends, is kept or is removed, the other keeps the
-    drawer. A launch that fails gives its slot back to the shell it replaced.
-    If another shell was opened there meanwhile, the launch changes nothing on
-    screen, whether it fails or not.
-  - Moving the focus to the other slot cancels dictation, as between panes.
+    another tab or device. That holds for a dropped tab and when it is alone on
+    screen too, and opening the drawer again never presses it. For the same
+    reason the layout is kept across Minimize and workspace switches but not
+    across a reload. When a dropped or added shell is paused, its notice takes
+    the focus, so that typing goes to no other shell.
+  - When a shell ends, is kept or is scrapped, only its pane goes and its
+    neighbours take the room. A launch that fails gives its pane back to the
+    shell it replaced. If another shell was opened there meanwhile, the launch
+    changes nothing on screen, whether it fails or not.
+  - Moving the focus to another pane cancels dictation, as in the grid, and so
+    does dropping a hidden tab. Moving panes and **Only this shell** do not.
 - **Next waiting** goes through every waiting agent, oldest first, and then
   starts again. A quick shell opens beside the active pane, so the next click
   continues after that shell and not after the pane.
@@ -341,11 +363,12 @@ npm run test:workspace-ux-browser       # Chromium + WebKit UX, editor, presets,
 npm run test:workspace-runtime-browser  # multi-pane runtime, single-flight inventory, focus veto, error states
 npm run test:workspace-layout-browser   # split tree rendering, dividers, exhaustive pane-state matrix
 npm run test:quick-shell-split-browser  # Quick Shell chrome and themes, Minimize, split view
+npm run test:quick-shell-arrange-browser # Quick Shell layouts: drag, label menu, dividers, one shell alone, touch
 npm run test:quick-shell-keep-browser   # Keep: destinations, details, refusals, lost answers, small drawers
 npm run test:browser:workspace          # full workspace CI lane (includes dashboard contract + private-stack refit)
 ```
 
 Pure model and URL checks (`workspace_model.test.ts`, `workspace_url.test.ts`,
-`workspace_inventory.test.ts`) run inside `npm run test:unit`; server storage
+`workspace_inventory.test.ts`, `quick_shell_layout.test.ts`) run inside `npm run test:unit`; server storage
 and route tests (`internal/frontdoor/workspace_*_test.go`) run inside
 `go test ./...`.

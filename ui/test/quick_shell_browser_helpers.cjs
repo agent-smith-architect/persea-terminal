@@ -1,0 +1,231 @@
+"use strict";
+// Shared by the Quick Shell split and arrange suites.
+
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
+const { agent, launchBrowser, leaf, openPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
+
+const UI = process.env.PERSEA_UI_DIR || path.resolve(__dirname, "..");
+const ENGINE = process.env.PERSEA_QUICK_SHELL_SPLIT_ENGINE || process.env.PERSEA_QUICK_SHELL_ARRANGE_ENGINE || "chromium";
+const DESKTOP = { viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" };
+const TABLET = { viewport: { width: 1180, height: 1100 }, hasTouch: true, isMobile: ENGINE !== "firefox", reducedMotion: "reduce" };
+const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: ENGINE !== "firefox", deviceScaleFactor: 2 };
+const THEMES = ["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
+const DOCKS = { left: "column", right: "column", top: "row", bottom: "row" };
+const PREFS = "persea-quick-shell-prefs-v1";
+const OPENER = "button.ws-workspace-quick-shell";
+const DRAWER = '.persea-quick-shell[data-open="true"]';
+const HEADER = `${DRAWER} .persea-quick-shell__header`;
+const SPLIT = `${HEADER} .persea-quick-shell__btn--split`;
+const MINIMIZE = `${HEADER} .persea-quick-shell__btn--minimize`;
+const KEEP = `${HEADER} .persea-quick-shell__btn--keep`;
+const NEW = `${HEADER} .persea-quick-shell__btn--new`;
+const DIVIDER = `${DRAWER} .persea-quick-shell__divider`;
+const PANE_MENU = ".persea-quick-shell__pane-menu:popover-open";
+const ATTACH = `${DRAWER} .persea-quick-shell__btn--attach`;
+const shellName = (n) => `persea-ephem-${String(n).repeat(16)}`;
+const TABS = `${DRAWER} .persea-quick-shell__tablist button[role="tab"]`;
+const slotPane = (slot) => `${DRAWER} .persea-quick-shell__pane[data-slot="${slot}"]`;
+const slotLabel = (slot) => `${slotPane(slot)} .persea-quick-shell__pane-label`;
+const tab = (page, n) => page.locator(TABS).nth(n - 1);
+const scrap = (page, n) => page.locator(`${DRAWER} .persea-quick-shell__tab-scrap`).nth(n - 1);
+
+// Presses a pane's label and chooses from its menu.
+async function arrange(page, slot, choice) {
+  await page.locator(slotLabel(slot)).click();
+  await page.locator(`${PANE_MENU} [role="menuitem"]`, { has: page.locator(`text=${JSON.stringify(choice)}`) }).click();
+  await page.locator(PANE_MENU).waitFor({ state: "detached" }).catch(() => undefined);
+}
+
+// Workspace Alpha holds s1 and `count` quick shells; Beta holds s2.
+async function seed(fixture, count, patch = {}) {
+  const { origin } = fixture;
+  await postControl(origin, { reset: true, sessions: ["s1", "s2"], canCreateEphemeral: true });
+  await postControl(origin, { workspace: { name: "Beta", tree: leaf("s2") } });
+  await postControl(origin, { workspace: { name: "Alpha", tree: leaf("s1") } });
+  const id = Object.fromEntries((await readState(origin)).workspaces.map((record) => [record.name, record.workspace_id]));
+  await postControl(origin, {
+    agents: { s1: agent(1, "working") },
+    quickShells: Array.from({ length: count }, (_, index) => ({ name: shellName(index + 1), workspaceScope: `ws:${id.Alpha}`, ...patch })),
+  });
+  return id;
+}
+
+// Opens Alpha and its drawer. Every shell in `attach` is live afterwards, and
+// the last one is active.
+async function openDrawer(browser, watched, origin, { attach = [1], prefs = {}, context: options = DESKTOP } = {}) {
+  const opened = await openPage(browser, options, watched);
+  const { page } = opened;
+  // Only for the first load, so that a reload shows what the product saved.
+  await page.addInitScript(([key, value]) => { if (localStorage.getItem(key) === null) localStorage.setItem(key, value); },
+    [PREFS, JSON.stringify({ dock: "right", bottomPct: 60, rightPct: 60, ...prefs })]);
+  await openWorkspace(page, origin, 1);
+  if (attach.length > 0) {
+    await openQuickShell(page, OPENER);
+    for (const n of attach) {
+      await tab(page, n).click();
+      await expectLive(page, origin, n);
+    }
+  }
+  return opened;
+}
+
+// The dock buttons sit in the header, or in the Layout menu of a narrow one.
+async function dockTo(page, dock) {
+  const inHeader = page.locator(`${HEADER} [data-dock-target="${dock}"]`);
+  if (await inHeader.isVisible()) await inHeader.click();
+  else {
+    await page.locator(`${HEADER} .persea-quick-shell__btn--layout`).click();
+    await page.locator(`.persea-quick-shell [data-dock-target="${dock}"]:visible`).click();
+  }
+  await page.locator(`.persea-quick-shell[data-dock="${dock}"]`).waitFor({ state: "attached" });
+}
+
+const shellState = async (origin, n) => (await readState(origin)).ephemeralShells.find((shell) => shell.name === shellName(n));
+
+async function until(check, label, timeout = 6000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const value = await check();
+    if (value === true) return;
+    if (Date.now() > end) throw new Error(`${label}: ${JSON.stringify(value)}`);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+}
+
+async function expectLive(page, origin, n) {
+  await page.locator(`${DRAWER} .persea-quick-shell__pane:not([hidden]) .xterm-rows`, { hasText: shellName(n) }).waitFor();
+  await until(async () => (await shellState(origin, n))?.liveAttachments === 1 || await shellState(origin, n), `shell ${n} attached`);
+}
+
+const settle = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 60)))));
+
+// What is on screen: tab numbers in slot order, and which one is active.
+const view = (page) => page.evaluate(() => {
+  const drawer = document.querySelector(".persea-quick-shell");
+  const tabs = [...drawer.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')];
+  const number = (pane) => tabs.findIndex((button) => button.getAttribute("aria-controls") === pane.id) + 1;
+  const panes = [...drawer.querySelectorAll(".persea-quick-shell__pane")].filter((pane) => pane.getClientRects().length > 0);
+  const place = (pane) => { const box = pane.getBoundingClientRect(); return box.top + box.left; };
+  return {
+    shown: panes.sort((a, b) => place(a) - place(b)).map(number),
+    active: tabs.findIndex((button) => button.getAttribute("aria-selected") === "true") + 1,
+  };
+});
+const expectView = (page, shown, active, label) => until(async () => {
+  const now = await view(page);
+  return JSON.stringify(now) === JSON.stringify({ shown, active }) || now;
+}, `${label}: expected ${JSON.stringify({ shown, active })}`);
+
+// No request to change a tmux size left the page.
+async function expectNoResize(origin, label) {
+  const state = await readState(origin);
+  assert.equal(state.counters.refits, 0, `${label}: no refit`);
+  assert.deepEqual(state.attachments.flatMap((item) => item.frames.filter((frame) => frame.startsWith("RESIZE"))), [], `${label}: no resize frame`);
+  assert.ok(state.attachments.every((item) => !item.resizes), `${label}: tmux keeps its size`);
+}
+
+// Takes the lines about answers that a case provoked on purpose off the list.
+function expectRefused(watched, status) {
+  const own = (line) => line.startsWith(`${status} /api/ephemeral-shells`) || /Failed to load resource/.test(line);
+  assert.ok(watched.some(own), `a ${status} answer was provoked`);
+  assert.deepEqual(watched.splice(0).filter((line) => !own(line)), []);
+}
+
+const centre = async (page, selector) => {
+  const box = await page.locator(selector).boundingBox();
+  return [box.x + box.width / 2, box.y + box.height / 2];
+};
+
+// Contrast as painted: colours are composited over every ancestor's background.
+const installColours = (page) => page.addInitScript(() => {
+  const parse = (value) => {
+    const parts = (value.match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number);
+    const scale = value.startsWith("color(srgb") ? 255 : 1;
+    return { rgb: parts.slice(0, 3).map((part) => part * scale), alpha: parts[3] ?? 1 };
+  };
+  const over = (top, under) => top.rgb.map((part, index) => part * top.alpha + under[index] * (1 - top.alpha));
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb.map((part) => { const s = part / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const backdrop = (node) => {
+    const chain = [];
+    for (let at = node; at; at = at.parentElement) chain.push(parse(getComputedStyle(at).backgroundColor));
+    return chain.reverse().reduce((under, layer) => over(layer, under), [255, 255, 255]);
+  };
+  const ratio = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+  window.partOf = (node) => (node?.getAttribute("class") ?? "").split(" ").filter((name) => name.startsWith("persea-quick-shell__")).pop() ?? node?.tagName;
+  window.contrastOf = (node, property = "color", behind = node, pseudo = null) => {
+    const under = backdrop(behind);
+    return ratio(over(parse(getComputedStyle(node, pseudo)[property]), under), under);
+  };
+});
+
+async function expectPopoverInside(page, slot, label) {
+  await page.locator(`${slotPane(slot)} .persea-unified-toolbar button[aria-controls^="persea-unified-view-"]`).click();
+  const popover = page.locator(`${slotPane(slot)} .persea-unified-view-popover`);
+  await popover.waitFor({ state: "visible" });
+  const [outer, inner] = [await page.locator(slotPane(slot)).boundingBox(), await popover.boundingBox()];
+  assert.ok(inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height,
+    `${label}: View popover in slot ${slot} ${JSON.stringify({ outer, inner })}`);
+  const bar = await page.locator(`${slotPane(slot)} .persea-unified-toolbar`).boundingBox();
+  assert.ok(inner.y >= bar.y + bar.height - 2, `${label}: the toolbar of slot ${slot} stays visible ${JSON.stringify({ bar, inner })}`);
+  // Nothing cuts it off, and what does not fit scrolls.
+  assert.equal(await popover.evaluate((node) => {
+    const { left, bottom, height } = node.getBoundingClientRect();
+    const last = node.contains(document.elementFromPoint(left + 20, bottom - 4));
+    return last && height >= 60 && (node.scrollHeight <= node.clientHeight + 1 || getComputedStyle(node).overflowY === "auto") || height;
+  }), true, `${label}: View popover in slot ${slot} is usable`);
+  await page.keyboard.press("Escape");
+  await popover.waitFor({ state: "hidden" });
+}
+
+// The first text row that is fully visible in a shell, and whether the shell
+// shows its last row.
+const reading = (page, n) => page.evaluate((number) => {
+  const button = document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')[number - 1];
+  const scroller = document.getElementById(button.getAttribute("aria-controls")).querySelector(".persea-unified-scroll");
+  const top = scroller.getBoundingClientRect().top;
+  const rows = [...scroller.querySelectorAll(".xterm-rows > div, .persea-unified-history__row")]
+    .map((row) => ({ at: row.getBoundingClientRect().top, text: row.textContent.trim() }))
+    .filter((row) => row.at >= top - 1 && /^line \d+$/.test(row.text)).sort((a, b) => a.at - b.at);
+  return { row: Number(rows[0]?.text.slice(5) ?? -1), tail: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 4 };
+}, n);
+
+// Runs the cases in lanes. Each lane has a fixture of its own and takes the next
+// case when it is free.
+async function runCases(title, all) {
+  const browser = await launchBrowser(ENGINE);
+  const only = process.env.PERSEA_ONLY_CASE;
+  const cases = Object.entries(all).filter(([name]) => !only || name.includes(only));
+  const lane = async () => {
+    const fixture = await startWorkspaceFixture(UI, { tls: ENGINE === "webkit", playwrightScreenshotStyle: true });
+    try {
+      for (let next = cases.shift(); next; next = cases.shift()) {
+        const [name, run] = next;
+        const watched = [];
+        await run(browser, fixture, watched).catch((error) => { throw new Error(`${name}: ${error.message}`, { cause: error }); });
+        // xterm.js notes slow frames of a loaded machine, as in other suites.
+        const reported = watched.filter((line) => !line.startsWith("warning: task queue exceeded allotted deadline"));
+        assert.deepEqual(reported, [], `${name}: console, page errors and failed requests`);
+        console.log(`ok - ${name}`);
+      }
+    } finally {
+      await fixture.close();
+    }
+  };
+  try {
+    await Promise.all([lane(), lane(), lane(), lane()]);
+  } finally {
+    await browser.close();
+  }
+  console.log(`${title} passed (${ENGINE})`);
+}
+
+module.exports = {
+  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, ENGINE, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES,
+  arrange, centre, dockTo, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectView, installColours, openDrawer, reading, runCases,
+  scrap, seed, settle, shellName, shellState, slotLabel, slotPane, tab, until, view,
+};

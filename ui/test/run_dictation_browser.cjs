@@ -168,10 +168,10 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     tls: true, sessions: ["alpha", "beta"], speechToText: capability,
   });
   const context = await browser.newContext({
-    ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+    ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : mode === "quick-solo-touch" ? { width: 1180, height: 1100 } : { width: 1440, height: 900 },
     ...(mode === "phone" ? { screen: { width: 390, height: 844 } } : {}),
     hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone",
-      "append", "rapid", "pending", "budgets"].includes(mode),
+      "append", "rapid", "pending", "budgets", "quick-solo-touch"].includes(mode),
     reducedMotion: mode === "touch" ? "reduce" : "no-preference",
   });
   const page = await context.newPage();
@@ -474,7 +474,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           },
         } } },
       } : {}) } });
-    if (mode === "quick-split") {
+    if (mode === "quick-split" || mode === "quick-solo-touch") {
       await api.post("/__fixture/control", { data: { canCreateEphemeral: true, workspace: { name: "Dictate", tree: {
         kind: "leaf", session: { realm: "local", server: "private", name: "alpha" }, on_missing: "offer",
       } } } });
@@ -492,9 +492,55 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       const first = await pane(0);
       const second = await pane(1);
       const active = async (host, label) => assert.ok(await host.evaluate(el => el.hasAttribute("data-slot-active")), label);
+      // A tablet with a keyboard: one shell alone and back leave the keys with
+      // the dictation, so that Escape neither minimizes the drawer nor ends it unseen.
+      if (mode === "quick-solo-touch") {
+        assert.ok(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), "a touch screen");
+        const split = quick.locator(".persea-quick-shell__btn--split");
+        await second.locator(".persea-quick-shell__pane-label").click();
+        await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: "Move up" }).click();
+        await second.getByRole("button", { name: "Open composer" }).first().click();
+        const inComposer = label => second.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement))
+          .then(inside => assert.ok(inside, label + ": the focus is in the Composer"));
+        for (const [state, reply] of [["stop"], ["accept", { text: "reviewed line" }], ["retry", { status: 400, code: "audio_upload_incomplete" }]]) {
+          for (const back of [false, true]) {
+            if (reply) await respond(reply);
+            await start(second);
+            if (state === "accept") await field(second).fill("edited while recording");
+            if (reply) await click(second, "stop");
+            await action(second, state).waitFor();
+            await page.evaluate(() => document.activeElement.blur());
+            const label = `${state}, ${back ? "all shells again" : "alone"}`;
+            await second.locator(".persea-quick-shell__pane-label").click();
+            await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: "Only this shell" }).click();
+            assert.ok(await first.isHidden(), label);
+            if (back) {
+              await split.click();
+              await first.waitFor();
+            }
+            await inComposer(label);
+            await page.keyboard.press("Escape");
+            await settle();
+            assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), label + ": the drawer stays open");
+            if (reply) {
+              assert.ok(await action(second, state).isVisible(), label + ": it stays");
+              await click(second, "discard");
+              await field(second).fill("");
+            } else await clean();
+            await noDelivery();
+            if (!back) await split.click();
+            await first.waitFor();
+          }
+        }
+        return;
+      }
       const released = async label => {
         await clean();
         assert.ok(await page.evaluate(() => voice.locks.length > 0 && voice.locks.every(lock => lock.releases === 1)), label + ": the wake lock is released");
+      };
+      const arrange = async (host, choice) => {
+        await host.locator(".persea-quick-shell__pane-label").click();
+        await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: choice }).click();
       };
       for (const host of [first, second]) await host.getByRole("button", { name: "Open composer" }).first().click();
       for (const host of [first, second]) assert.ok(await field(host).isVisible(), "both Composers are open");
@@ -547,7 +593,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await active(second, "the later Mic");
       assert.deepEqual(await page.evaluate(() => [voice.peak, voice.focusedEditors]), [1, 0]);
       // Order and view changes leave the shell that records alone.
-      await quick.locator(".persea-quick-shell__swap").click();
+      await arrange(first, "Swap");
       assert.equal(await page.evaluate(() => voice.tracks), 1, "Swap");
       await quick.locator(".persea-quick-shell__btn--split").click();
       assert.ok(await first.isHidden());
@@ -628,6 +674,125 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await click(first, "discard");
       await quick.locator(".persea-quick-shell__btn--split").click();
       await page.waitForFunction(() => [...document.querySelectorAll(".persea-quick-shell__pane")].filter(el => el.getClientRects().length > 0).length === 2);
+
+      // Panes move around a recording. It goes on in the same Composer, which
+      // keeps the focus and its place in the pane on every frame.
+      await page.setViewportSize({ width: 1440, height: 1100 }); // Room for one above the other.
+      const middle = async locator => { const box = await locator.boundingBox(); return [box.x + box.width / 2, box.y + box.height / 2]; };
+      const drag = async (source, onto, rx, ry) => {
+        await page.mouse.move(...await middle(source));
+        await page.mouse.down();
+        const box = await onto.boundingBox();
+        await page.mouse.move(box.x + box.width * rx, box.y + box.height * ry, { steps: 6 });
+        assert.ok(await quick.locator(".persea-quick-shell__drop").isVisible(), "a zone is offered");
+        await page.mouse.up();
+      };
+      const label = host => host.locator(".persea-quick-shell__pane-label");
+      const places = () => Promise.all([first, second].map(async host => Object.values(await host.boundingBox()).map(Math.round).join()));
+      for (const [host, other] of [[first, second], [second, first]]) {
+        for (const [name, move] of [
+          ["its label, center", () => drag(label(host), other, 0.5, 0.5)],
+          ["the other label, center", () => drag(label(other), host, 0.5, 0.5)],
+          ["its tab, edge", async () => {
+            const above = (await host.boundingBox()).y < (await other.boundingBox()).y;
+            await drag(quick.locator(`[role="tab"][aria-controls="${await host.getAttribute("id")}"]`), other, 0.5, above ? 0.94 : 0.06);
+          }],
+          ["its menu", () => arrange(host, "Swap")],
+          ["the other menu", () => arrange(other, /^Move (up|down)/)],
+        ]) {
+          await start(host);
+          await field(host).focus();
+          const before = await places();
+          const recordings = await page.evaluate(() => voice.started);
+          await field(host).evaluate(area => {
+            const pane = area.closest(".persea-quick-shell__pane");
+            const place = () => {
+              const [inner, outer] = [area.getBoundingClientRect(), pane.getBoundingClientRect()];
+              // A wide pane centres its Composer.
+              return [(inner.left - outer.left) - (outer.right - inner.right), outer.bottom - inner.bottom, inner.height];
+            };
+            const base = place();
+            const moved = window.paneMoved = { max: 0, blurs: 0 };
+            area.addEventListener("blur", () => { moved.blurs += 1; }, { once: true });
+            const sample = () => {
+              moved.max = Math.max(moved.max, ...place().map((value, side) => Math.abs(value - base[side])));
+              moved.frame = requestAnimationFrame(sample);
+            };
+            sample();
+          });
+          await move();
+          await settle();
+          assert.notDeepEqual(await places(), before, name + ": the panes moved");
+          const now = await page.evaluate(() => { cancelAnimationFrame(paneMoved.frame); return [voice.tracks, voice.started, paneMoved.max]; });
+          assert.deepEqual(now, [1, recordings, 0], name + ": the recording goes on, 0 px shift");
+          if (!name.includes("tab")) assert.equal(await page.evaluate(() => paneMoved.blurs), 0, name + ": the focus stays");
+          await active(host, name + ": the recording shell is active");
+          assert.ok(await stopReachable(host), name);
+          await click(host, "cancel");
+          await released(name);
+        }
+      }
+
+      // One shell alone, in a layout of the operator's own: the recording, a
+      // review and a failure stay, and Escape and Ctrl+Enter reach nothing else.
+      const alone = async host => {
+        await arrange(host, "Only this shell");
+        assert.ok(await (host === first ? second : first).isHidden(), "alone");
+        assert.ok(await host.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement)), "alone: the focus stays in the Composer");
+      };
+      const all = async () => {
+        await quick.locator(".persea-quick-shell__btn--split").click();
+        for (const host of [first, second]) await host.waitFor();
+      };
+      for (const host of [first, second]) {
+        await start(host);
+        await alone(host);
+        assert.equal(await page.evaluate(() => voice.tracks), 1, "alone: the recording goes on");
+        assert.ok(await stopReachable(host));
+        await all();
+        assert.equal(await page.evaluate(() => voice.tracks), 1, "all again: the recording goes on");
+        await alone(host);
+        await page.keyboard.press("Control+Enter");
+        assert.equal(await page.evaluate(() => voice.tracks), 1, "Ctrl+Enter sends nothing and stops nothing");
+        await page.keyboard.press("Escape");
+        await released("alone, Escape");
+        assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "the drawer stays open");
+        await noDelivery();
+        await all();
+        for (const [reply, state] of [[{ text: "reviewed line" }, "accept"], [{ status: 400, code: "audio_upload_incomplete" }, "retry"]]) {
+          await respond(reply);
+          await start(host);
+          if (state === "accept") await field(host).fill("edited while recording");
+          await click(host, "stop");
+          await action(host, state).waitFor();
+          await arrange(host, "Swap");
+          await alone(host);
+          for (const key of ["Escape", "Control+Enter"]) await page.keyboard.press(key);
+          await settle();
+          assert.ok(await action(host, state).isVisible(), `alone: ${state} stays`);
+          assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "the drawer stays open");
+          await noDelivery();
+          await all();
+          assert.ok(await action(host, state).isVisible(), `all again: ${state} stays`);
+          await click(host, "discard");
+          await field(host).fill("");
+        }
+      }
+
+      // A shell dropped from the tabs becomes the active one, which ends the
+      // recording beside it.
+      await arrange(second, "Remove from view");
+      for (const [rx, ry] of [[0.5, 0.06], [0.5, 0.5]]) {
+        await start(first);
+        await drag(quick.locator(`[role="tab"][aria-controls="${await second.getAttribute("id")}"]`), first, rx, ry);
+        assert.equal(await quick.locator('.persea-quick-shell__tab[aria-selected="true"]').getAttribute("aria-controls"), await second.getAttribute("id"), "the dropped shell is active");
+        assert.equal(await first.isVisible(), ry < 0.5, "the center shows the dropped shell in its place");
+        await released("a hidden tab dropped");
+        assert.ok(await action(first, "stop").isHidden());
+        await noDelivery();
+        if (ry < 0.5) await arrange(second, "Remove from view");
+      }
+      await quick.locator(`[role="tab"][aria-controls="${await first.getAttribute("id")}"]`).click();
 
       await start(first);
       await quick.locator(".persea-quick-shell__btn--minimize").click();
@@ -2569,6 +2734,7 @@ async function main() {
       await scenario(browser, engine, speech, "guard");
       await scenario(browser, engine, speech, "workspace");
       await scenario(browser, engine, speech, "quick-split");
+      await scenario(browser, engine, speech, "quick-solo-touch");
       await scenario(browser, engine, { ...speech, remote: true }, "details");
       await scenario(browser, engine, speech, "resilience");
       await scenario(browser, engine, speech, "policy");

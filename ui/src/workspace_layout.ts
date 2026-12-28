@@ -23,6 +23,7 @@ import { DEFAULT_TERMINAL_FONT, terminalFontStack, type TerminalFontChoice } fro
 import { DEFAULT_TERMINAL_POSITION, type TerminalPosition } from "./terminal_position";
 import type { ResolvedTerminalFont } from "./terminal_font_preferences";
 import { resolveFittedPaneTypography } from "./terminal_fit";
+import { PANE_DRAG_THRESHOLD_PX, dockZoneAt, legalDockZoneAt } from "./dock_zones";
 import {
   palette256ToHex,
   quantizeRgbTo256Hex,
@@ -1060,9 +1061,6 @@ type PaneDragState = {
   zone?: DockZone;
 };
 
-const PANE_DRAG_THRESHOLD_PX = 6;
-const DOCK_EDGE_BAND = 0.25;
-
 // --- The view.
 
 export class WorkspaceLayoutView {
@@ -1249,26 +1247,9 @@ export class WorkspaceLayoutView {
     for (const [key, cell] of this.cells) {
       if (key === fromKey) continue;
       const rect = cell.element.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) continue;
-      const rx = (clientX - rect.left) / rect.width;
-      const ry = (clientY - rect.top) / rect.height;
-      let preferred: DockZone;
-      if (rx >= DOCK_EDGE_BAND && rx <= 1 - DOCK_EDGE_BAND && ry >= DOCK_EDGE_BAND && ry <= 1 - DOCK_EDGE_BAND) {
-        preferred = "center";
-      } else {
-        const distances: Array<Readonly<{ zone: DockZone; dist: number }>> = [
-          { zone: "left", dist: rx },
-          { zone: "right", dist: 1 - rx },
-          { zone: "top", dist: ry },
-          { zone: "bottom", dist: 1 - ry },
-        ];
-        distances.sort((a, b) => a.dist - b.dist);
-        preferred = distances[0]!.zone;
-      }
-      if (canMoveLeaf(this.current, fromKey, key, preferred)) return { key, zone: preferred };
-      if (preferred !== "center" && canMoveLeaf(this.current, fromKey, key, "center")) return { key, zone: "center" };
-      return undefined;
+      if (dockZoneAt(rect, clientX, clientY) === undefined) continue;
+      const zone = legalDockZoneAt(rect, clientX, clientY, (candidate) => canMoveLeaf(this.current, fromKey, key, candidate));
+      return zone && { key, zone };
     }
     return undefined;
   }

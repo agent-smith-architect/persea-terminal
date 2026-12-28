@@ -293,7 +293,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-chrome));
 }
 
-/* The other shell of a split: on screen, but not the active one. */
+/* The other shells of a split: on screen, but not the active one. */
 .persea-quick-shell__tab-item[data-visible]:not([data-active="true"]) {
   border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
 }
@@ -310,6 +310,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__tab-item[data-scrap-target="true"] {
   border-color: var(--qs-danger);
   box-shadow: 0 0 0 1px var(--qs-danger);
+}
+
+.persea-quick-shell__tab-item[data-drag-source] {
+  border-style: dashed;
+  border-color: var(--qs-ephem-accent);
 }
 
 /* As tall as the header buttons: the border of the item lies under the button. */
@@ -466,6 +471,14 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: var(--qs-border-strong);
 }
 
+/* One shell shows alone, and the button brings the others back. */
+.persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--split[data-solo] {
+  padding: 0 5px;
+  border-color: var(--qs-ephem-accent);
+  color: var(--qs-ephem-text);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Minimize keeps the amber of the drawer. Red stays with Scrap. */
 .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--minimize,
 .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--minimize:hover:not(:disabled) {
@@ -513,8 +526,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__btn:focus-visible,
 .persea-quick-shell__input:focus-visible,
 .persea-quick-shell__menu-item:focus-visible,
-.persea-quick-shell__other-btn:focus-visible,
-.persea-quick-shell__swap:focus-visible {
+.persea-quick-shell__other-btn:focus-visible {
   outline: 2px solid var(--qs-ring);
   outline-offset: 1px;
 }
@@ -579,6 +591,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__realm-menu {
   min-width: 196px;
   max-width: min(320px, calc(100vw - 16px));
+}
+
+.persea-quick-shell__pane-menu {
+  min-width: 172px;
+  max-width: min(280px, calc(100vw - 16px));
+  max-height: calc(100dvh - 12px);
+  overflow-y: auto;
+}
+
+.persea-quick-shell__pane-menu:popover-open {
+  gap: 0;
 }
 
 .persea-quick-shell__menu-divider {
@@ -958,6 +981,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__terminal-host {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -1027,28 +1051,21 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   margin-left: auto;
 }
 
-/* Split view. Both panes stay where they are in the DOM; order and flex place them.
- * Fold rules are guarded with :not([data-split]) instead of mutating container-name,
- * which WebKit can fail to invalidate on an already-matched container query. */
-.persea-quick-shell[data-split] .persea-quick-shell__terminal-host {
-  position: relative;
+/* Split view. The panes stay where they are in the DOM, and each one has a box
+ * (quick_shell_layout.ts). Fold rules are guarded with :not([data-split]) instead of
+ * mutating container-name, which WebKit can fail to invalidate on an
+ * already-matched container query. */
+.persea-quick-shell[data-split] .persea-quick-shell__pane,
+.persea-quick-shell__divider,
+.persea-quick-shell__drop {
+  position: absolute;
+  left: var(--qs-left);
+  top: var(--qs-top);
+  width: var(--qs-width);
+  height: var(--qs-height);
 }
 
-.persea-quick-shell[data-split="row"] .persea-quick-shell__terminal-host {
-  flex-direction: row;
-}
-
-.persea-quick-shell[data-split] .persea-quick-shell__pane {
-  position: relative;
-  flex: var(--qs-split, 50) 1 0px;
-}
-
-.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot="1"] {
-  order: 2;
-  flex-grow: calc(100 - var(--qs-split, 50));
-}
-
-/* Overlays, so that changing the active slot moves nothing. */
+/* Overlays, so that changing the active pane moves nothing. */
 .persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot-active]::after {
   content: "";
   position: absolute;
@@ -1058,42 +1075,75 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   box-shadow: inset 0 0 0 2px var(--qs-ephem-accent);
 }
 
-/* The slot's name leads its toolbar, where it gives way to the controls. A paused
+/* The pane's name leads its toolbar, where it gives way to the controls. A paused
  * shell has no toolbar, so its panel shows the name in the same corner. */
-.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
-  content: var(--qs-slot-label);
+.persea-quick-shell:not([data-split]) .persea-quick-shell__pane button.persea-quick-shell__pane-label {
+  display: none;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex: 0 1 auto;
+  min-width: 40px;
+  height: var(--pc-h);
+  min-height: var(--pc-h);
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: var(--pc-r);
+  background: transparent;
+  color: var(--qs-muted);
+  font: var(--pc-font);
+  white-space: nowrap;
+  cursor: grab;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot-active] button.persea-quick-shell__pane-label {
+  color: var(--qs-ephem-text);
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label[aria-expanded="true"] {
+  border-color: var(--qs-accent);
+  background: color-mix(in srgb, var(--qs-accent) 18%, var(--qs-surface));
+  color: var(--qs-fg);
+}
+
+.persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label:hover {
+    border-color: var(--qs-border-strong);
+    background: var(--qs-surface);
+    color: var(--qs-fg);
+  }
+}
+
+.persea-quick-shell__pane-label-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  pointer-events: none;
-  color: var(--qs-muted);
-  font: var(--pc-font);
-  line-height: var(--pc-h);
-}
-
-.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot-active] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
-  color: var(--qs-ephem-text);
 }
 
 .persea-quick-shell[data-split] .persea-quick-shell__pane-state {
   position: relative;
 }
 
-.persea-quick-shell[data-split] .persea-quick-shell__pane-state::before {
+.persea-quick-shell[data-split] .persea-quick-shell__pane .persea-quick-shell__pane-state > button.persea-quick-shell__pane-label {
   position: absolute;
   top: 2px;
   left: 6px;
   max-width: calc(100% - 12px);
 }
 
-/* Room for the Swap button, which leads the second slot. */
-.persea-quick-shell[data-split] .persea-quick-shell__pane[data-slot="1"] :is(.persea-unified-toolbar, .persea-quick-shell__pane-state)::before {
-  margin-inline-start: calc(var(--pc-h) + 4px);
-}
-
-/* A narrow slot leaves out Select, like the folded toolbar, to keep its name. */
+/* A narrow pane leaves out Select, like the folded toolbar, to keep its name. */
 @media (pointer: fine), (pointer: none) {
   @container (max-width: 420px) {
     .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
@@ -1103,22 +1153,14 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__divider {
-  position: relative;
-  order: 1;
-  flex: 0 0 8px;
   background: var(--qs-chrome);
   cursor: row-resize;
   touch-action: none;
   user-select: none;
 }
 
-.persea-quick-shell[data-split="row"] .persea-quick-shell__divider {
+.persea-quick-shell__divider[aria-orientation="vertical"] {
   cursor: col-resize;
-}
-
-.persea-quick-shell__divider[hidden],
-.persea-quick-shell__swap[hidden] {
-  display: none;
 }
 
 .persea-quick-shell__divider::before {
@@ -1128,7 +1170,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: var(--qs-line);
 }
 
-.persea-quick-shell[data-split="row"] .persea-quick-shell__divider::before {
+.persea-quick-shell__divider[aria-orientation="vertical"]::before {
   inset: 0 3px;
 }
 
@@ -1143,41 +1185,69 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   outline-offset: -2px;
 }
 
-/* Beside the divider, in the empty start of the second slot's toolbar. */
-.persea-quick-shell__swap {
+/* Where a dragged shell can go. Bars mark the edges that have room for it, and the
+ * filled part is what it gets on release. */
+.persea-quick-shell__drop {
+  z-index: 17;
+  pointer-events: none;
+}
+
+.persea-quick-shell__drop[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__drop-guide {
+  display: none;
   position: absolute;
-  z-index: 13;
-  top: calc((100% - 8px) * var(--qs-split, 50) / 100 + 10px);
-  left: 6px;
+  border-radius: 3px;
+  background: var(--qs-line);
+  box-shadow: 0 0 0 1px var(--qs-chrome);
+}
+
+.persea-quick-shell__drop[data-legal~="left"] [data-dock-zone="left"] { display: block; inset: 25% auto 25% 5px; width: 5px; }
+.persea-quick-shell__drop[data-legal~="right"] [data-dock-zone="right"] { display: block; inset: 25% 5px 25% auto; width: 5px; }
+.persea-quick-shell__drop[data-legal~="top"] [data-dock-zone="top"] { display: block; inset: 5px 25% auto; height: 5px; }
+.persea-quick-shell__drop[data-legal~="bottom"] [data-dock-zone="bottom"] { display: block; inset: auto 25% 5px; height: 5px; }
+.persea-quick-shell__drop[data-legal~="center"] [data-dock-zone="center"] { display: block; inset: calc(50% - 10px); width: 20px; height: 20px; }
+
+.persea-quick-shell__drop-preview {
+  position: absolute;
   box-sizing: border-box;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
-  width: var(--pc-h);
-  height: var(--pc-h);
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--pc-r);
-  background: transparent;
-  color: var(--qs-muted);
-  cursor: pointer;
-  touch-action: manipulation;
+  overflow: hidden;
+  border: 2px solid var(--qs-ephem-accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, color-mix(in srgb, var(--qs-ephem-accent) 26%, var(--qs-chrome)) 84%, transparent);
 }
 
-.persea-quick-shell[data-split="row"] .persea-quick-shell__swap {
-  top: 2px;
-  left: calc((100% - 8px) * var(--qs-split, 50) / 100 + 14px);
-}
+.persea-quick-shell__drop[data-zone="left"] .persea-quick-shell__drop-preview { inset: 3px 50% 3px 3px; }
+.persea-quick-shell__drop[data-zone="right"] .persea-quick-shell__drop-preview { inset: 3px 3px 3px 50%; }
+.persea-quick-shell__drop[data-zone="top"] .persea-quick-shell__drop-preview { inset: 3px 3px 50%; }
+.persea-quick-shell__drop[data-zone="bottom"] .persea-quick-shell__drop-preview { inset: 50% 3px 3px; }
+.persea-quick-shell__drop[data-zone="center"] .persea-quick-shell__drop-preview { inset: 3px; }
 
-/* The arrows point the way the shells move. */
-.persea-quick-shell[data-split="column"] .persea-quick-shell__swap svg {
-  transform: rotate(90deg);
-}
-
-.persea-quick-shell__swap:hover {
-  border-color: var(--qs-border-strong);
-  background: var(--qs-surface);
+.persea-quick-shell__drop-label {
+  max-width: calc(100% - 12px);
+  padding: 5px 8px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--qs-chrome);
   color: var(--qs-fg);
+  font: var(--pc-font);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persea-quick-shell[data-pane-drag] {
+  cursor: grabbing;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.persea-quick-shell[data-pane-drag] * {
+  cursor: grabbing;
 }
 
 .persea-quick-shell__empty,
@@ -1192,6 +1262,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   text-align: center;
   color: var(--qs-muted);
   font-size: 0.85rem;
+}
+
+.persea-quick-shell__pane-state:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: -2px;
 }
 
 .persea-quick-shell__empty p,
@@ -1269,7 +1344,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 /* Below 380px the tabs need the room: the mark shrinks to its dot, and Split goes
  * unless it is on. */
 @container qs-surface (max-width: 379px) {
-  .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--split[aria-pressed="false"] {
+  .persea-quick-shell .persea-quick-shell__header .persea-quick-shell__btn--split[aria-pressed="false"]:not([data-solo]) {
     display: none;
   }
   .persea-quick-shell__mark {
