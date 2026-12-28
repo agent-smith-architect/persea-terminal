@@ -1018,9 +1018,9 @@ export class UnifiedPaneController {
     return this.disposed ? undefined : (this.currentSource ?? undefined);
   }
 
-  showNoticeToast(message: string): void {
+  showNoticeToast(message: string, long = false): void {
     if (this.disposed) return;
-    this.page.showNoticeToast(message);
+    this.page.showNoticeToast(message, long);
   }
 
   closeHeaderMenus(): void {

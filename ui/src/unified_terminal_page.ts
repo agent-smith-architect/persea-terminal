@@ -161,9 +161,9 @@ export function unifiedGeometryAvailability(input: UnifiedGeometryAvailabilityIn
 export type { CommitFocusContext } from "./unified_focus_claim";
 
 // How long the transient toast stays up.
-const TOAST_MS = 3_000;
+export const TOAST_MS = 3_000;
 // Two sentences, one of them an instruction.
-const LONG_TOAST_MS = 6_000;
+export const LONG_TOAST_MS = 6_000;
 // How often a pending Resume typing press asks the broker again.
 const TYPING_RESUME_RETRY_MS = 500;
 const UNIFIED_EXPLAINERS: ReadonlyArray<Readonly<{ topic: UnifiedExplainerTopic; title: string; detail: string }>> = Object.freeze([
@@ -9474,8 +9474,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return Object.freeze({ columns: this.committedColumns, rows: this.committedRows, committed: this.committed });
   }
 
-  showNoticeToast(message: string): void {
-    this.showToast(message);
+  showNoticeToast(message: string, long = false): void {
+    this.showToast(message, long ? LONG_TOAST_MS : TOAST_MS);
   }
 
   /** Closes this terminal's menus because a drawer is about to cover them. */

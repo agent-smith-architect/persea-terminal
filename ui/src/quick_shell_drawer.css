@@ -786,7 +786,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 .persea-quick-shell__overlay-bars {
   position: absolute;
-  inset: 0 0 auto 0;
+  inset: 0;
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -815,18 +815,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border-bottom-color: color-mix(in srgb, var(--qs-danger) 50%, var(--qs-border));
 }
 
-.persea-quick-shell__bar-chip {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--qs-ephem-accent) 60%, transparent);
-  background: color-mix(in srgb, var(--qs-ephem-accent) 14%, transparent);
-  color: var(--qs-ephem-text);
-  font-size: 0.72rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
 .persea-quick-shell__bar-msg {
   color: var(--qs-fg);
   margin-right: auto;
@@ -853,6 +841,120 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   color: var(--qs-fg);
   font: inherit;
   font-size: 0.78rem;
+}
+
+/* Keep: the fields scroll when the drawer is short, the buttons always show. */
+.persea-quick-shell__keep {
+  flex-flow: column;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.persea-quick-shell__keep-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  /* Room for the focus rings, which the scroller would cut. */
+  margin: -3px;
+  padding: 3px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* WebKit only brings the text of a focused field into view, not its edges. */
+  scroll-padding-block: 10px;
+}
+
+.persea-quick-shell__keep-title {
+  display: block;
+  margin-bottom: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--qs-ephem-text);
+  font-weight: 600;
+}
+
+.persea-quick-shell__keep-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 16px;
+}
+
+.persea-quick-shell__keep-row {
+  display: grid;
+  grid-template-columns: 5.4rem minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.persea-quick-shell__keep-row[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__keep .persea-quick-shell__input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  /* The edge is all that shows where the field is: at least 3:1 in every theme. */
+  border-color: var(--qs-line);
+}
+
+.persea-quick-shell__keep .persea-quick-shell__input[aria-invalid="true"] {
+  border-color: var(--qs-danger);
+}
+
+.persea-quick-shell__keep :is(option, optgroup) {
+  background: var(--qs-bg);
+  color: var(--qs-fg);
+}
+
+.persea-quick-shell__keep option:disabled {
+  color: var(--qs-muted);
+}
+
+.persea-quick-shell__keep-details {
+  margin-top: 6px;
+}
+
+.persea-quick-shell__keep-details > summary {
+  width: fit-content;
+  padding: 2px 4px 2px 0;
+  border-radius: 4px;
+  color: var(--qs-muted);
+  cursor: pointer;
+}
+
+.persea-quick-shell__keep-details[open] > summary {
+  margin-bottom: 4px;
+}
+
+.persea-quick-shell__keep-details > summary:focus-visible {
+  outline: 2px solid var(--qs-ring);
+  outline-offset: 1px;
+}
+
+.persea-quick-shell__keep-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.persea-quick-shell__keep-foot > .persea-quick-shell__bar-err {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@container qs-surface (min-width: 560px) {
+  .persea-quick-shell__keep-grid {
+    grid-template-columns: minmax(0, 21rem) minmax(0, 24rem);
+  }
+  .persea-quick-shell__keep-details .persea-quick-shell__keep-row:last-child {
+    grid-column: 1 / -1;
+  }
+  .persea-quick-shell__keep-foot {
+    max-width: calc(45rem + 16px);
+  }
 }
 
 .persea-quick-shell__terminal-host {
@@ -1207,6 +1309,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   .persea-quick-shell__input {
     font-size: 16px;
   }
+  .persea-quick-shell__keep-details > summary {
+    padding-block: 10px;
+  }
   .persea-quick-shell__menu-item {
     min-block-size: 44px;
   }
@@ -1344,9 +1449,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__input {
-  flex: 1 1 130px;
-  min-width: 110px;
-  max-width: none;
   font-size: 16px;
 }
 

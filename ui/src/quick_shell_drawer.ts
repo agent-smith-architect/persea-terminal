@@ -82,6 +82,7 @@ import {
 } from "./terminal_font_preferences";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
+import { fetchAgentSessionDetail } from "./agent_registry_client";
 import { resolveDraftScope } from "./dashboard";
 import {
   adoptEphemeralShell,
@@ -118,6 +119,20 @@ import {
   subscribeAgentPreferences,
   type AgentPreferences,
 } from "./agent_preferences";
+import {
+  SUGGESTED_NAME_MAX,
+  freeSessionName,
+  isKeepSettled,
+  keepAgentBase,
+  keepPromotionMessage,
+  promoteOrRecover,
+  type KeepAgentEdit,
+  type KeepContext,
+  type KeepDestination,
+  type KeepValues,
+} from "./quick_shell_keep";
+import { QuickShellKeepForm } from "./quick_shell_keep_form";
+import { LONG_TOAST_MS, TOAST_MS } from "./unified_terminal_page";
 import { fetchInventory, UnifiedPaneController, type InventorySnapshot } from "./unified_pane_controller";
 import { chevronDownIcon, closeIcon, minimizeIcon, plusIcon, spawnIcon, splitBelowIcon, splitRightIcon, swapIcon } from "./workspace_icons";
 
@@ -160,7 +175,10 @@ export type QuickShellPromotedEvent = Readonly<{
   name: string;
   sessionId: string;
   draftScope: string;
-  split: boolean;
+  /** What the Keep form asked for besides the session. The host does it. */
+  destination: KeepDestination;
+  alias?: string;
+  agent?: KeepAgentEdit;
   sourceWorkspaceScope?: string;
   sourceWorkspaceLabel?: string;
   sourceTargetPaneKey?: string;
@@ -204,10 +222,13 @@ export type QuickShellDrawerOptions = Readonly<{
   parkedIdleMs?: number;
   resolveWorkspaceScopeLabel?: (scope: string) => string | undefined;
   getPromotionContext?: () => QuickShellPromotionContext | undefined;
-  getPromotedFontContext?: (split: boolean) => string | undefined;
+  /** Where a kept shell can go. Without it, Keep only makes a permanent session. */
+  getKeepContext?: () => KeepContext;
+  /** Reads the saved workspaces again, for the Keep form that has just opened. */
+  refreshKeepContext?: () => Promise<void>;
+  getPromotedFontContext?: (destination: KeepDestination) => string | undefined;
   topAnchor?: () => HTMLElement | null;
   getSourceContext?: () => QuickShellSourceContext | undefined;
-  canSplitPromoted?: () => boolean;
   onTargetsDiscovered?: (targets: readonly EphemeralTarget[]) => void;
   onStateChange?: (state: QuickShellStateChange) => void;
   onPresentationChange?: (open: boolean) => void;
@@ -222,7 +243,7 @@ export type QuickShellDrawerOptions = Readonly<{
   onShellsChanged?: () => void;
   onOpenLineage?: (handle: string) => void;
   onOpenAgentSettings?: () => void;
-  onToast?: (message: string) => void;
+  onToast?: (message: string, long?: boolean) => void;
   beginFileActivation?: () => number;
   onOpenFile?: (target: FileLinkTarget, anchor?: FileOpenAnchor) => boolean;
   onBrowseFiles?: (realm: string, startPath?: string) => boolean;
@@ -464,7 +485,7 @@ export function formatQuickShellTabLabel(
 }
 
 function sanitizeSuggestedSessionName(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/-+$/, "").slice(0, 32);
+  return raw.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/-+$/, "").slice(0, SUGGESTED_NAME_MAX);
 }
 
 export function stagedPastAgentToast(coarsePointer: boolean): string {
@@ -477,17 +498,17 @@ export function suggestSessionName(
   shell: EphemeralShellSummary | undefined,
   visibleAgent: SessionAgentOccupant | null = shell?.agent ?? null,
 ): string {
-  if (!shell) return "session-name";
+  if (!shell) return "shell";
   const agentHint = visibleAgent?.alias?.trim() || visibleAgent?.title?.trim() || "";
   if (agentHint) {
     const sanitizedAgent = sanitizeSuggestedSessionName(agentHint);
     if (sanitizedAgent) return sanitizedAgent;
   }
-  if (!shell.panePath) return "session-name";
+  if (!shell.panePath) return "shell";
   const cleaned = shell.panePath.replace(/\/+$/, "");
   const tail = cleaned.split("/").filter(Boolean).pop() ?? "";
   const sanitized = sanitizeSuggestedSessionName(tail);
-  return sanitized || "session-name";
+  return sanitized || "shell";
 }
 
 function describeBlockedUnifiedState(state: string): string {
@@ -534,7 +555,7 @@ function compareEntries(a: QuickShellEntry, b: QuickShellEntry): number {
  * Lifecycle discipline:
  * - Persistent by default: quick shells survive reloads, browser restarts, and
  *   device switches until explicitly scrapped (`×`), exited (`exit`/`Ctrl-D`),
- *   or promoted (`Keep` / `Keep & Split`).
+ *   or promoted (`Keep`).
  * - Server-truthful lazy discovery: background discovery queries metadata
  *   without minting control handles or opening WebSockets, avoiding cross-tab
  *   or cross-device lease stealing.
@@ -569,13 +590,7 @@ export class QuickShellDrawer {
   private readonly paneToolsSlot: HTMLSpanElement;
   private readonly minimizeBtn: HTMLButtonElement;
   private readonly srStatusEl: HTMLElement;
-  private readonly keepBar: HTMLFormElement;
-  private readonly keepChipEl: HTMLElement;
-  private readonly keepLabel: HTMLLabelElement;
-  private readonly keepInput: HTMLInputElement;
-  private readonly keepSubmitBtn: HTMLButtonElement;
-  private readonly keepSplitBtn: HTMLButtonElement;
-  private readonly keepErrorEl: HTMLElement;
+  private readonly keepForm: QuickShellKeepForm;
   private readonly scrapConfirmBar: HTMLElement;
   private readonly scrapConfirmMsg: HTMLElement;
   private readonly scrapConfirmBtn: HTMLButtonElement;
@@ -637,7 +652,9 @@ export class QuickShellDrawer {
   private readonly scrappedTombstones = new Map<string, number>();
   private scrapping = false;
   private promoting = false;
-  private keepOpen = false;
+  /** Shells that Keep was sent for without learning yet whether they were kept. */
+  private readonly unsettledKeeps = new Set<string>();
+  private keepAbort?: AbortController;
   private scrapConfirmOpen = false;
   private realmMenuOpen = false;
   private layoutMenuOpen = false;
@@ -985,52 +1002,15 @@ export class QuickShellDrawer {
     const overlayBars = doc.createElement("div");
     overlayBars.className = "persea-quick-shell__overlay-bars";
 
-    const keepBar = doc.createElement("form");
-    keepBar.className = "persea-quick-shell__bar";
-    keepBar.hidden = true;
-    const keepInputId = `persea-qs-keep-${Math.random().toString(36).slice(2, 8)}`;
-    keepBar.id = `${keepInputId}-bar`;
-    keepBtn.setAttribute("aria-controls", keepBar.id);
-    const keepChipEl = doc.createElement("span");
-    keepChipEl.className = "persea-quick-shell__bar-chip";
-    const keepLabel = doc.createElement("label");
-    keepLabel.className = "persea-quick-shell__label";
-    keepLabel.htmlFor = keepInputId;
-    keepLabel.textContent = "Keep as session";
-    const keepInput = doc.createElement("input");
-    keepInput.id = keepInputId;
-    keepInput.type = "text";
-    keepInput.className = "persea-quick-shell__input";
-    keepInput.placeholder = "session-name";
-    keepInput.maxLength = 64;
-    keepInput.required = true;
-    keepInput.autocomplete = "off";
-    const keepSubmitBtn = doc.createElement("button");
-    keepSubmitBtn.type = "submit";
-    keepSubmitBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--primary";
-    keepSubmitBtn.textContent = "Keep";
-    const keepSplitBtn = doc.createElement("button");
-    keepSplitBtn.type = "button";
-    keepSplitBtn.className = "persea-quick-shell__btn";
-    keepSplitBtn.textContent = "Keep & Split";
-    keepSplitBtn.addEventListener("click", () => { void this.submitKeep(true); });
-    const keepCancelBtn = doc.createElement("button");
-    keepCancelBtn.type = "button";
-    keepCancelBtn.className = "persea-quick-shell__btn";
-    keepCancelBtn.textContent = "Cancel";
-    keepCancelBtn.addEventListener("click", () => {
-      this.closeKeepBar();
-      if (!this.isCoarsePointer()) this.focusTerminal();
+    const keepForm = new QuickShellKeepForm(doc, {
+      context: () => this.options.getKeepContext?.() ?? { workspaces: [] },
+      onSubmit: (values, destination) => { void this.submitKeep(values, destination); },
+      onCancel: () => {
+        this.closeKeepBar();
+        if (!this.isCoarsePointer()) this.focusTerminal();
+      },
     });
-    const keepErrorEl = doc.createElement("span");
-    keepErrorEl.className = "persea-quick-shell__bar-err";
-    keepErrorEl.id = `${keepInputId}-err`;
-    keepErrorEl.setAttribute("role", "alert");
-    keepBar.append(keepChipEl, keepLabel, keepInput, keepSubmitBtn, keepSplitBtn, keepCancelBtn, keepErrorEl);
-    keepBar.addEventListener("submit", (event) => {
-      event.preventDefault();
-      void this.submitKeep(false);
-    });
+    keepBtn.setAttribute("aria-controls", keepForm.element.id);
 
     const scrapConfirmBar = doc.createElement("div");
     scrapConfirmBar.className = "persea-quick-shell__bar persea-quick-shell__bar--warn";
@@ -1061,7 +1041,7 @@ export class QuickShellDrawer {
     });
     scrapConfirmBar.append(scrapConfirmMsg, scrapConfirmBtn, scrapCancelBtn);
 
-    overlayBars.append(keepBar, scrapConfirmBar);
+    overlayBars.append(keepForm.element, scrapConfirmBar);
 
     // Body
     const bodyEl = doc.createElement("div");
@@ -1121,13 +1101,7 @@ export class QuickShellDrawer {
     this.paneToolsSlot = paneToolsSlot;
     this.minimizeBtn = minimizeBtn;
     this.srStatusEl = srStatusEl;
-    this.keepBar = keepBar;
-    this.keepChipEl = keepChipEl;
-    this.keepLabel = keepLabel;
-    this.keepInput = keepInput;
-    this.keepSubmitBtn = keepSubmitBtn;
-    this.keepSplitBtn = keepSplitBtn;
-    this.keepErrorEl = keepErrorEl;
+    this.keepForm = keepForm;
     this.scrapConfirmBar = scrapConfirmBar;
     this.scrapConfirmMsg = scrapConfirmMsg;
     this.scrapConfirmBtn = scrapConfirmBtn;
@@ -1145,6 +1119,7 @@ export class QuickShellDrawer {
     // - Never intercept Escape when focus is inside xterm (vim/shell/fzf need Escape).
     // - Escape inside popovers closes only that popover and returns focus to its trigger.
     // - Escape inside overlay Keep or Scrap-confirm bars cancels that bar and refocuses xterm.
+    //   While Keep's list of destinations is open, or text is being composed, Escape is theirs.
     // - Escape on other drawer chrome minimizes/closes the drawer cleanly.
     const onAsideKeyDown = (event: KeyboardEvent) => {
       if (!this.openState) return;
@@ -1166,9 +1141,10 @@ export class QuickShellDrawer {
           this.closeLayoutMenu(true);
           return;
         }
-        if (this.keepOpen && keepBar.contains(active)) {
-          event.preventDefault();
+        if (this.keepOpen && keepForm.element.contains(active)) {
           event.stopPropagation();
+          if (event.isComposing || event.keyCode === 229 || keepForm.choosing()) return;
+          event.preventDefault();
           this.closeKeepBar();
           if (!this.isCoarsePointer()) this.focusTerminal();
           return;
@@ -1598,7 +1574,7 @@ export class QuickShellDrawer {
     return minPositive;
   }
 
-  private showDrawerToast(message: string): void {
+  private showDrawerToast(message: string, long = false): void {
     if (this.toastTimer !== undefined) {
       clearTimeout(this.toastTimer);
       this.toastTimer = undefined;
@@ -1611,17 +1587,17 @@ export class QuickShellDrawer {
         this.toastEl.hidden = true;
         this.toastEl.textContent = "";
       }
-    }, 3500);
+    }, long ? LONG_TOAST_MS : TOAST_MS);
   }
 
-  showNoticeToast(message: string): boolean {
+  showNoticeToast(message: string, long = false): boolean {
     if (this.disposed || !this.openState) return false;
     const active = this.activeEntry();
     if (active?.instance && !active.instance.controller.state().disposed) {
-      active.instance.controller.showNoticeToast(message);
+      active.instance.controller.showNoticeToast(message, long);
       return true;
     }
-    this.showDrawerToast(message);
+    this.showDrawerToast(message, long);
     return true;
   }
 
@@ -2808,8 +2784,8 @@ export class QuickShellDrawer {
           this.parkedByScope.set(fresh.workspaceScope, dest);
         } else {
           const srvStatus = ephemeralServerStatus(result, entry.targetRealm, entry.targetServer);
-          if (opts.fromCache || srvStatus === "error") {
-            if (!opts.fromCache) hasFault = true;
+          if (opts.fromCache || srvStatus === "error" || this.keepUnsettled(entry.id)) {
+            if (!opts.fromCache && srvStatus === "error") hasFault = true;
             surviving.push(entry);
           } else {
             entry.instance?.controller.dispose("client_disconnect");
@@ -2884,6 +2860,8 @@ export class QuickShellDrawer {
             entry.state = "unreachable";
           }
           nextEntries.push(entry);
+        } else if (this.keepUnsettled(entry.id)) {
+          nextEntries.push(entry);
         } else {
           // Server proved this shell is no longer in the ephemeral set
           // (or ephemeral_enabled was turned off and the session surfaced on Dashboard).
@@ -2929,7 +2907,7 @@ export class QuickShellDrawer {
     }
 
     if (!hasFault && !opts.fromCache) {
-      pruneQuickShellFontOverrides(new Set(allLiveByScope.keys()), safeLocalStorage(this.win) ?? null);
+      pruneQuickShellFontOverrides(new Set([...allLiveByScope.keys(), ...this.unsettledKeeps]), safeLocalStorage(this.win) ?? null);
     }
 
     nextEntries.sort(compareEntries);
@@ -3376,6 +3354,7 @@ export class QuickShellDrawer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.keepAbort?.abort();
     this.pendingInitialFocus = false;
     this.clearDiscoveryRetry();
     if (this.discoveryDebounceTimer !== undefined) {
@@ -4273,7 +4252,7 @@ export class QuickShellDrawer {
     const wasOpen = this.openState;
     this.mutationSeq += 1;
     this.recordTombstone(draftScope);
-    // Quietly detach local quick-shell controller so Keep & Split in another tab
+    // Quietly detach local quick-shell controller so Keep in another tab
     // does not trigger a spurious "Control moved elsewhere" or "Quick shell ended".
     this.removeEntry(draftScope, false);
     if (name && wasOpen) {
@@ -4332,6 +4311,15 @@ export class QuickShellDrawer {
     this.options.onToast?.(message);
   }
 
+  /** A shell that is being kept has left the list before Keep knows, and Keep still needs its tab and its font. */
+  private keepUnsettled(id: string): boolean {
+    return this.unsettledKeeps.has(id) && (this.promoting || this.keepForm.openFor === id);
+  }
+
+  private get keepOpen(): boolean {
+    return this.keepForm.openFor !== undefined;
+  }
+
   private toggleKeepBar(): void {
     const active = this.activeEntry();
     if (!active || active.provisional || !active.summary || this.busyAction) return;
@@ -4341,146 +4329,126 @@ export class QuickShellDrawer {
       return;
     }
     this.closeScrapConfirmBar();
-    this.keepOpen = true;
-    const idx = this.entryNumber(active.id);
-    const visAgent = this.visibleAgentFor(active.summary);
-    const shortLabel = formatQuickShellTabLabel(active.summary, this.showRealmInLabels(), visAgent);
-    this.keepChipEl.textContent = `${idx} \u00b7 ${shortLabel}`;
-    this.keepLabel.textContent = `Keep shell #${idx} as session`;
-    this.keepInput.placeholder = suggestSessionName(active.summary, visAgent);
-    this.keepBar.hidden = false;
-    this.keepErrorEl.textContent = "";
-    this.keepInput.removeAttribute("aria-invalid");
-    this.keepInput.removeAttribute("aria-describedby");
-    this.keepSplitBtn.hidden = !(this.options.canSplitPromoted?.() === true);
+    const shell = active.summary;
+    const agent = this.visibleAgentFor(shell);
+    const label = formatQuickShellTabLabel(shell, this.showRealmInLabels(), agent);
+    const { isNameTaken } = this.options.getKeepContext?.() ?? {};
+    const name = freeSessionName(
+      suggestSessionName(shell, agent),
+      (candidate) => isNameTaken?.(shell.realm, shell.server, candidate) === true,
+    );
+    this.keepForm.open(active.id, `Keep ${this.entryNumber(active.id)} \u00b7 ${label}`, name);
     this.keepBtn.setAttribute("aria-expanded", "true");
-    this.keepInput.focus();
-    this.keepInput.select();
+    const abort = new AbortController();
+    this.keepAbort = abort;
+    void this.options.refreshKeepContext?.().catch(() => { /* The list that is there still holds. */ }).then(() => {
+      if (!abort.signal.aborted) this.keepForm.refresh();
+    });
+    if (agent?.handle) void this.loadKeepAgent(agent.handle, abort.signal);
+  }
+
+  /** Offers the agent's name and note only with their current text, so Keep cannot write over one unseen. */
+  private async loadKeepAgent(handle: string, signal: AbortSignal): Promise<void> {
+    try {
+      const record = await fetchAgentSessionDetail(handle, this.fetcher, signal);
+      if (record && !signal.aborted && !this.promoting) this.keepForm.showAgent(keepAgentBase(record));
+    } catch { /* The fields stay hidden. */ }
   }
 
   private closeKeepBar(): void {
-    this.keepOpen = false;
-    this.keepBar.hidden = true;
-    this.keepErrorEl.textContent = "";
-    this.keepInput.value = "";
-    this.keepInput.removeAttribute("aria-invalid");
-    this.keepInput.removeAttribute("aria-describedby");
+    const shell = this.keepForm.openFor;
+    if (shell !== undefined && this.unsettledKeeps.has(shell)) this.scheduleDiscoveryRefresh(150);
+    this.keepAbort?.abort();
+    this.keepAbort = undefined;
+    this.keepForm.close();
     this.keepBtn.setAttribute("aria-expanded", "false");
   }
 
-  private async submitKeep(split: boolean): Promise<void> {
-    const active = this.activeEntry();
+  private async submitKeep(values: KeepValues, destination: KeepDestination): Promise<void> {
+    const active = this.entries.find((entry) => entry.id === this.keepForm.openFor);
     if (this.disposed || this.promoting || this.scrapping || !active || active.provisional || !active.summary) return;
-    const name = this.keepInput.value.trim();
-    if (!name || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
-      this.keepErrorEl.textContent = ephemeralErrorMessage("invalid_name", "promote");
-      this.keepInput.setAttribute("aria-invalid", "true");
-      this.keepInput.setAttribute("aria-describedby", this.keepErrorEl.id);
-      this.keepInput.focus();
-      return;
-    }
     const shell = active.summary;
     const originScope = this.workspaceScope;
     const originContext = this.options.getPromotionContext?.();
     const originLabel = originContext?.workspaceLabel ?? (originScope ? this.describeWorkspaceScope(originScope) : undefined);
-    const originFontContext = this.options.getPromotedFontContext?.(split);
+    const originFontContext = this.options.getPromotedFontContext?.(destination);
     this.mutationSeq += 1;
     this.promoting = true;
+    const retry = this.unsettledKeeps.has(active.id);
+    this.unsettledKeeps.add(active.id);
     this.beginAction();
-    this.keepErrorEl.textContent = "";
-    this.keepInput.disabled = true;
-    this.keepSubmitBtn.disabled = true;
-    this.keepSplitBtn.disabled = true;
+    this.keepForm.setBusy(true);
     this.announce("Promoting quick shell");
     this.syncControls();
     this.emitState();
+    const promotion = await promoteOrRecover(
+      shell,
+      () => promoteEphemeralShell({ realm: shell.realm, server: shell.server, authority: shell.authority, name: values.name }, this.fetcher),
+      () => fetchInventory(new AbortController().signal),
+      retry,
+    );
+    if (isKeepSettled(promotion)) this.unsettledKeeps.delete(active.id);
+    this.promoting = false;
+    this.endAction();
+    if (this.disposed) return;
+    this.keepForm.setBusy(false);
+    const scopeUnchanged = this.workspaceScope === originScope;
     try {
-      const outcome = await promoteEphemeralShell({
-        realm: shell.realm,
-        server: shell.server,
-        authority: shell.authority,
-        name,
-      }, this.fetcher);
-      if (this.disposed) return;
-      const scopeUnchanged = this.workspaceScope === originScope;
-      if (outcome.kind === "error") {
-        if (outcome.code === "not_ephemeral" || outcome.code === "session_gone") {
+      if (!promotion.ok) {
+        // A shell that did end in the meantime was held back from the last list.
+        this.scheduleDiscoveryRefresh(150);
+        const message = keepPromotionMessage(promotion.code);
+        if (promotion.code === "not_ephemeral" || promotion.code === "session_gone") {
           this.mutationSeq += 1;
           this.recordTombstone(active.id);
-          if (scopeUnchanged) {
-            this.removeEntry(active.id, true);
-          } else {
-            this.removeParkedOrOtherEntry(active.id);
-          }
+          if (scopeUnchanged) this.removeEntry(active.id, true);
+          else this.removeParkedOrOtherEntry(active.id);
           this.broadcastSync({ type: "changed", senderId: this.senderId });
-          this.notifyToast(ephemeralErrorMessage(outcome.code, "promote"));
-          return;
-        }
-        if (scopeUnchanged) {
-          this.keepErrorEl.textContent = ephemeralErrorMessage(outcome.code, "promote");
-          this.keepInput.setAttribute("aria-invalid", "true");
-          this.keepInput.setAttribute("aria-describedby", this.keepErrorEl.id);
-          this.keepInput.disabled = false;
-          this.keepSubmitBtn.disabled = false;
-          this.keepSplitBtn.disabled = false;
-          this.keepInput.focus();
+          this.notifyToast(message);
+        } else if (this.keepForm.openFor === active.id) {
+          const naming = promotion.code === "invalid_name" || promotion.code === "name_taken";
+          this.keepForm.fail(message, naming ? "name" : undefined);
         } else {
-          this.notifyToast(ephemeralErrorMessage(outcome.code, "promote"));
+          this.notifyToast(message);
         }
         return;
       }
+      const { session } = promotion;
       this.mutationSeq += 1;
       this.recordTombstone(active.id);
-      // Migrate per-shell font override from the Quick Shell bucket to the
-      // originating destination only — if the user switched workspaces mid-keep,
-      // migrate to standalone scope instead of mutating the new workspace's bucket.
+      // The font goes with the shell to the place that was chosen, never to a
+      // workspace that was opened in the meantime.
+      const lostPlace = !scopeUnchanged && (destination.kind === "here" || destination.kind === "split");
       const fromFont = terminalFontScope(shell.draftScope, quickShellFontContext());
-      const destCtx = scopeUnchanged ? originFontContext : undefined;
-      const toFont = terminalFontScope(outcome.draftScope, destCtx);
+      const toFont = terminalFontScope(session.draftScope, lostPlace ? undefined : originFontContext);
       if (fromFont && toFont) {
         migrateTerminalFontOverride(fromFont, toFont);
       }
-      this.broadcastSync({ type: "promoted", senderId: this.senderId, draftScope: outcome.draftScope, name: outcome.name });
+      this.broadcastSync({ type: "promoted", senderId: this.senderId, draftScope: session.draftScope, name: session.name });
       if (scopeUnchanged) {
-        this.removeEntry(active.id, !split, true);
-        if (split && this.openState && this.entries.length > 0) {
-          // Minimize remaining quick shells so the newly split permanent pane is visible immediately.
+        const beside = destination.kind === "here" || destination.kind === "split";
+        this.removeEntry(active.id, !beside, true);
+        if (beside && this.openState && this.entries.length > 0) {
+          // Minimize remaining quick shells so the new permanent pane is visible immediately.
           this.minimize();
         }
       } else {
         this.removeParkedOrOtherEntry(active.id);
       }
       this.options.onPromoted?.(Object.freeze({
-        realm: outcome.realm,
-        server: outcome.server,
-        name: outcome.name,
-        sessionId: outcome.sessionId,
-        draftScope: outcome.draftScope,
-        split,
+        ...session,
+        destination,
+        ...(values.alias !== undefined ? { alias: values.alias } : {}),
+        ...(values.agent !== undefined ? { agent: values.agent } : {}),
         ...(originScope !== undefined ? { sourceWorkspaceScope: originScope } : {}),
         ...(originLabel !== undefined ? { sourceWorkspaceLabel: originLabel } : {}),
         ...(originContext?.targetPaneKey !== undefined ? { sourceTargetPaneKey: originContext.targetPaneKey } : {}),
         ...(originContext?.targetIncarnation !== undefined ? { sourceTargetIncarnation: originContext.targetIncarnation } : {}),
         ...(originContext?.navigationGen !== undefined ? { sourceNavigationGen: originContext.navigationGen } : {}),
       }));
-    } catch {
-      if (!this.disposed) {
-        if (this.workspaceScope === originScope) {
-          this.keepErrorEl.textContent = "Could not keep session. Try again.";
-        } else {
-          this.notifyToast("Could not keep session. Try again.");
-        }
-      }
     } finally {
-      this.promoting = false;
-      this.endAction();
-      if (!this.disposed) {
-        this.keepInput.disabled = false;
-        this.keepSubmitBtn.disabled = false;
-        this.keepSplitBtn.disabled = false;
-        this.syncControls();
-        this.emitState();
-      }
+      this.syncControls();
+      this.emitState();
     }
   }
 
@@ -5485,7 +5453,7 @@ export class QuickShellDrawer {
       this.keepBtn.setAttribute("aria-label", "Keep quick shell as permanent session");
       this.keepBtn.title = "Promote active quick shell to a permanent tmux session";
     }
-    this.keepBtn.setAttribute("aria-controls", this.keepBar.id);
+    this.keepBtn.setAttribute("aria-controls", this.keepForm.element.id);
 
     this.splitBtn.setAttribute("aria-pressed", String(this.splitShown()));
     this.splitBtn.disabled = !this.splitFits || (!this.split && (!hasShell || this.liveEntryCount() < 2));

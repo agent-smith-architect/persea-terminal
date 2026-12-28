@@ -3491,7 +3491,7 @@ async function main() {
     // 18. Workspace Quick Shell (ephemeral tmux overlay drawer):
     // non-disturbing overlay, source_binding CWD inheritance, Minimize keeps WS
     // live with visible header dot, Scrap destroys backend session with busy
-    // 2-tap guard, natural shell exit auto-closes, and Keep & Split promotes
+    // 2-tap guard, natural shell exit auto-closes, and Keep promotes
     // into the workspace grid.
     {
       await control({
@@ -4000,7 +4000,7 @@ async function main() {
           Math.round(document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll")?.getBoundingClientRect().height ?? 0),
         );
         await page.locator(".persea-quick-shell__btn--keep").click();
-        assert.equal(await page.locator(".persea-quick-shell__label").textContent(), "Keep shell #2 as session", "Keep bar must name active shell index");
+        assert.match(await page.locator(".persea-quick-shell__keep-title").textContent(), /^Keep 2 \u00b7 /, "Keep bar must name active shell index");
         const scrollHeightWithKeep = await page.evaluate(() =>
           Math.round(document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll")?.getBoundingClientRect().height ?? 0),
         );
@@ -4391,7 +4391,7 @@ async function main() {
       await drawer.waitFor({ state: "hidden", timeout: 5000 });
       assert.equal((await snap()).ephemeralShells.length, 0);
 
-      // Keep & Split promotes ephemeral shell in-place to permanent session and splits it into workspace!
+      // Keep promotes the ephemeral shell in-place to a permanent session and adds it to this workspace.
       // Also verify fresh tab index numbering restarts cleanly at 1, 2 after scrapping all previous shells.
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
@@ -4405,10 +4405,10 @@ async function main() {
       await page.locator(".persea-quick-shell__tab-scrap").nth(1).click();
       await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
       await page.locator(".persea-quick-shell__btn--keep").click();
-      const keepInput = page.locator(".persea-quick-shell__input");
+      const keepInput = page.locator('.persea-quick-shell__keep [name="session_name"]');
       await keepInput.waitFor({ state: "visible" });
       await keepInput.fill("kept-debug");
-      await page.locator('.persea-quick-shell__bar button:has-text("Keep & Split")').click();
+      await page.locator('.persea-quick-shell__keep button[type="submit"]').click();
       await drawer.waitFor({ state: "hidden", timeout: 5000 });
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-session="kept-debug"]').length === 1, undefined, { timeout: 8000 });
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 3, undefined, { timeout: 8000 });
@@ -4509,7 +4509,7 @@ async function main() {
     }
 
     // 19. Standalone /terminal Quick Shell (phone full-screen visualViewport takeover +
-    //     ||| amber dot indicator + CloseWatcher + no nested Quick Shell + desktop toolbar & Keep & Split).
+    //     ||| amber dot indicator + CloseWatcher + no nested Quick Shell + desktop toolbar & Keep).
     {
       // 19a. Capability disabled: both desktop toolbar button and ||| tile stay hidden.
       await control({
@@ -4866,7 +4866,7 @@ async function main() {
       await phoneCtx.close();
 
       // 19c. Desktop standalone /terminal: >_ Shell toolbar button, 4-side drawer, focus isolation,
-      //      and Keep & Split scratch-workspace promotion (with standalone Quick Shell button cleanly removed from cell).
+      //      and scratch-workspace promotion through Keep (with standalone Quick Shell button cleanly removed from cell).
       await control({
         reset: true,
         sessions: ["ws01", "ws02"],
@@ -4925,12 +4925,11 @@ async function main() {
         "reconnecting underlying main terminal must NOT steal focus from open desktop Quick Shell",
       );
 
-      // Keep & Split promotes ephemeral shell into permanent session and promotes /terminal to a 2-pane scratch workspace.
+      // Keep with "Split with this terminal" makes the quick shell a permanent session and promotes /terminal to a 2-pane scratch workspace.
       await deskPage.locator(".persea-quick-shell__btn--keep").click();
-      await deskPage.locator(".persea-quick-shell__input").fill("promoted-split");
-      const keepSplitBtn = deskPage.locator('.persea-quick-shell__bar button', { hasText: "Keep & Split" });
-      await keepSplitBtn.waitFor({ state: "visible" });
-      await keepSplitBtn.click();
+      await deskPage.locator('.persea-quick-shell__keep [name="session_name"]').fill("promoted-split");
+      await deskPage.locator('.persea-quick-shell__keep [name="destination"]').selectOption({ label: "Split with this terminal" });
+      await deskPage.locator('.persea-quick-shell__keep button[type="submit"]').click();
 
       await deskPage.waitForFunction(() => window.location.pathname === "/workspace"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 8000 });
@@ -4939,7 +4938,7 @@ async function main() {
         staleStandaloneButtons: document.querySelectorAll(".ws-cell .persea-unified-quick-shell").length,
         staleStandaloneTilesVisible: [...document.querySelectorAll(".ws-cell .persea-unified-sheet__quick-shell")].filter((el) => !el.hidden).length,
       }));
-      assert.deepEqual(promotedWs.sessions, ["promoted-split", "ws01"], `Keep & Split must open scratch workspace with original + promoted session (${JSON.stringify(promotedWs)})`);
+      assert.deepEqual(promotedWs.sessions, ["promoted-split", "ws01"], `Keep must open scratch workspace with original + promoted session (${JSON.stringify(promotedWs)})`);
       assert.equal(promotedWs.staleStandaloneButtons, 0, "reparentTo(workspaceCell=true) must remove standalone >_ Shell button from promoted cell");
       assert.equal(promotedWs.staleStandaloneTilesVisible, 0, "reparentTo(workspaceCell=true) must hide standalone Quick Shell tile in promoted cell");
       assert.deepEqual(deskErrors, [], `desktop standalone Quick Shell errors: ${JSON.stringify(deskErrors)}`);
@@ -5531,7 +5530,7 @@ async function main() {
     }
 
     // =========================================================================
-    // Test v0.1.81: P1-4 Browser Back drains queued rename + P1-5 Keep & Split workspace fence
+    // Test v0.1.81: P1-4 Browser Back drains queued rename + P1-5 Keep workspace fence
     // =========================================================================
     {
       await control({
@@ -5596,7 +5595,7 @@ async function main() {
         `P1-4: Browser Back dropped queued rename (writes=${JSON.stringify(latestSnap.workspaceWriteLog)})`,
       );
 
-      // P1-5: Open Alpha (from Back landing card), launch Quick Shell, trigger Keep & Split with
+      // P1-5: Open Alpha (from Back landing card), launch Quick Shell, trigger Keep with
       // delayed inventory, switch to BetaTwo mid-flight -> BetaTwo must NEVER receive Alpha's split!
       const openBtn = page.locator(".ws-landing__open");
       if (await openBtn.isVisible().catch(() => false)) {
@@ -5607,18 +5606,18 @@ async function main() {
       await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible", timeout: 5000 });
       await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
       await page.locator(".persea-quick-shell__btn--keep").click();
-      const keepInput = page.locator(".persea-quick-shell__input");
+      const keepInput = page.locator('.persea-quick-shell__keep [name="session_name"]');
       await keepInput.waitFor({ state: "visible" });
       await keepInput.fill("kept-from-alpha");
-      // Hold post-promote inventory refresh so operator switches to BetaTwo while Keep & Split is in flight!
+      // Hold post-promote inventory refresh so operator switches to BetaTwo while Keep is in flight!
       await control({ holdInventoryMs: 600 });
-      await page.locator(".persea-quick-shell").getByRole("button", { name: "Keep & Split", exact: true }).click();
+      await page.locator('.persea-quick-shell__keep button[type="submit"]').click();
       await page.waitForTimeout(80);
       await page.locator('.ws-workspace-tab[data-ws-workspace="BetaTwo"]').click();
       await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaTwo", undefined, { timeout: 5000 });
       await page.waitForTimeout(850);
       const betaPaneCount = await page.locator(".ws-cell").count();
-      assert.equal(betaPaneCount, 2, `P1-5: Keep & Split from Alpha leaked a split pane into BetaTwo (panes=${betaPaneCount})`);
+      assert.equal(betaPaneCount, 2, `P1-5: Keep from Alpha leaked a split pane into BetaTwo (panes=${betaPaneCount})`);
       assert.deepEqual(errors, [], `v0.1.81 P1-4/P1-5 errors: ${JSON.stringify(errors)}`);
       await ctx.close();
     }
@@ -5765,21 +5764,18 @@ async function main() {
         return notice && !notice.hidden && notice.textContent?.includes("Saved changes to BetaRenamed");
       }, undefined, { timeout: 5000 });
 
-      // Keep & Split feedback names the target workspace ("and split into AlphaReady").
+      // Keep names the workspace that the session was added to.
       await page.locator(".ws-workspace-quick-shell").click();
       await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible", timeout: 5000 });
       await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
       await page.locator(".persea-quick-shell__btn--keep").click();
-      const ksInput = page.locator(".persea-quick-shell__input");
+      const ksInput = page.locator('.persea-quick-shell__keep [name="session_name"]');
       await ksInput.waitFor({ state: "visible" });
       await ksInput.fill("kept-into-alpha");
-      await page.locator(".persea-quick-shell").getByRole("button", { name: "Keep & Split", exact: true }).click();
+      await page.locator('.persea-quick-shell__keep button[type="submit"]').click();
       await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3, undefined, { timeout: 5000 });
-      const promoToast = await page.evaluate(() => [...document.querySelectorAll(".persea-unified-toast, .persea-quick-shell__toast, .ws-workspace-notice")]
-        .filter((el) => !el.hidden)
-        .map((el) => el.textContent?.trim() ?? "")
-        .join(" | "));
-      assert.ok(promoToast.includes("Kept as kept-into-alpha and split into AlphaReady"), `Keep & Split toast must name target workspace (got ${JSON.stringify(promoToast)})`);
+      await page.waitForFunction(() => [...document.querySelectorAll(".persea-unified-toast, .persea-quick-shell__toast, .ws-workspace-notice")]
+        .some((el) => !el.hidden && el.textContent?.includes("Kept as kept-into-alpha and added to AlphaReady")), undefined, { timeout: 5000 });
 
       assert.deepEqual(errors, [], `v0.1.82 UX errors: ${JSON.stringify(errors)}`);
       await ctx.close();

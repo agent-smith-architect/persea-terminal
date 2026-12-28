@@ -209,6 +209,16 @@ function startWorkspaceFixture(ui, options = {}) {
     state.ephemeralCreateLog = [];
     state.ephemeralScrapLog = [];
     state.agentRecords = [];
+    state.agentDetailFault = false;
+    state.agentPatchLog = [];
+    state.agentPatchFaults = [];
+    state.aliasLog = [];
+    state.aliasError = "";
+    state.promoteLog = [];
+    state.holdPromote = false;
+    state.promoteFull = false;
+    for (const resolve of state.heldPromoteResolvers || []) resolve();
+    state.heldPromoteResolvers = [];
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -325,12 +335,16 @@ function startWorkspaceFixture(ui, options = {}) {
     })),
     ephemeralCreateLog: state.ephemeralCreateLog.slice(),
     ephemeralScrapLog: state.ephemeralScrapLog.slice(),
+    promoteLog: state.promoteLog.slice(),
+    heldPromotes: state.heldPromoteResolvers.length,
+    aliasLog: state.aliasLog.slice(),
+    agentPatchLog: state.agentPatchLog.slice(),
     sessionCreateLog: state.sessionCreateLog.slice(),
     adoptionBodies: state.adoptionBodies.slice(),
     sessions: [...state.sessions.values()].map((session) => ({
       name: session.name, sessionId: session.sessionId, draftScope: draftScopeFor(session.authority), projection: session.projection, detail: session.detail, adopted: session.adopted,
       leaseHeld: session.lease !== null, leaseAttachment: session.lease && session.lease.attachment ? session.lease.attachment : null, foreignHolder: session.foreignHolder,
-      displacedForeign: session.displacedForeign, bindings: session.bindings.size, outputLines: session.output.length,
+      aliases: session.aliases, agent: session.agent, displacedForeign: session.displacedForeign, bindings: session.bindings.size, outputLines: session.output.length,
       created: session.created,
       handlesMinted: [...state.handles.values()].filter((entry) => entry.sessionId === session.sessionId).length,
       handlesConsumed: [...state.handles.values()].filter((entry) => entry.sessionId === session.sessionId && entry.consumed).length,
@@ -392,6 +406,28 @@ function startWorkspaceFixture(ui, options = {}) {
     for (const attachment of state.attachments) {
       if (attachment.session === session.name && attachment.writeLive) attachment.writeLive(text, seq !== undefined ? { seq, offset } : undefined);
     }
+  };
+
+  const liveAgentSession = (handle) => [...state.sessions.values(), ...state.ephemeralShells.values()]
+    .find((session) => session.agent && session.agent.handle === handle);
+  // The registry's record of an agent that runs in a session or a quick shell.
+  const liveAgentRecord = ({ name, agent, panePath, ephemeral }) => {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      handle: agent.handle,
+      realm: REALM,
+      agent_id: agent.id || agent.handle,
+      provider: { kind: agent.kind },
+      status: "live",
+      alias: agent.alias || "",
+      description: agent.description || "",
+      revision: String(agent.revision || 1),
+      launch_cwd: agent.launch_cwd || panePath || "/srv/project",
+      first_seen_at: agent.first_seen_at || now - 600,
+      last_active_at: agent.last_active_at || now - 5,
+      live: { state: agent.state || "idle", presence: agent.presence || "reported", server: SERVER, terminal: name, ...(ephemeral ? { ephemeral: true } : {}) },
+      terminals: [{ realm: REALM, server: SERVER, name }],
+    };
   };
 
   const handler = async (request, response) => {
@@ -460,6 +496,17 @@ function startWorkspaceFixture(ui, options = {}) {
         }
         // Registry records of agents that ended.
         if (Array.isArray(input.agentRecords)) state.agentRecords = input.agentRecords;
+        // Keep: a promotion that waits, and refusals of the steps that follow it.
+        if (typeof input.holdPromote === "boolean") state.holdPromote = input.holdPromote;
+        if (typeof input.promoteFull === "boolean") state.promoteFull = input.promoteFull;
+        if (input.releasePromote) {
+          state.holdPromote = false;
+          for (const resolve of state.heldPromoteResolvers.splice(0)) resolve();
+        }
+        if (typeof input.aliasError === "string") state.aliasError = input.aliasError;
+        if (typeof input.agentDetailFault === "boolean") state.agentDetailFault = input.agentDetailFault;
+        // One for each coming PATCH: "revision" (it only moved on), "edited" (so did the note), or "error".
+        if (Array.isArray(input.agentPatchFaults)) state.agentPatchFaults = input.agentPatchFaults.map(String);
         // Quick shells that already run: [{ name, workspaceScope?, agent? }].
         for (const { name, ...patch } of input.quickShells || []) {
           const shell = makeSession(name, { ephemeral: true, width: 120, height: 36, busyCommand: "", panePath: "/srv/project", output: [Buffer.from(`quick-shell ${name} ready\r\n`)], ...patch });
@@ -674,28 +721,67 @@ function startWorkspaceFixture(ui, options = {}) {
         response.end(JSON.stringify(fromRecords));
         return;
       }
-      const liveSession = [...state.sessions.values(), ...state.ephemeralShells.values()].find((s) => s.agent && s.agent.handle === handle);
-      if (liveSession && liveSession.agent) {
-        const a = liveSession.agent;
-        response.end(JSON.stringify({
-          handle: a.handle,
-          kind: a.kind,
-          session_id: a.id || "",
-          alias: a.alias || "",
-          description: a.description || "",
-          revision: a.revision || 1,
-          state: a.state || "idle",
-          presence: a.presence || "reported",
-          launch_cwd: a.launch_cwd || liveSession.panePath || "/srv/project",
-          first_seen_at: a.first_seen_at || Math.floor(Date.now() / 1000) - 600,
-          last_active_at: a.last_active_at || Math.floor(Date.now() / 1000) - 5,
-          live: true,
-          terminal: { realm: REALM, server: SERVER, name: liveSession.name, alive: true, ephemeral: Boolean(liveSession.ephemeral) },
-        }));
+      const liveSession = liveAgentSession(handle);
+      if (liveSession && !state.agentDetailFault) {
+        response.end(JSON.stringify(liveAgentRecord(liveSession)));
         return;
       }
       response.statusCode = 404;
       response.end(JSON.stringify({ error: "not_found" }));
+      return;
+    }
+    if (request.method === "PATCH" && url.pathname.startsWith("/api/agent-sessions/")) {
+      const handle = decodeURIComponent(url.pathname.slice("/api/agent-sessions/".length));
+      const body = await readJSON(request);
+      const session = liveAgentSession(handle);
+      const ifMatch = request.headers["if-match"] || "";
+      const reply = (status, value) => {
+        state.agentPatchLog.push({ handle, ifMatch, body, status });
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(value));
+      };
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body) { reply(400, { error: "invalid" }); return; }
+      if (!session) { reply(404, { error: "not_found" }); return; }
+      const fault = state.agentPatchFaults.shift();
+      if (fault === "error") { reply(503, { error: "unavailable" }); return; }
+      if (fault === "revision" || fault === "edited") {
+        session.agent = { ...session.agent, revision: (session.agent.revision || 1) + 1, ...(fault === "edited" ? { description: "Edited elsewhere" } : {}) };
+      }
+      const current = liveAgentRecord(session);
+      if (ifMatch !== `"${current.revision}"`) { reply(409, { error: "revision_conflict", record: current }); return; }
+      session.agent = {
+        ...session.agent,
+        ...(typeof body.alias === "string" ? { alias: body.alias } : {}),
+        ...(typeof body.description === "string" ? { description: body.description } : {}),
+        revision: (session.agent.revision || 1) + 1,
+      };
+      reply(200, liveAgentRecord(session));
+      return;
+    }
+    // The alias of a session: created by its handle, then changed by its record.
+    const aliasMatch = url.pathname.match(/^\/api\/aliases(?:\/([^/]+))?$/);
+    if (aliasMatch && request.method === (aliasMatch[1] ? "PATCH" : "POST")) {
+      const body = await readJSON(request);
+      const text = typeof body?.display_alias === "string" ? body.display_alias : "";
+      const entry = { method: request.method, alias: text, ifMatch: request.headers["if-match"] || "", status: 0 };
+      state.aliasLog.push(entry);
+      const refuse = (status, code) => { entry.status = status; response.writeHead(status); response.end(code); };
+      const sessions = [...state.sessions.values()].filter((item) => item.projection !== "missing");
+      const session = aliasMatch[1]
+        ? sessions.find((item) => item.aliases.some((alias) => alias.alias_id === aliasMatch[1]))
+        : sessions.find((item) => item.sessionId === state.handles.get(body?.handle)?.sessionId);
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !text) { refuse(400, "alias_invalid"); return; }
+      if (state.aliasError) { refuse(state.aliasError === "alias_unavailable" ? 503 : 409, state.aliasError); return; }
+      if (!session) { refuse(410, "session_gone"); return; }
+      if (sessions.some((item) => item !== session && item.aliases.some((alias) => alias.display_alias === text))) { refuse(409, "alias_in_use"); return; }
+      const current = session.aliases[0];
+      if (!aliasMatch[1] && current) { refuse(409, "alias_exists"); return; }
+      if (aliasMatch[1] && entry.ifMatch !== `"${current.revision}"`) { refuse(409, "alias_changed"); return; }
+      const next = { alias_id: current?.alias_id || token(), display_alias: text, revision: (current?.revision || 0) + 1, state: "active" };
+      session.aliases = [next];
+      entry.status = aliasMatch[1] ? 200 : 201;
+      response.writeHead(entry.status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ ...next, realm: REALM, server: SERVER, session_name: session.name, session_incarnation: session.authority }));
       return;
     }
     if ((request.method === "GET" || request.method === "POST") && url.pathname.startsWith("/api/files/")) {
@@ -1742,6 +1828,23 @@ function startWorkspaceFixture(ui, options = {}) {
         return;
       }
       const sid = body.authority.session_id;
+      if (state.holdPromote) {
+        state.holdPromote = false;
+        await new Promise((done) => { state.heldPromoteResolvers.push(done); });
+        if (response.destroyed) return;
+      }
+      state.promoteLog.push({ sessionId: sid, name: body.name });
+      // As the broker does: the count of sessions comes before any look at this one.
+      if (state.promoteFull) {
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "at_capacity" }));
+        return;
+      }
+      if ([...state.sessions.values()].some((item) => item.sessionId === sid && !item.ephemeral && item.projection !== "missing")) {
+        response.writeHead(403, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "not_ephemeral" }));
+        return;
+      }
       const session = state.ephemeralShells.get(sid);
       if (!session || session.projection === "missing") {
         response.writeHead(410, { "Content-Type": "application/json" });

@@ -211,7 +211,8 @@ async function chromeMatchesWorkspace(browser, fixture, watched) {
 // Every state of the drawer with text or buttons of its own. `visit` runs in each.
 async function walkStates(page, visit) {
   await page.locator(KEEP).click();
-  await page.locator(".persea-quick-shell__input").fill("not a name");
+  await page.locator(".persea-quick-shell__keep summary").click();
+  await page.locator('.persea-quick-shell__keep [name="session_name"]').fill("not a name");
   await page.locator(".persea-quick-shell__bar .persea-quick-shell__btn--primary").first().click();
   await page.locator(".persea-quick-shell__bar-err").waitFor({ state: "visible" });
   await visit("keep form");
@@ -268,7 +269,7 @@ async function contrast(browser, fixture, watched) {
             if (node.closest(".persea-unified-terminal, :disabled") || node.getClientRects().length === 0) continue;
             const text = [...node.childNodes].some((child) => child.nodeType === 3 && child.textContent.trim() !== "");
             const kind = window.partOf(node);
-            if (text || node.matches("input")) check(node, 4.5, kind);
+            if (text || node.matches("input, select")) check(node, 4.5, kind);
             else if (node.matches("svg")) check(node, 3, `icon of ${window.partOf(node.closest("button"))}`);
             else if (node.matches("[role=separator]") && kind.endsWith("__divider")) check(node, 3, "divider at rest", "backgroundColor", node, "::before");
           }
@@ -361,7 +362,7 @@ async function focusRings(browser, fixture, watched) {
         const drawer = document.querySelector(".persea-quick-shell");
         const before = document.activeElement;
         const out = { bad: [], names: [] };
-        for (const node of drawer.querySelectorAll("button, input, [role=separator][tabindex]")) {
+        for (const node of drawer.querySelectorAll("button, input, select, summary, [role=separator][tabindex]")) {
           if (node.closest(".persea-unified-terminal") || node.disabled || node.getClientRects().length === 0) continue;
           node.focus({ preventScroll: true, focusVisible: true });
           const name = window.partOf(node);
@@ -799,7 +800,8 @@ async function shellsLeave(browser, fixture, watched) {
     await again();
     await expectView(page, [1, 2], 2, "two shells");
     await page.locator(KEEP).click();
-    await page.locator(".persea-quick-shell__input").fill("kept");
+    await page.locator('.persea-quick-shell__keep [name="destination"]').selectOption({ label: "Permanent session only" });
+    await page.locator('.persea-quick-shell__keep [name="session_name"]').fill("kept");
     await page.keyboard.press("Enter");
     await expectView(page, [1], 1, "Keep the active shell");
     assert.ok((await readState(origin)).sessions.some((session) => session.name === "kept"));
