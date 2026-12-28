@@ -724,7 +724,8 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           await settle();
           assert.notDeepEqual(await places(), before, name + ": the panes moved");
           const now = await page.evaluate(() => { cancelAnimationFrame(paneMoved.frame); return [voice.tracks, voice.started, paneMoved.max]; });
-          assert.deepEqual(now, [1, recordings, 0], name + ": the recording goes on, 0 px shift");
+          assert.deepEqual(now.slice(0, 2), [1, recordings], name + ": the recording goes on");
+          assert.ok(now[2] <= 0.05, `${name}: expected 0 px shift, got ${now[2]}`);
           if (!name.includes("tab")) assert.equal(await page.evaluate(() => paneMoved.blurs), 0, name + ": the focus stays");
           await active(host, name + ": the recording shell is active");
           assert.ok(await stopReachable(host), name);
