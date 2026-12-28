@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const { openPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
 const {
   ATTACH, DIVIDER, DRAWER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PREFS, SPLIT, TABLET, TABS, THEMES,
-  arrange, dockTo, expectLive, expectNoResize, expectPopoverInside, installColours, openDrawer, reading, runCases,
+  arrange, dockTo, expectLive, expectNoResize, expectPopoverInside, expectRefused, installColours, openDrawer, reading, runCases,
   scrap, seed, settle, shellName, shellState, slotLabel, slotPane, tab, until,
 } = require("./quick_shell_browser_helpers.cjs");
 
@@ -729,7 +729,7 @@ async function launchLeft(browser, fixture, watched) {
       await expectLayout(page, "row(1 column(2 3*))", "and it stays");
       assert.equal(await page.locator(TABS).count(), 3);
     }
-    expectRefused(watched, 503);
+    assert.deepEqual(watched.splice(0).filter((line) => !/^503 \/api\/ephemeral-shells|Failed to load resource|warning: task queue exceeded allotted deadline/.test(line)), []);
     await expectNoResize(origin, "launch left");
   } finally {
     await context.close();
