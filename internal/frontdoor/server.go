@@ -291,11 +291,57 @@ type serverView struct {
 	CanStageImages     bool                  `json:"can_stage_images,omitempty"`
 	CanCreateEphemeral bool                  `json:"can_create_ephemeral,omitempty"`
 	Sessions           []*sessionView        `json:"sessions"`
+	EphemeralAgents    []ephemeralAgentView  `json:"ephemeral_agents,omitempty"`
 	UnifiedDev         *unifiedDevLaunchView `json:"unified_dev,omitempty"`
 	// complete is true when the list holds every session on the server, so a
 	// session that is not in it is gone.
 	complete bool
 }
+
+// ephemeralAgentView is an ephemeral session in which an agent runs. It stays
+// out of sessionView lists, counts, aliases and metadata, and it carries no
+// handle: a page opens it through the list of ephemeral shells.
+type ephemeralAgentView struct {
+	Realm     string          `json:"realm"`
+	Server    string          `json:"server"`
+	SessionID string          `json:"session_id"`
+	Name      string          `json:"name"`
+	Authority proto.Authority `json:"authority"`
+	// WorkspaceScope is empty for a shell that belongs to no workspace, which is
+	// certain only with WorkspaceScopeKnown: an earlier broker sends no scopes.
+	WorkspaceScope      string               `json:"workspace_scope,omitempty"`
+	WorkspaceScopeKnown bool                 `json:"workspace_scope_known"`
+	OutputActivity      int64                `json:"output_activity,omitempty"`
+	PaneCommand         string               `json:"pane_command,omitempty"`
+	PanePath            string               `json:"pane_path,omitempty"`
+	PanePathLossy       bool                 `json:"pane_path_lossy,omitempty"`
+	Agent               *proto.AgentOccupant `json:"agent"`
+}
+
+func bindEphemeralAgents(realm config.Realm, bs proto.ServerInventory, scopesSent bool, summaries map[string]agentLiveSummary) []ephemeralAgentView {
+	var views []ephemeralAgentView
+	for _, ss := range bs.EphemeralSessions {
+		if !ss.Authority.Valid() || ss.Authority.Realm != realm.Name || ss.Authority.Server != bs.Label || ss.Authority.UID != realm.BrokerUID {
+			continue
+		}
+		occ := bindAgentOccupant(ss.Agent)
+		if occ == nil {
+			continue
+		}
+		applyLiveSummaryToOccupant(occ, ss.Authority, summaries)
+		scope := ss.WorkspaceScope
+		if !proto.ValidEphemeralWorkspaceScope(scope) {
+			scope = ""
+		}
+		views = append(views, ephemeralAgentView{
+			Realm: realm.Name, Server: bs.Label, SessionID: ss.Authority.SessionID, Name: ss.Name, Authority: ss.Authority,
+			WorkspaceScope: scope, WorkspaceScopeKnown: scopesSent && scope == ss.WorkspaceScope, OutputActivity: ss.OutputActivity,
+			PaneCommand: ss.PaneCommand, PanePath: ss.PanePath, PanePathLossy: ss.PanePathLossy, Agent: occ,
+		})
+	}
+	return views
+}
+
 type unifiedDevLaunchView struct {
 	State     string `json:"state"`
 	Name      string `json:"name"`
@@ -914,8 +960,10 @@ func dialContext(ctx context.Context, path string, brokerUID uint32) (net.Conn, 
 
 type realmInventoryResult struct {
 	servers []proto.ServerInventory
-	err     error
-	fetch   realmFetch
+	// scopes is true when the broker names the workspace of each quick shell.
+	scopes bool
+	err    error
+	fetch  realmFetch
 }
 
 // realmFetch is when an inventory read fetched one realm, on inventoryClock.
@@ -936,7 +984,9 @@ func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInvent
 	caps, err := helloCaps(c)
 	if err == nil {
 		invReq := proto.Control{Type: "inventory"}
-		if caps.HasCapability(proto.BrokerCapabilityAgentWitnessV2) {
+		if caps.HasCapability(proto.BrokerCapabilityAgentWitnessV3) {
+			invReq.Mode = proto.BrokerCapabilityAgentWitnessV3
+		} else if caps.HasCapability(proto.BrokerCapabilityAgentWitnessV2) {
 			invReq.Mode = proto.BrokerCapabilityAgentWitnessV2
 		} else if caps.HasCapability(proto.BrokerCapabilityAgentWitness) {
 			invReq.Mode = proto.BrokerCapabilityAgentWitness
@@ -960,7 +1010,7 @@ func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInvent
 		}
 		return realmInventoryResult{err: err}
 	}
-	return realmInventoryResult{servers: m.Servers}
+	return realmInventoryResult{servers: m.Servers, scopes: caps.HasCapability(proto.BrokerCapabilityAgentWitnessV3)}
 }
 
 func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
@@ -1003,7 +1053,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 		agentSummaries, _, _ := s.observeRealmAgentInventory(realm, result, result.fetch, aliasByAuth, wsBySession, nil)
 		valid := true
 		for _, bs := range result.servers {
-			sv := serverView{Label: bs.Label, Status: bs.Status, Error: bs.Error, CanCreate: bs.CanCreate, CanStageImages: bs.CanStageImages, CanCreateEphemeral: bs.CanCreateEphemeral, Sessions: []*sessionView{}}
+			sv := serverView{Label: bs.Label, Status: bs.Status, Error: bs.Error, CanCreate: bs.CanCreate, CanStageImages: bs.CanStageImages, CanCreateEphemeral: bs.CanCreateEphemeral, Sessions: []*sessionView{}, EphemeralAgents: bindEphemeralAgents(realm, bs, result.scopes, agentSummaries)}
 			for _, ss := range bs.Sessions {
 				if remaining <= 0 {
 					frontTruncated[realm.Name+"\x00"+bs.Label] = true

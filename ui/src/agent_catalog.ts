@@ -882,13 +882,16 @@ const FORK_BOOL_FLAGS_BY_PROVIDER: Readonly<Record<ForkSupportedProvider, Readon
   codex: new Set<string>(),
   claude: new Set(["--verbose", "-v"]),
 });
-export const EPHEMERAL_LAUNCH_PROVIDERS = Object.freeze(["claude", "codex", "antigravity"] as const);
+export const EPHEMERAL_LAUNCH_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "cursor", "grok-build", "opencode"] as const);
 export type EphemeralLaunchProvider = (typeof EPHEMERAL_LAUNCH_PROVIDERS)[number];
 
 export const DEFAULT_LAUNCH_COMMAND_BY_PROVIDER: Readonly<Record<EphemeralLaunchProvider, string>> = Object.freeze({
   claude: "claude",
   codex: "codex",
   antigravity: "agy",
+  cursor: "cursor-agent",
+  "grok-build": "grok-build",
+  opencode: "opencode",
 });
 
 export const LAUNCH_COMMAND_MAX_LEN = 64;
@@ -899,9 +902,11 @@ export type LaunchCommandValidation =
   | Readonly<{ ok: false; reason: string }>;
 
 /**
- * Validates an operator-configured bare launcher command word (e.g. "ccdsk",
- * "cxdsk", "agdsk", or "/usr/local/bin/codex"). Rejects whitespace, flags, and
- * shell metacharacters so bypass flags stay strictly inside shell aliases.
+ * Validates an operator-configured launch command: one word, which may be a
+ * shell alias, a program name or a path (e.g. "my-claude" or
+ * "/usr/local/bin/claude"). Options belong inside the alias. The front door
+ * applies the same law; internal/frontdoor/testdata/agent_command_law.json
+ * holds the shared cases.
  */
 export function validateLaunchCommandWord(raw: string): LaunchCommandValidation {
   const trimmed = raw.trim();
@@ -910,7 +915,7 @@ export function validateLaunchCommandWord(raw: string): LaunchCommandValidation 
     return Object.freeze({ ok: false, reason: `Launch command must be ${LAUNCH_COMMAND_MAX_LEN} characters or fewer.` });
   }
   if (/\s/.test(trimmed)) {
-    return Object.freeze({ ok: false, reason: "Launch command must be a single command word (put flags in a shell alias like ccdsk/cxdsk/agdsk)." });
+    return Object.freeze({ ok: false, reason: "Launch command must be a single command word. Put options in a shell alias." });
   }
   if (!LAUNCH_COMMAND_WORD_RE.test(trimmed)) {
     return Object.freeze({ ok: false, reason: "Launch command may only contain letters, digits, '.', '_', '/', or '-' and must not start with '-'." });

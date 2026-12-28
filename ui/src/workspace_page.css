@@ -1260,20 +1260,20 @@ body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
   .ws-landing__head { grid-template-columns: minmax(0, 1fr); }
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse) and (max-width: 719px) {
   .ws-editor {
-    position: static;
-    grid-row: 2;
-    width: auto;
+    top: var(--ws-bar-h, 36px);
+    left: 0;
+    width: 100vw;
     max-height: min(44dvh, 27rem);
     border: 0;
     border-bottom: 1px solid var(--ws-border-strong);
     border-radius: 0;
     box-shadow: none;
   }
-  .ws-editor__overview {
-    grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr);
-  }
+}
+
+@media (pointer: coarse) {
   .ws-workspace-header button,
   .ws-workspace-header a,
   .ws-workspace-header a.ws-workspace-tab,

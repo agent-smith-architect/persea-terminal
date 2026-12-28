@@ -133,9 +133,15 @@ function makeSession(opts: {
   // Deterministic cycling: prefers currentScope when already on a waiting pane (P2-4), else lastJumpedScope.
   equal(pickNextAttentionSession(ordered, undefined, undefined)?.name, "s1");
   equal(pickNextAttentionSession(ordered, "scope-1", undefined)?.name, "s3");
-  equal(pickNextAttentionSession(ordered, "scope-1", "scope-2")?.name, "s3", "current waiting pane takes precedence over stale lastJumpedScope");
-  equal(pickNextAttentionSession(ordered, "scope-idle", "scope-3")?.name, "s2", "non-waiting currentScope falls back to lastJumpedScope");
-  equal(pickNextAttentionSession(ordered, "scope-2", "scope-1")?.name, "s1", "wraps around to oldest");
+  const jumped = (from: string | undefined, to: string) => ({ from, to });
+  equal(pickNextAttentionSession(ordered, "scope-1", jumped("scope-idle", "scope-2"))?.name, "s3", "the operator went to another waiting terminal, so the order continues from there");
+  equal(pickNextAttentionSession(ordered, "scope-idle", jumped("scope-1", "scope-3"))?.name, "s2", "a terminal that does not wait falls back to the last jump");
+  equal(pickNextAttentionSession(ordered, "scope-2", jumped("scope-3", "scope-2"))?.name, "s1", "wraps around to oldest");
+  // A jump can leave the page on the terminal it came from: a quick shell opens
+  // beside it, and another agent can open in a window of its own.
+  equal(pickNextAttentionSession(ordered, "scope-1", jumped("scope-1", "scope-3"))?.name, "s2", "continues after the target of the last jump");
+  equal(pickNextAttentionSession(ordered, "scope-1", jumped("scope-1", "scope-2"))?.name, "s1", "and comes back to the first");
+  equal(pickNextAttentionSession(ordered, "scope-1", jumped("scope-1", "scope-gone"))?.name, "s3", "a target that no longer waits falls back to the current terminal");
 
   equal(formatAttentionDocumentTitle("Backend · Persea Terminal", 0), "Backend · Persea Terminal");
   equal(formatAttentionDocumentTitle("Backend · Persea Terminal", 2), "(2) Backend · Persea Terminal");

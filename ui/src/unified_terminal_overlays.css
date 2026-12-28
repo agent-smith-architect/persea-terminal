@@ -701,18 +701,18 @@
 }
 .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agent-group__toggle:focus-visible,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agent-group__toggle:focus-visible,
-.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link:focus-visible,
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure):focus-visible,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link:focus-visible {
   outline: 2px solid var(--pc-accent);
   outline-offset: 2px;
 }
-.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link,
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
 .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link {
   background: transparent;
   color: var(--pc-fg);
   border: 1px solid transparent;
 }
-.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link:hover,
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure):hover,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link:hover {
   background: var(--pc-chrome);
   border-color: var(--pc-border-strong);
@@ -737,7 +737,7 @@
 @media (pointer: coarse) {
   .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agent-group__toggle,
   .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agent-group__toggle,
-  .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button.persea-agents-menu__all-link,
+  .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-agents-menu button:is(.persea-agents-menu__all-link, .persea-agents-menu__configure),
   .persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__all-link,
   .persea-session-switcher .persea-agent-row--past {
     min-height: 44px;
@@ -1138,7 +1138,7 @@
 .persea-unified-identity__details {
   display: flex;
   flex-direction: column;
-  max-height: var(--persea-identity-max-height, calc(var(--persea-visual-viewport-height, 100dvh) - 5rem));
+  max-height: calc(var(--persea-visual-viewport-height, 100dvh) - 5rem);
   overflow: hidden auto;
 }
 .persea-unified-identity__bar {

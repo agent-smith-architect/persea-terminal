@@ -532,6 +532,13 @@ the default appearance, and Settings cannot save. Before you start the earlier
 release, remove `terminal_position` from each record and keep the file's owner
 and mode.
 
+The same record carries `agent_commands`, the operator's launch and fork
+commands, once they are first saved; a device that already had commands of its
+own saves them when it loads. Earlier releases refuse this field in the same
+way. Remove `agent_commands` from each record as well before you start one.
+The commands are data for the browser: the front never runs them, and a request
+that creates a session cannot carry one.
+
 ### Favorites and rollback
 
 `dashboard-preferences.json` records each favorite's tmux session name in

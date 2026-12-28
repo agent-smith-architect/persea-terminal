@@ -38,6 +38,12 @@ export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
+// Preferences that a storage did not take (full, or blocked by the browser), so
+// that a launcher opened later still uses them. They hold until the stored text
+// changes, which means that another tab has saved newer ones.
+const unsaved = new WeakMap<object, Readonly<{ stored: string | null; prefs: AgentPreferences }>>();
+const NO_STORAGE = Object.freeze({});
+
 const listeners = new Set<(prefs: AgentPreferences) => void>();
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | undefined {
@@ -133,6 +139,17 @@ export function setAgentLaunchCommand(
   });
 }
 
+const ALWAYS_OFFERED_LAUNCHERS: ReadonlySet<EphemeralLaunchProvider> = new Set(["claude", "codex", "antigravity"]);
+
+/**
+ * The providers to offer as "new agent" actions, in catalog order. The less
+ * common ones appear once the operator sets a command for them.
+ */
+export function ephemeralLaunchProviders(prefs: AgentPreferences): readonly EphemeralLaunchProvider[] {
+  return EPHEMERAL_LAUNCH_PROVIDERS.filter((provider) => isAgentProviderEnabled(provider, prefs)
+    && (ALWAYS_OFFERED_LAUNCHERS.has(provider) || Boolean(prefs.launchCommand[provider])));
+}
+
 export function effectiveAgentLaunchCommand(
   prefs: AgentPreferences,
   provider: EphemeralLaunchProvider,
@@ -168,14 +185,19 @@ export function setAgentForkCommandPrefix(
 
 export function readAgentPreferences(storage?: StorageLike | null): AgentPreferences {
   const store = resolveStorage(storage);
-  if (!store) return DEFAULT_AGENT_PREFERENCES;
+  const raw = storedText(store);
+  const pending = unsaved.get(store ?? NO_STORAGE);
+  if (pending && pending.stored === raw) return pending.prefs;
+  if (!raw) return DEFAULT_AGENT_PREFERENCES;
   try {
-    const raw = store.getItem(AGENT_PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_AGENT_PREFERENCES;
     return normalizeAgentPreferences(JSON.parse(raw));
   } catch {
     return DEFAULT_AGENT_PREFERENCES;
   }
+}
+
+function storedText(store: StorageLike | undefined): string | null {
+  try { return store?.getItem(AGENT_PREFS_STORAGE_KEY) ?? null; } catch { return null; }
 }
 
 export function writeAgentPreferences(
@@ -184,13 +206,14 @@ export function writeAgentPreferences(
 ): AgentPreferences {
   const normalized = normalizeAgentPreferences(prefs);
   const store = resolveStorage(storage);
-  if (store) {
-    try {
+  const key = store ?? NO_STORAGE;
+  unsaved.set(key, Object.freeze({ stored: storedText(store), prefs: normalized }));
+  try {
+    if (store) {
       store.setItem(AGENT_PREFS_STORAGE_KEY, JSON.stringify(normalized));
-    } catch {
-      // Best-effort device preference.
+      unsaved.delete(key);
     }
-  }
+  } catch { /* the page keeps using the unsaved copy */ }
   for (const listener of listeners) {
     try { listener(normalized); } catch { /* isolate subscribers */ }
   }

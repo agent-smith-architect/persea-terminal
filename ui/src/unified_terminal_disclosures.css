@@ -283,18 +283,7 @@
   .persea-unified-toolbar__controls { gap: 4px; }
 }
 
-/* A workspace folds the real toolbar into the pane header. Keep its opened
-   popovers above xterm's layered screen without changing either box. */
-.ws-split:has(.persea-unified-view-popover:not([hidden])),
-.ws-track:has(.persea-unified-view-popover:not([hidden])),
-.ws-split:has(.persea-unified-identity__details:not([hidden])),
-.ws-track:has(.persea-unified-identity__details:not([hidden])),
-.ws-cell:has(.persea-unified-view-popover:not([hidden])),
-.ws-cell:has(.persea-unified-identity__details:not([hidden])) {
-  position: relative;
-  z-index: 25;
-  overflow: visible;
-}
+/* A workspace folds the real toolbar into the pane header. */
 .ws-cell .persea-unified-view-popover {
   width: min(22rem, calc(100% - 1rem), calc(100vw - 1rem));
 }
@@ -304,15 +293,6 @@
     width: min(22rem, calc(100% + var(--ws-pane-lead) + var(--ws-pane-trail) - 0.7rem));
   }
 }
-.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-toolbar,
-.ws-cell:has(.persea-unified-identity__details:not([hidden])) .persea-unified-toolbar {
-  z-index: 20 !important;
-}
-.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-xterm,
-.ws-cell:has(.persea-unified-identity__details:not([hidden])) .persea-unified-xterm {
-  z-index: 0;
-}
-
 /* tap feedback. A press dims-then-flashes so the operator sees
    that the tap registered even when the action's own result is elsewhere
    (a size change, a copy, a fit). Disabled controls are visibly dimmed and

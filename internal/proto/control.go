@@ -116,6 +116,9 @@ func ValidSessionCreateSize(cols, rows int) bool {
 	return cols*rows <= SessionCreateMaxCells
 }
 
+// EphemeralWorkspaceScopeMaxLen is the length of the longest valid scope tag.
+const EphemeralWorkspaceScopeMaxLen = len("scratch:") + 64
+
 // ValidEphemeralWorkspaceScope validates the optional workspace/origin tag
 // stored on an ephemeral shell (`@persea_ephemeral_workspace`). Accepted forms:
 // empty (unscoped/legacy), "standalone", "ws:<32 lowercase hex>", or
@@ -219,6 +222,10 @@ type Session struct {
 	Unified         *UnifiedSessionState `json:"unified,omitempty"`
 	Agent           *AgentOccupant       `json:"agent,omitempty"`
 	AgentWitness    *AgentWitness        `json:"agent_witness,omitempty"`
+	// WorkspaceScope is the validated scope tag of an ephemeral session. It is
+	// sent only to a front door that asked for BrokerCapabilityAgentWitnessV3:
+	// an earlier one refuses a frame with a field it does not know.
+	WorkspaceScope string `json:"workspace_scope,omitempty"`
 }
 
 const (
@@ -290,9 +297,9 @@ type ServerInventory struct {
 	AgentTruncated bool      `json:"agent_truncated,omitempty"`
 	Sessions       []Session `json:"sessions,omitempty"`
 	// EphemeralSessions carries live broker-owned @persea_ephemeral=1 sessions
-	// strictly for internal agent discovery and registry observation. Callers
-	// must never merge them into ordinary session pickers, counts, or workspace
-	// lists.
+	// for agent discovery, registry observation and the separate list of
+	// ephemeral agents. Callers must never merge them into ordinary session
+	// pickers, counts, or workspace lists.
 	EphemeralSessions []Session         `json:"ephemeral_sessions,omitempty"`
 	UnifiedDev        *UnifiedDevLaunch `json:"unified_dev,omitempty"`
 }
@@ -538,7 +545,7 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 	case "inventory":
 		allowed["mode"] = true
-		if c.Mode != "" && c.Mode != BrokerCapabilityAgentWitness && c.Mode != BrokerCapabilityAgentWitnessV2 {
+		if c.Mode != "" && c.Mode != BrokerCapabilityAgentWitness && c.Mode != BrokerCapabilityAgentWitnessV2 && c.Mode != BrokerCapabilityAgentWitnessV3 {
 			return Control{}, fmt.Errorf("invalid inventory mode")
 		}
 	case "detach", "ping", "resume_input":

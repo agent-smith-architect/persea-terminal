@@ -230,6 +230,26 @@ trusted **Open workspace** click.
   an explicit visible state (live, connecting, sleeping, missing with create/skip,
   ambiguous, blocked projection, reconnecting/reattaching, displaced/takeover,
   rate-limited) so a workspace never shows a silent blank pane.
+- **Header menus and drawers:** Files, Notes and Quick Shell use the browser's
+  top layer, so the header menus do too (`header_menu_layer.ts`). A menu opened
+  last is on top. The open menu closes on an outside click, on Escape, or when a
+  drawer opens; a form that is being edited in the Agents menu stays open
+  and is raised above the drawer, and so does **Edit workspace**. The editor
+  floats on tablets as on a desktop. Only a touch window narrower than 720 px
+  keeps it in the page.
+- **Agents in quick shells:** the Agents menu lists them under **Quick shells**.
+  Choosing one from another saved workspace switches there first, so the shell
+  keeps its workspace. One from a scratch workspace or the standalone terminal
+  moves to this workspace; its row says so beforehand and a notice confirms it.
+  When the broker does not say where a shell belongs, the page looks it up in the
+  list of quick shells first. A shell never moves out of a workspace that its row
+  did not name: a notice names it, and choosing the shell again moves it.
+  **Keep** opens the drawer's own Keep bar.
+- **Next waiting** goes through every waiting agent, oldest first, and then
+  starts again. A quick shell opens beside the active pane, so the next click
+  continues after that shell and not after the pane.
+- **Inventory after a change:** an answer to a request from before a quick shell
+  was kept, closed or moved is discarded, and a new request replaces it.
 
 ## Visual layout editor and switched panes
 

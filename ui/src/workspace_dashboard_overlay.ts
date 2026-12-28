@@ -23,6 +23,8 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   activeWorkspaceSaveLabel: () => string | undefined;
   activeSessionScopes: () => ReadonlySet<string>;
   activeSessionLeafOrder?: () => readonly string[];
+  quickShellScope?: () => string | undefined;
+  listedQuickShell?: (draftScope: string) => Readonly<{ workspaceScope?: string }> | undefined;
   canAddSessionPane: (session: DashboardSession) => boolean;
   onOpenWorkspace: (record: WorkspaceRecord) => Promise<WorkspaceSwitchOutcome>;
   onEditActiveWorkspace: () => void;
@@ -164,6 +166,8 @@ export class WorkspaceDashboardOverlay {
         activeWorkspaceSaveLabel: this.options.activeWorkspaceSaveLabel,
         activeSessionScopes: this.options.activeSessionScopes,
         ...(this.options.activeSessionLeafOrder ? { activeSessionLeafOrder: this.options.activeSessionLeafOrder } : {}),
+        ...(this.options.quickShellScope ? { quickShellScope: this.options.quickShellScope } : {}),
+        ...(this.options.listedQuickShell ? { listedQuickShell: this.options.listedQuickShell } : {}),
         canAddSessionPane: this.options.canAddSessionPane,
         onClose: () => this.close("close"),
         onOpenWorkspace: this.options.onOpenWorkspace,

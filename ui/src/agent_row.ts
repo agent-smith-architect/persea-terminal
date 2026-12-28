@@ -22,8 +22,9 @@ import {
 import { compactDirectoryTail, compactRelativeAge, type AgentGroupableItem, type AgentWorkspaceGroup } from "./agent_groups";
 import { isApplePlatform } from "./terminal_links_ui";
 import type { DashboardSession } from "./dashboard";
+import type { AgentTerminal, QuickShellPlace } from "./ephemeral_agents";
 import type { ReviewComposerStageResult } from "./file_review_notes";
-import { checkIcon, continuationIcon, copyIcon, editIcon, forkIcon, insertIcon, moonIcon, moreDotsIcon, spawnIcon, workspaceFolderIcon } from "./workspace_icons";
+import { checkIcon, continuationIcon, copyIcon, editIcon, forkIcon, insertIcon, keepIcon, moonIcon, moreDotsIcon, shellIcon, spawnIcon, workspaceFolderIcon } from "./workspace_icons";
 
 export type AgentRefInsertResult = boolean | ReviewComposerStageResult | "target_changed";
 
@@ -44,8 +45,8 @@ export function describeAgentRefInsertFailure(
 
 export type AgentPaneState = "live" | "sleeping" | "waking";
 
-export type AgentRowModel = Readonly<{
-  session: DashboardSession;
+export type AgentRowModel<T extends AgentTerminal = DashboardSession> = Readonly<{
+  session: T;
   rowId: string;
   href: string;
   selectable: boolean;
@@ -53,7 +54,9 @@ export type AgentRowModel = Readonly<{
   currentLabel?: string; // "Active" (workspace focused pane) | "Current" (standalone)
   inPane?: boolean;      // true if open in sibling pane of same workspace
   paneState?: AgentPaneState;
-  ephemeral?: boolean;
+  // Set for a quick shell: the page it belongs to when that is another one,
+  // and whether choosing it brings it here.
+  quickShell?: QuickShellPlace;
   finished?: boolean;    // transitioned working -> idle while pane was not viewed
   aliasOverride?: string;
   editing?: boolean;
@@ -74,21 +77,22 @@ export type AgentInsertTarget = Readonly<{
   scope: string;
 }>;
 
-export type AgentRowCallbacks = Readonly<{
-  onActivate: (session: DashboardSession, event: MouseEvent) => void;
-  onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
-  onEdit?: (session: DashboardSession, trigger: HTMLButtonElement) => void;
+export type AgentRowCallbacks<T extends AgentTerminal = DashboardSession> = Readonly<{
+  onActivate: (session: T, event: MouseEvent) => void;
+  onInsertRef?: (text: string, session: T, expectedScope?: string) => AgentRefInsertResult;
+  onEdit?: (session: T, trigger: HTMLButtonElement) => void;
+  onKeep?: (session: T) => void;
   onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
 }>;
 
-export type AgentRowHandle = Readonly<{
+export type AgentRowHandle<T extends AgentTerminal = DashboardSession> = Readonly<{
   element: HTMLDivElement;
   mainLink: HTMLAnchorElement;
   editButton?: HTMLButtonElement;
-  update: (model: AgentRowModel) => void;
+  update: (model: AgentRowModel<T>) => void;
   setKeyboardActive: (active: boolean) => void;
   triggerInsertRef: () => void;
   triggerCopyRef: () => Promise<boolean>;
@@ -230,11 +234,11 @@ function setFeedbackIcon(
  * top-bar Agents dropdown and the pane SessionSwitcher's Agents tab.
  * Uses DOM node creation only with a fixed action slot so titles align identically across rows.
  */
-export function createAgentRow(
-  initial: AgentRowModel,
-  callbacks: AgentRowCallbacks,
+export function createAgentRow<T extends AgentTerminal = DashboardSession>(
+  initial: AgentRowModel<T>,
+  callbacks: AgentRowCallbacks<T>,
   doc: Document = document,
-): AgentRowHandle {
+): AgentRowHandle<T> {
   let model = initial;
   const root = doc.createElement("div");
   root.className = "persea-agent-row";
@@ -284,6 +288,19 @@ export function createAgentRow(
     actions.append(insertBtn, copyBtn, editBtn);
   } else {
     actions.append(insertBtn, copyBtn);
+  }
+  const keepBtn = callbacks.onKeep ? doc.createElement("button") : undefined;
+  if (keepBtn) {
+    keepBtn.type = "button";
+    keepBtn.className = "persea-agent-row__act";
+    keepBtn.dataset.refAction = "keep";
+    keepBtn.append(keepIcon(undefined, doc));
+    keepBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      callbacks.onKeep?.(model.session);
+    });
+    actions.insertBefore(keepBtn, insertBtn);
   }
   root.append(mainLink, actions);
 
@@ -533,7 +550,7 @@ export function createAgentRow(
     return pill;
   };
 
-  const update = (next: AgentRowModel): void => {
+  const update = (next: AgentRowModel<T>): void => {
     model = next;
     const { session } = next;
     const nowMs = next.nowMs ?? Date.now();
@@ -551,7 +568,8 @@ export function createAgentRow(
       })
       : (session.aliases[0]?.displayAlias || session.name);
     const secondaryTmux = primaryName !== session.name && !primaryName.endsWith(` in ${session.name}`) ? session.name : "";
-    const showTmux = Boolean(secondaryTmux);
+    // A quick shell's name is generated and says nothing about it.
+    const showTmux = Boolean(secondaryTmux) && !next.quickShell;
 
     root.dataset.sessionScope = session.draftScope;
     if (agent?.handle) root.dataset.agentHandle = agent.handle;
@@ -609,7 +627,6 @@ export function createAgentRow(
       pills.push(makePill("Done", "done"));
     }
     const roleText = agentRoleLabel(agent?.role);
-    if (next.ephemeral) pills.push(makePill("Quick shell"));
     if (roleText && roleText !== "Quick shell") pills.push(makePill(roleText));
     if (!next.current && !next.selectable && !next.openInNewTab) pills.push(makePill("No browser access"));
     pillsWrap.replaceChildren(...pills);
@@ -659,6 +676,13 @@ export function createAgentRow(
     if (next.showServerLabel && next.serverDisplayLabel) {
       parts.push(makePart(next.serverDisplayLabel));
     }
+    if (next.quickShell?.label) {
+      // Where it opens comes before the handle and folder, which the tooltip has.
+      const { label, moves, unknown } = next.quickShell;
+      const place = moves ? `Moves here from ${label}` : label;
+      const title = unknown ? "Its broker is an earlier release that does not name the workspace" : moves ? place : `Opens in ${label}`;
+      parts.splice(1, parts.length, makePart(place, "persea-agent-row__place", undefined, title));
+    }
     line2.replaceChildren(...parts);
 
     // Fixed action slot: Insert ref + Copy ref + Edit (when callback provided).
@@ -675,6 +699,13 @@ export function createAgentRow(
     }
     copyBtn.title = `Copy reference to ${primaryName}`;
     copyBtn.setAttribute("aria-label", `Copy reference to ${primaryName}`);
+    if (keepBtn) {
+      keepBtn.hidden = !next.quickShell;
+      if (next.quickShell) root.dataset.hasKeepAction = "true";
+      else delete root.dataset.hasKeepAction;
+      keepBtn.title = `Keep ${primaryName} as a permanent session`;
+      keepBtn.setAttribute("aria-label", keepBtn.title);
+    }
     if (editBtn) {
       const canEdit = Boolean(agent?.handle);
       if (canEdit) {
@@ -745,7 +776,10 @@ export function renderAgentGroupHead<T extends AgentGroupableItem>(
   }
   head.dataset.headSig = sig;
   const children: HTMLElement[] = [];
-  children.push(workspaceFolderIcon(folderVariant, "persea-agent-group__icon", doc) as unknown as HTMLElement);
+  const icon = group.kind === "ephemeral"
+    ? shellIcon("persea-agent-group__icon", doc)
+    : workspaceFolderIcon(folderVariant, "persea-agent-group__icon", doc);
+  children.push(icon as unknown as HTMLElement);
   const name = doc.createElement("span");
   name.className = "persea-agent-group__name";
   name.textContent = group.label;
@@ -1122,6 +1156,8 @@ export function createPastAgentRow(
         ? "Already in this terminal"
         : blockedReason === "busy"
           ? "Terminal is open elsewhere"
+          : lastTerm?.alive && lastTerm.ephemeral
+            ? "Its quick shell is still running \u2014 open Quick Shell to use it"
           : "Terminal closed \u2014 copy its ref instead";
     const endedText = record.endedAt ? `Ended ${formatAgentTime(record.endedAt, nowMs)}` : "Ended";
     const tooltipLines = [
@@ -1158,6 +1194,12 @@ export function createPastAgentRow(
     endedPart.className = "persea-agent-row__part";
     endedPart.textContent = endedText;
     parts.push(endedPart);
+    if (lastTerm?.ephemeral) {
+      const shellPart = doc.createElement("span");
+      shellPart.className = "persea-agent-row__part persea-pill";
+      shellPart.textContent = "Quick shell";
+      parts.push(shellPart);
+    }
     if (next.workspaceLabel) {
       const wsPart = doc.createElement("span");
       wsPart.className = "persea-agent-row__part persea-agent-row__workspace";

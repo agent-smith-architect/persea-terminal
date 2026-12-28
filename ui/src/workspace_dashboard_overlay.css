@@ -182,6 +182,10 @@
   min-width: 5.75rem;
   white-space: nowrap;
 }
+.dashboard--overlay .session-open > .agent-card__open-terminal:not(.action-overlay-focus) {
+  flex-basis: auto;
+  width: auto;
+}
 
 @container (min-width: 30.0625rem) {
   .dashboard--overlay .session-open:empty {

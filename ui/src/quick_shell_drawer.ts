@@ -93,7 +93,6 @@ import {
   type EphemeralTarget,
 } from "./quick_shell_client";
 import {
-  EPHEMERAL_LAUNCH_PROVIDERS,
   agentProviderDescriptor,
   buildBasedOnPastAgentCommand,
   normalizeComparablePath,
@@ -103,8 +102,8 @@ import {
 } from "./agent_catalog";
 import {
   effectiveAgentLaunchCommand,
+  ephemeralLaunchProviders,
   isAgentOccupantEnabled,
-  isAgentProviderEnabled,
   readAgentPreferences,
   subscribeAgentPreferences,
   type AgentPreferences,
@@ -197,7 +196,13 @@ export type QuickShellDrawerOptions = Readonly<{
   resolveOpenDock?: (homeDock: QuickShellDock) => QuickShellDock;
   onRestoreWorkspaceFocus?: () => void;
   onPromoted?: (event: QuickShellPromotedEvent) => void;
+  /**
+   * The server no longer has a quick shell that it had, or has it in another
+   * workspace. An inventory read that started before this call is out of date.
+   */
+  onShellsChanged?: () => void;
   onOpenLineage?: (handle: string) => void;
+  onOpenAgentSettings?: () => void;
   onToast?: (message: string) => void;
   beginFileActivation?: () => number;
   onOpenFile?: (target: FileLinkTarget, anchor?: FileOpenAnchor) => boolean;
@@ -592,6 +597,7 @@ export class QuickShellDrawer {
   private earlyTypingDropped = false;
   private inFlightActions = 0;
   private mutationSeq = 0;
+  private announcedMove?: string;
   private readonly scrappedTombstones = new Map<string, number>();
   private scrapping = false;
   private promoting = false;
@@ -1351,6 +1357,21 @@ export class QuickShellDrawer {
   get isOpen(): boolean { return this.openState; }
   get isLive(): boolean { return this.liveEntryCount() > 0; }
   get liveCount(): number { return this.liveEntryCount(); }
+  /** The quick shell on screen, by its draft scope. */
+  get shownScope(): string | undefined { return this.openState ? this.activeId : undefined; }
+  /** True when this drawer already holds `draftScope` in its current workspace entries. */
+  hasLocalEntry(draftScope: string): boolean {
+    return this.entries.some((e) => e.id === draftScope);
+  }
+  /** A quick shell in any workspace, as the server last listed it. */
+  listedShell(draftScope: string): EphemeralShellSummary | undefined {
+    return this.lastServerResult?.shells.find((shell) => shell.draftScope === draftScope);
+  }
+  /** Asks the server for a fresh list started after this lookup began. */
+  async findShell(draftScope: string): Promise<EphemeralShellSummary | undefined> {
+    await this.refreshDiscoveryFresh();
+    return this.listedShell(draftScope);
+  }
   get isMinimized(): boolean { return !this.openState && this.isLive; }
   get dock(): QuickShellDock { return this.activeDock; }
   get homeDock(): QuickShellDock { return this.prefs.dock; }
@@ -1539,14 +1560,19 @@ export class QuickShellDrawer {
 
   /**
    * Opens the Quick Shell drawer and selects the ephemeral shell matching
-   * `draftScope` (moving it into the current workspace scope if needed). When
-   * `opts.openKeep` is set, opens that tab's Keep/Promote bar directly.
+   * `draftScope`. When `opts.openKeep` is set, opens that tab's Keep/Promote
+   * bar directly.
+   *
+   * A shell of another workspace moves here only if the operator was told so:
+   * `opts.movesFrom` is the scope that its row named. Otherwise the shell stays
+   * where it is, a notice names its workspace, and choosing it again moves it.
    */
   async focusShellByDraftScope(
     draftScope: string,
-    opts?: Readonly<{ openKeep?: boolean; beforeFocus?: () => void }>,
+    opts?: Readonly<{ openKeep?: boolean; movesFrom?: string; beforeFocus?: () => void }>,
   ): Promise<boolean> {
     if (this.disposed || !draftScope) return false;
+    let staysIn: string | undefined;
     opts?.beforeFocus?.();
     await this.open({ autoCreate: false });
     if (this.disposed) return false;
@@ -1555,17 +1581,27 @@ export class QuickShellDrawer {
       if (local) return local;
       const other = this.otherScopeShells.find((s) => s.draftScope === draftScope);
       if (other) {
+        const move = `${draftScope}\0${other.workspaceScope}`;
+        if (other.workspaceScope !== opts?.movesFrom && this.announcedMove !== move) {
+          this.announcedMove = move;
+          staysIn = other.workspaceScope === "standalone" ? "the standalone terminal"
+            : other.workspaceScope?.startsWith("scratch:") ? "a scratch workspace"
+              : this.options.resolveWorkspaceScopeLabel?.(other.workspaceScope ?? "") ?? "another workspace";
+          return undefined;
+        }
+        this.announcedMove = undefined;
         await this.moveOtherShellHere(other);
         if (this.disposed) return undefined;
         return this.entries.find((e) => e.id === draftScope);
       }
       return undefined;
     };
-    let entry = await locate();
+    let entry: QuickShellEntry | undefined = this.entries.find((e) => e.id === draftScope);
     if (!entry && !this.disposed) {
-      // If open() took the fast path (another shell was already attached here),
-      // discovery may still be stale for a shell launched on another device.
-      await this.refreshDiscovery();
+      // Refresh discovery before deciding whether to move a shell from another
+      // workspace so a stale cache on this device can never pull back a shell
+      // that another device moved elsewhere.
+      await this.refreshDiscoveryFresh();
       if (this.disposed) return false;
       entry = await locate();
     }
@@ -1573,7 +1609,9 @@ export class QuickShellDrawer {
       if (this.entries.length === 0) {
         this.closeAndReset(false);
       }
-      this.notifyToast("That quick shell is no longer running.");
+      this.notifyToast(staysIn
+        ? `That quick shell belongs to ${staysIn}. Choose it again to move it here.`
+        : "That quick shell is no longer running.");
       return false;
     }
     await this.selectEntry(entry.id, !opts?.openKeep);
@@ -1934,6 +1972,15 @@ export class QuickShellDrawer {
    * shells WITHOUT minting control handles and WITHOUT opening any WebSockets.
    * Updates amber dot / count badges immediately across reloads, tabs, and devices.
    */
+  private async refreshDiscoveryFresh(): Promise<"ok" | "partial" | "error"> {
+    if (this.disposed) return "error";
+    if (this.discoveryPromise) {
+      await this.discoveryPromise.catch(() => undefined);
+      if (this.disposed) return "error";
+    }
+    return this.refreshDiscovery();
+  }
+
   refreshDiscovery(
     prefetched?: EphemeralDiscoveryResult | EphemeralListResult,
   ): Promise<"ok" | "partial" | "error"> {
@@ -2017,6 +2064,7 @@ export class QuickShellDrawer {
         workspaceScope: scope,
       }, this.fetcher).then((outcome) => {
         if (!this.disposed && outcome.kind === "updated") {
+          this.options.onShellsChanged?.();
           this.broadcastSync({ type: "changed", senderId: this.senderId });
         }
       }).catch(() => undefined);
@@ -2050,7 +2098,6 @@ export class QuickShellDrawer {
     if (resolved) return resolved;
     if (scope === "standalone") return "Standalone terminal";
     if (scope.startsWith("scratch:")) return "Scratch workspace";
-    if (scope.startsWith("ws:")) return "Other workspace";
     return "Other workspace";
   }
 
@@ -2308,6 +2355,7 @@ export class QuickShellDrawer {
       if (failed.length > 0) {
         this.notifyToast("Some quick shells could not move to the saved workspace.");
       }
+      this.options.onShellsChanged?.();
       this.broadcastSync({ type: "changed", senderId: this.senderId });
       this.scheduleDiscoveryRefresh(150);
     } finally {
@@ -2323,6 +2371,7 @@ export class QuickShellDrawer {
     result: EphemeralDiscoveryResult | EphemeralListResult,
     opts: Readonly<{ fromDiscovery: boolean; suppressOpenClose?: boolean; fromCache?: boolean }>,
   ): { hasFault: boolean; removedAttached: QuickShellEntry[] } {
+    const listedBefore = opts.fromCache ? [] : this.lastServerResult?.shells ?? [];
     if (!opts.fromCache) {
       this.lastServerResult = result;
     }
@@ -2438,6 +2487,12 @@ export class QuickShellDrawer {
         }
       }
     }
+
+    // Closed, kept or moved in another tab or on another device.
+    if (listedBefore.some((old) => {
+      const now = allLiveByScope.get(old.draftScope);
+      return !this.isTombstoned(old.draftScope) && (!now || now.workspaceScope !== old.workspaceScope);
+    })) this.options.onShellsChanged?.();
 
     const hadEntriesBefore = this.entries.length > 0;
     const removedAttached: QuickShellEntry[] = [];
@@ -3787,6 +3842,7 @@ export class QuickShellDrawer {
       this.clearShellFontOverride(id);
     }
     this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== id));
+    if (removed && !removed.provisional) this.options.onShellsChanged?.();
     if (this.pendingScrapId === id) {
       this.closeScrapConfirmBar();
     }
@@ -4047,6 +4103,7 @@ export class QuickShellDrawer {
   private removeParkedOrOtherEntry(draftScope: string): void {
     this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== draftScope);
     this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== draftScope));
+    this.options.onShellsChanged?.();
     for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
       const remaining = parkedList.filter((e) => {
         if (e.id !== draftScope) return true;
@@ -4141,6 +4198,7 @@ export class QuickShellDrawer {
       this.clearShellFontOverride(shell.draftScope);
       this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== shell.draftScope);
       this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== shell.draftScope));
+      this.options.onShellsChanged?.();
       for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
         const remaining = parkedList.filter((e) => {
           if (e.id !== shell.draftScope) return true;
@@ -4214,6 +4272,7 @@ export class QuickShellDrawer {
       this.patchCachedServerShells((shells) => shells.map((s) => (
         s.draftScope === shell.draftScope ? updatedSummary : s
       )));
+      this.options.onShellsChanged?.();
       let movedEntry: QuickShellEntry | undefined;
       for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
         const idx = parkedList.findIndex((e) => e.id === shell.draftScope);
@@ -4533,9 +4592,7 @@ export class QuickShellDrawer {
     const validKeys = new Set<string>();
     const desiredNodes: HTMLElement[] = [];
 
-    const enabledLaunchers = this.agentPrefs.enabled && this.targets.length > 0
-      ? EPHEMERAL_LAUNCH_PROVIDERS.filter((provider) => isAgentProviderEnabled(provider, this.agentPrefs))
-      : [];
+    const enabledLaunchers = this.targets.length > 0 ? ephemeralLaunchProviders(this.agentPrefs) : [];
     if (enabledLaunchers.length > 0) {
       const ctx = this.resolveNewAgentMenuContext();
       const atCap = ctx.target ? this.isTargetAtCapacity(ctx.target.realm, ctx.target.server) : true;
@@ -4573,6 +4630,19 @@ export class QuickShellDrawer {
             void this.launchEphemeralAgentFromCurrentContext(provider);
           });
           list.append(btn);
+        }
+        if (this.options.onOpenAgentSettings) {
+          const configure = doc.createElement("button");
+          configure.type = "button";
+          configure.className = "persea-quick-shell__menu-item persea-quick-shell__menu-item--configure";
+          configure.setAttribute("role", "menuitem");
+          configure.title = "Choose the command for each agent";
+          configure.textContent = "Configure\u2026";
+          configure.addEventListener("click", () => {
+            this.closeRealmMenu(false);
+            this.options.onOpenAgentSettings?.();
+          });
+          list.append(configure);
         }
         this.realmMenuAgentList = list;
         this.realmMenuAgentSig = launchSig;
@@ -5050,9 +5120,7 @@ export class QuickShellDrawer {
 
     // Show the ▾ disclosure whenever agent launchers, multiple realms, or other-workspace shells exist.
     const hasOther = this.otherScopeShells.length > 0;
-    const hasAgentLaunchers = this.agentPrefs.enabled
-      && this.targets.length > 0
-      && EPHEMERAL_LAUNCH_PROVIDERS.some((provider) => isAgentProviderEnabled(provider, this.agentPrefs));
+    const hasAgentLaunchers = this.targets.length > 0 && ephemeralLaunchProviders(this.agentPrefs).length > 0;
     const hideRealmMenu = !hasAgentLaunchers && this.targets.length <= 1 && !hasOther;
     if (this.newMenuBtn.hidden !== hideRealmMenu) {
       this.newMenuBtn.hidden = hideRealmMenu;

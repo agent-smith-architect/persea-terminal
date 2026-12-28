@@ -257,7 +257,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
-  onOpenAllAgents?: () => void;
+  onOpenAllAgents?: (query?: string) => void;
   onOpenAgent?: (target: TerminalIdentityAgentOpenTarget) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
@@ -362,7 +362,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
-  onOpenAllAgents?: () => void;
+  onOpenAllAgents?: (query?: string) => void;
   onOpenAgent?: (target: TerminalIdentityAgentOpenTarget) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
@@ -1018,6 +1018,16 @@ export class UnifiedPaneController {
     this.page.showNoticeToast(message);
   }
 
+  closeHeaderMenus(): void {
+    if (this.disposed) return;
+    this.page.closeHeaderMenus();
+  }
+
+  openAgentSettings(): void {
+    if (this.disposed) return;
+    this.page.openAgentSettings();
+  }
+
   openAgentSwitcher(): boolean {
     if (this.disposed) return false;
     return this.page.openAgentSwitcher();
@@ -1026,6 +1036,10 @@ export class UnifiedPaneController {
   setQuickShellState(state: UnifiedQuickShellUIState): void {
     if (this.disposed) return;
     this.page.setQuickShellState(state);
+  }
+
+  quickShellsChanged(): void {
+    if (!this.disposed) this.page.quickShellsChanged();
   }
 
   // Acquires an exclusive arbitration lock for desktop /terminal → scratch

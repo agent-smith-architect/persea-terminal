@@ -1,3 +1,4 @@
+import { inventoryEphemeralAgents, type EphemeralAgent } from "./ephemeral_agents";
 import type { DashboardInventory, DashboardSession } from "./dashboard";
 import { bindTapActivation } from "./tap_activation";
 import { compareSessionNames, knownOutputTime, outputActivityLabel } from "./session_metadata";
@@ -140,6 +141,8 @@ export type SessionSwitcherInventory = Readonly<{
   // The order of the read that produced this list (inventory_read_order.ts).
   readOrder?: number;
   favoritesRevision?: number;
+  // For the Agents menu and its counts. The switcher itself lists sessions.
+  ephemeralAgents?: readonly EphemeralAgent[];
 }>;
 export type SessionSwitcherRow = Readonly<{
   session: DashboardSession;
@@ -201,6 +204,7 @@ export function switcherInventory(inventory: DashboardInventory, readOrder: numb
     sessions: Object.freeze(groups.flatMap((group) => group.sessions)),
     groups: Object.freeze(groups),
     readOrder,
+    ephemeralAgents: inventoryEphemeralAgents(inventory),
     ...(inventory.favoritesRevision === undefined ? {} : { favoritesRevision: inventory.favoritesRevision }),
   });
 }

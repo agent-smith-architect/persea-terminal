@@ -592,10 +592,6 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
     width: min(24rem, calc(100vw - 2rem));
     max-width: none;
   }
-  .ws-cell__mount .persea-unified-identity__details[data-workspace-align="start"] {
-    left: 0;
-    right: auto;
-  }
   .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { flex: 0 1 auto; min-width: 2.5rem; max-width: 9rem; }
   .ws-cell__mount .persea-unified-toolbar__controls { flex: 0 0 auto; justify-content: flex-end; gap: .2rem; }
   .ws-cell__mount .persea-unified-toolbar button { min-width: 28px; min-height: 24px; height: 24px; padding: .08rem .3rem; }

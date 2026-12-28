@@ -41,8 +41,10 @@ const (
 	AgentWitnessUnavailable  = "unavailable"
 
 	// Broker capabilities negotiated via hello_ok for mixed-version safety.
-	BrokerCapabilityAgentWitness      = "agent_witness"
-	BrokerCapabilityAgentWitnessV2    = "agent_witness_v2"
+	BrokerCapabilityAgentWitness   = "agent_witness"
+	BrokerCapabilityAgentWitnessV2 = "agent_witness_v2"
+	// V3 is V2 with the workspace scope of each ephemeral session.
+	BrokerCapabilityAgentWitnessV3    = "agent_witness_v3"
 	BrokerCapabilityAgentSnapshot     = "agent_snapshot"
 	BrokerCapabilitySnapshotFacts     = "snapshot_facts"
 	BrokerCapabilityAgentInputPanePin = "agent_input_pane_pin"
@@ -141,7 +143,7 @@ type AgentOccupant struct {
 
 // AgentWitness is the private broker-to-front-door occupancy witness attached
 // to inventory rows only when negotiated via BrokerCapabilityAgentWitness or
-// BrokerCapabilityAgentWitnessV2. It is never forwarded verbatim to browser or
+// one of its later versions. It is never forwarded verbatim to browser or
 // external API responses.
 type AgentWitness struct {
 	PaneID       string `json:"pane_id,omitempty"`

@@ -63,11 +63,12 @@ import {
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
-import { AgentsMenu, type AgentsMenuPreviewTarget } from "./agents_menu";
+import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuPreviewTarget } from "./agents_menu";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import type { AgentInsertTarget, AgentPaneState } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { presentAgentState } from "./agent_catalog";
+import { syncAgentCommands } from "./agent_commands";
 import { isAgentOccupantEnabled, readAgentPreferences } from "./agent_preferences";
 import {
   AgentActivityTracker,
@@ -77,6 +78,7 @@ import {
   maybeDispatchAgentNotifications,
   orderedAttentionSessions,
   pickNextAttentionSession,
+  type AttentionJump,
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
@@ -99,9 +101,11 @@ import { FilePreviewDrawer } from "./file_preview_drawer";
 import { chooseAutoShift, claimSide, estimatePanelWidthPx, placeOnOpen, type HorizontalRect, type HorizontalSide, type SidePanelAdapter } from "./panel_placement";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { NotesDrawer } from "./notes_drawer";
+import { inventoryEphemeralAgents, isEphemeralAgent, withAgentRecord, withListedScopes, workspaceIdOfScope, type AgentTerminal, type EphemeralAgent } from "./ephemeral_agents";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
 import { WorkspaceDashboardOverlay } from "./workspace_dashboard_overlay";
 import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
+import { hideHeaderMenu, raiseHeaderMenu, showHeaderMenu } from "./header_menu_layer";
 import type { FileLinkTarget, FileOpenAnchor } from "./terminal_links";
 
 // --- Posture. Authored in workspace_posture.ts, which
@@ -291,6 +295,7 @@ export class WorkspaceInventory {
   private current?: InventorySnapshot;
   private currentFetchedAtMs = 0;
   private agentMetadataDirty = false;
+  private changedAt = 0;
   private inflight?: Readonly<{ readOrder: number; promise: Promise<InventorySnapshot> }>;
   private requests = 0;
 
@@ -310,31 +315,23 @@ export class WorkspaceInventory {
   latestAgeMs(): number { return this.current && this.currentFetchedAtMs > 0 ? Math.max(0, Date.now() - this.currentFetchedAtMs) : Number.POSITIVE_INFINITY; }
   agentInventoryAgeMs(): number { return this.agentMetadataDirty ? Number.POSITIVE_INFINITY : this.latestAgeMs(); }
   invalidateAgentMetadata(): void { this.agentMetadataDirty = true; }
+  /**
+   * This page changed a session: it kept, closed or moved a quick shell. A read
+   * that started before now shows the old state, so it can no longer become the
+   * current snapshot, and its callers wait for a read that starts after now.
+   */
+  invalidate(): void { this.changedAt = nextInventoryReadOrder(); }
   patchAgentRecord(record: AgentRegistryRecord): boolean {
     if (!this.current) return false;
     let changed = false;
     const realms = this.current.inventory.realms.map((realm) => {
       let realmChanged = false;
       const servers = realm.servers.map((server) => {
-        let serverChanged = false;
-        const sessions = server.sessions.map((session) => {
-          if (session.agent?.handle !== record.handle) return session;
-          serverChanged = true;
-          const nextRev = Number.parseInt(record.revision, 10);
-          const { alias: _prevAlias, lineage: _prevLineage, ...rest } = session.agent;
-          return {
-            ...session,
-            agent: Object.freeze({
-              ...rest,
-              ...(record.alias ? { alias: record.alias } : {}),
-              ...(record.lineage ? { lineage: record.lineage } : {}),
-              ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
-            }),
-          };
-        });
-        if (!serverChanged) return server;
+        const sessions = withAgentRecord(server.sessions, record);
+        const ephemeralAgents = withAgentRecord(server.ephemeralAgents ?? [], record);
+        if (sessions === server.sessions && ephemeralAgents === (server.ephemeralAgents ?? ephemeralAgents)) return server;
         realmChanged = true;
-        return { ...server, sessions };
+        return { ...server, sessions, ephemeralAgents };
       });
       if (!realmChanged) return realm;
       changed = true;
@@ -425,6 +422,7 @@ export class WorkspaceInventory {
     readAfter = 0,
     target?: InventorySnapshotTarget,
   ): Promise<InventorySnapshot> {
+    readAfter = Math.max(readAfter, this.changedAt);
     if (this.current && this.current.generation > newerThan && this.current.readOrder > readAfter) {
       if (target) {
         if (this.isCurrentFreshForHandles()) {
@@ -445,6 +443,7 @@ export class WorkspaceInventory {
       const startedAtMs = Date.now();
       const shared = new AbortController();
       const promise: Promise<InventorySnapshot> = this.fetch(shared.signal).then((inventory) => {
+        if (readOrder < this.changedAt) return this.snapshot(undefined, -1);
         // A read that started earlier never replaces a later read's result;
         // its callers receive the later one.
         if (!this.current || readOrder > this.current.readOrder) {
@@ -1152,7 +1151,7 @@ export class WorkspacePage {
   private agentsMenu?: AgentsMenu;
   private agentPreviewTarget?: AgentsMenuPreviewTarget;
   private readonly agentTracker = new AgentActivityTracker();
-  private lastAttentionJumpScope?: string;
+  private lastAttentionJump?: AttentionJump;
   private workspaceBaseTitle = "Persea Terminal";
   private workspaceAttentionCount = 0;
   private preferenceSub?: OperatorPreferenceSubscription;
@@ -1243,6 +1242,7 @@ export class WorkspacePage {
     // here would let a browser privacy refusal abort the whole workspace before
     // the server/default fallback can render.
     this.preferences = options.preferences ?? new OperatorPreferencesService();
+    syncAgentCommands(this.preferences);
     this.preferenceSub = this.preferences.subscribe((snap) => {
       applyWorkspaceTheme(snap.preferences.theme);
       this.syncSleepPresentation();
@@ -1916,7 +1916,6 @@ export class WorkspacePage {
       quickShellBtn.hidden = this.quickShellTargets.length === 0;
       quickShellBtn.addEventListener("click", () => {
         this.closeDashboardOverlay(false);
-        this.agentsMenu?.close(false);
         void this.toggleQuickShell();
       });
       this.quickShellButton = quickShellBtn;
@@ -1933,7 +1932,6 @@ export class WorkspacePage {
         notesBtn.title = "Open Notes drawer (Alt+Shift+F6, then N)";
         notesBtn.addEventListener("click", () => {
           this.closeDashboardOverlay(false);
-          this.agentsMenu?.close(false);
           this.toggleNotesDrawer();
         });
         this.notesButton = notesBtn;
@@ -1948,7 +1946,6 @@ export class WorkspacePage {
         filesBtn.title = "Open file browser drawer (Alt+Shift+F6, then F)";
         filesBtn.addEventListener("click", () => {
           this.closeDashboardOverlay(false);
-          this.agentsMenu?.close(false);
           this.toggleFileDrawer();
         });
         this.filesButton = filesBtn;
@@ -1992,16 +1989,22 @@ export class WorkspacePage {
       toolsGroup.append(nextAttnBtn);
 
       if (this.onAgentPatchedListener) {
-      this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
-      this.onAgentPatchedListener = undefined;
-    }
-    this.agentsMenu?.dispose();
+        this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
+        this.onAgentPatchedListener = undefined;
+      }
+      this.agentsMenu?.dispose();
       const agentsMenu = new AgentsMenu({
         doc: this.win.document,
         win: this.win,
         host: "workspace",
         trigger: agentsBtn,
         getSessions: () => this.allInventorySessions(),
+        quickShells: {
+          agents: () => this.quickShellAgents(),
+          scope: () => this.currentQuickShellScope(),
+          shown: () => this.quickShellDrawer?.shownScope,
+          open: (agent, keep) => { void this.openQuickShell(agent.draftScope, keep, undefined, true); },
+        },
         getInventoryAgeMs: () => this.inventory.agentInventoryAgeMs(),
         getCurrentWorkspace: () => this.currentAgentGroupWorkspace(),
         getSavedWorkspaces: () => this.orderedWorkspaces(),
@@ -2026,7 +2029,7 @@ export class WorkspacePage {
         onFocusCurrentPane: (session) => {
           this.focusSiblingByScope(session.draftScope);
         },
-        onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
+        onInsertRef: (text, _session, expectedScope) => {
           const bridge = this.buildWorkspaceComposerBridge(() => undefined);
           const currentTargetId = bridge.getDefaultTargetId?.();
           if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return "target_changed";
@@ -2051,9 +2054,7 @@ export class WorkspacePage {
         onOpenLineage: (handle) => {
           this.ensureDashboardOverlay()?.open({ section: "agents", view: "lineage", agent: handle });
         },
-        onOpenAgentSettings: () => {
-          this.ensureDashboardOverlay()?.open();
-        },
+        onOpenAgentSettings: () => this.openAgentSettings(),
         onBeforeOpen: () => {
           this.closeDashboardOverlay(false);
           this.closeUsagePopover();
@@ -2070,9 +2071,6 @@ export class WorkspacePage {
         },
       });
       this.agentsMenu = agentsMenu;
-      if (this.onAgentPatchedListener) {
-        this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
-      }
       this.onAgentPatchedListener = (event: Event) => {
         if (this.torndown) return;
         const record = (event as CustomEvent<AgentRegistryRecord>).detail;
@@ -3003,11 +3001,13 @@ export class WorkspacePage {
       if (active instanceof Node && picker.contains(active) && this.designated) {
         this.focusPane(this.designated, !coarse);
       }
-      picker.hidden = true;
+      hideHeaderMenu(picker);
       delete picker.dataset.wsPickerMode;
     } else {
-      picker.hidden = false;
+      if (mode === "inline" && picker.dataset.wsPickerMode === "overlay") hideHeaderMenu(picker);
       picker.dataset.wsPickerMode = mode;
+      if (mode === "overlay") showHeaderMenu(picker, { fitContent: true });
+      else picker.hidden = false;
     }
   }
 
@@ -3116,7 +3116,7 @@ export class WorkspacePage {
   // One shared inventory refresh updates only presentation detail on the
   // already mounted exact-incarnation controllers. It cannot create, replace,
   // reconnect, mint, take over, send input, resize, or mutate a terminal.
-  async refreshPresentation(snapshot?: InventorySnapshot): Promise<void> {
+  async refreshPresentation(snapshot?: InventorySnapshot, fromDrawer = false): Promise<void> {
     if (this.torndown) return;
     let current = snapshot;
     if (!current) {
@@ -3129,7 +3129,7 @@ export class WorkspacePage {
     if (this.win.document.visibilityState === "visible") {
       this.syncAllPaneIdentities(current);
       this.refreshStaleSleepingPanes(current);
-      if (this.quickShellDrawer?.isOpen) {
+      if (!fromDrawer && this.quickShellDrawer?.isOpen) {
         void this.quickShellDrawer.refreshDiscovery();
       }
     } else if (shouldPollHiddenAgentNotifications(readAgentPreferences(safeLocalStorage(this.win) ?? null), this.win)) {
@@ -3379,7 +3379,8 @@ export class WorkspacePage {
       this.syncPanePickerVisibility();
     }
     this.switcherOpen = open;
-    this.switcherMenu.hidden = !open;
+    if (open) showHeaderMenu(this.switcherMenu);
+    else hideHeaderMenu(this.switcherMenu);
     this.switcherTrigger.setAttribute("aria-expanded", String(open));
     if (!open) {
       this.switcherKeyboardActiveId = undefined;
@@ -4726,6 +4727,28 @@ export class WorkspacePage {
     this.switcherTrigger?.focus({ preventScroll: true });
   }
 
+  // Keep the editor in the top layer at every viewport size so a docked
+  // Quick Shell or side drawer can never paint over it, including on narrow
+  // touch tablets or across resizes while editing.
+  private showEditorSurface(editor: HTMLElement): void {
+    showHeaderMenu(editor);
+  }
+
+  // A drawer that opens enters the top layer above every menu already there.
+  // Menus close; the editor can hold a name or note that is not saved yet, so
+  // it stays open and moves back on top.
+  private yieldHeaderMenusToDrawer(): void {
+    this.agentsMenu?.close(false);
+    this.closeUsagePopover();
+    if (this.switcherOpen) this.setWorkspaceSwitcherOpen(false);
+    if (this.pickerOverlayOpen) {
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+    }
+    for (const pane of this.panes.values()) pane.controller?.closeHeaderMenus();
+    if (this.editor) raiseHeaderMenu(this.editor);
+  }
+
   private beginSavingAs(): void {
     if (!this.isScratch() || this.saving || this.savingAs || !this.options.workspaceAPI || !this.editor) return;
     const tree = this.workingTree ?? this.view?.tree();
@@ -4747,7 +4770,7 @@ export class WorkspacePage {
     this.savingAs = false;
     this.saveAsName = undefined;
     if (this.editor) {
-      this.editor.hidden = true;
+      hideHeaderMenu(this.editor);
       this.editor.replaceChildren();
     }
     this.renderPanePicker();
@@ -4757,7 +4780,7 @@ export class WorkspacePage {
     const editor = this.editor;
     const tree = this.workingTree ?? this.view?.tree();
     if (!editor || !tree || !this.isScratch()) return;
-    editor.hidden = false;
+    this.showEditorSurface(editor);
     editor.setAttribute("aria-label", "Save scratch as workspace");
 
     const bar = element("div", "ws-editor__bar");
@@ -4856,7 +4879,7 @@ export class WorkspacePage {
       this.editSession = undefined;
       this.flushParkedPanes("undo");
       if (this.editor) {
-        this.editor.hidden = true;
+        hideHeaderMenu(this.editor);
         this.editor.replaceChildren();
       }
       this.setWorkspaceDocumentTitle(`${created.name} · Persea Terminal`);
@@ -5614,7 +5637,7 @@ export class WorkspacePage {
       workspaceNamesForSession: (target: DashboardSession) => this.workspaceNamesForSession(target),
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
-      onOpenAllAgents: () => { this.ensureDashboardOverlay()?.open({ section: "agents" }); },
+      onOpenAllAgents: (query) => { this.ensureDashboardOverlay()?.open({ section: "agents", ...(query ? { query } : {}) }); },
       onOpenAgent: (target) => {
         this.ensureDashboardOverlay()?.open({
           section: "agents",
@@ -7261,7 +7284,7 @@ export class WorkspacePage {
     this.view.setDividersInteractive(!coarse);
     this.view.setDockingEnabled(!coarse);
     this.editButton?.setAttribute("aria-expanded", "false");
-    if (this.editor) this.editor.hidden = true;
+    if (this.editor) hideHeaderMenu(this.editor);
     this.renderPanePicker();
     return true;
   }
@@ -7471,7 +7494,7 @@ export class WorkspacePage {
         focusMemory = { kind: "editor" };
       }
     }
-    editor.hidden = false;
+    this.showEditorSurface(editor);
     editor.setAttribute("aria-label", "Edit workspace");
     const snapshot = this.inventory.latest();
     const isPlainEnter = (event: KeyboardEvent): boolean =>
@@ -8551,6 +8574,7 @@ export class WorkspacePage {
           this.syncPanelHeaderPills();
         },
         onPresentationChange: (open) => {
+          if (open) this.yieldHeaderMenusToDrawer();
           const qs = this.quickShellDrawer;
           if (open && qs && !qs.isPhone && (qs.dock === "left" || qs.dock === "right")) {
             claimSide(this.sidePanelAdapters(), "quick-shell", qs.dock, "open");
@@ -8559,6 +8583,13 @@ export class WorkspacePage {
         },
         onStateChange: (state) => {
           this.syncQuickShellButton(state);
+        },
+        // An agent whose shell closed must not stay in the list, or keep counting
+        // as waiting, until the next poll. The drawer knows already; reloading it
+        // here would take tabs away while they are being used.
+        onShellsChanged: () => {
+          this.inventory.invalidate();
+          void this.refreshPresentation(undefined, true);
         },
         onRestoreWorkspaceFocus: () => {
           if (this.torndown || !this.designated) return;
@@ -8570,6 +8601,7 @@ export class WorkspacePage {
         onOpenLineage: (handle) => {
           this.ensureDashboardOverlay()?.open({ section: "agents", agent: handle, view: "lineage" });
         },
+        onOpenAgentSettings: () => this.openAgentSettings(),
         onToast: (message) => this.showQuickShellToast(message),
         ...(this.fileBrowserRealms.length > 0 ? {
           beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
@@ -8597,6 +8629,47 @@ export class WorkspacePage {
       this.quickShellDrawer = drawer;
     }
     return this.quickShellDrawer;
+  }
+
+  private readonly listedQuickShell = (draftScope: string) => this.quickShellDrawer?.listedShell(draftScope);
+
+  private quickShellAgents(): readonly EphemeralAgent[] {
+    if (this.quickShellTargets.length === 0) return [];
+    return withListedScopes(inventoryEphemeralAgents(this.inventory.latest()?.inventory), this.listedQuickShell);
+  }
+
+  // Opens a quick shell where it belongs. One that belongs to another saved
+  // workspace takes the operator there. Any other shell moves here, which its
+  // row said and the drawer reports.
+  private async openQuickShell(draftScope: string, openKeep: boolean, beforeFocus?: () => void, confirmedMove = false): Promise<boolean> {
+    const drawer = this.ensureQuickShellDrawer();
+    if (!drawer) return false;
+    const agent = this.quickShellAgents().find((candidate) => candidate.draftScope === draftScope);
+    // Always verify server-side scope for any shell not already attached in
+    // this drawer so a shell moved on another device is never pulled back.
+    const known = drawer.hasLocalEntry(draftScope) ? agent : await drawer.findShell(draftScope);
+    if (this.torndown) return false;
+    const homeId = workspaceIdOfScope(known?.workspaceScope);
+    const home = homeId !== this.record?.workspaceId
+      ? this.workspacesList.find((record) => record.workspaceId === homeId)
+      : undefined;
+    if (home) {
+      beforeFocus?.();
+      // The switch takes effect before its first await; its panes attach later.
+      void this.switchToWorkspace(home);
+      if (this.record?.workspaceId !== home.workspaceId) return false;
+    }
+    this.agentTracker.markViewed(agent?.agent.handle ?? draftScope);
+    const movesFrom = confirmedMove && agent && !agent.scopeUnknown && agent.workspaceScope ? agent.workspaceScope : undefined;
+    return drawer.focusShellByDraftScope(draftScope, {
+      openKeep,
+      ...(movesFrom ? { movesFrom } : {}),
+      ...(beforeFocus ? { beforeFocus } : {}),
+    });
+  }
+
+  private openAgentSettings(): void {
+    this.ensureDashboardOverlay()?.open({ section: "settings", panel: "agent-commands" });
   }
 
   private syncQuickShellButton(state: QuickShellStateChange): void {
@@ -8693,21 +8766,17 @@ export class WorkspacePage {
           ? `Kept as ${event.name} (from ${event.sourceWorkspaceLabel})`
           : `Kept as ${event.name}`,
       );
-      const prevGen = this.inventory.latest()?.generation ?? 0;
-      void this.inventory.snapshot(undefined, prevGen).catch(() => undefined);
       return;
     }
     if (!sameContext()) {
       this.showQuickShellToast(`Kept as ${event.name} (not split — switched away from ${originName})`);
-      const prevGen = this.inventory.latest()?.generation ?? 0;
-      void this.inventory.snapshot(undefined, prevGen).catch(() => undefined);
       return;
     }
     this.showQuickShellToast(`Kept as ${event.name}`);
-    const prevGen = this.inventory.latest()?.generation ?? 0;
     let snapshot: InventorySnapshot | undefined;
     try {
-      snapshot = await this.inventory.snapshot(undefined, prevGen);
+      // The drawer reported the change first, so this is a read from after it.
+      snapshot = await this.inventory.snapshot(undefined, -1);
     } catch {
       return;
     }
@@ -8826,6 +8895,7 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.filesButton?.setAttribute("aria-pressed", String(open));
+          if (open) this.yieldHeaderMenusToDrawer();
           if (open && this.fileDrawer) claimSide(this.sidePanelAdapters(), "files", this.fileDrawer.side, "open");
           this.syncPanelHeaderPills();
         },
@@ -8851,6 +8921,7 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.notesButton?.setAttribute("aria-pressed", String(open));
+          if (open) this.yieldHeaderMenusToDrawer();
           if (open && this.notesDrawer) claimSide(this.sidePanelAdapters(), "notes", this.notesDrawer.side, "open");
           this.syncPanelHeaderPills();
         },
@@ -8893,12 +8964,7 @@ export class WorkspacePage {
   }
 
   private activatePastAgentTerminal(record: AgentRegistryRecord): void {
-    const last = record.terminals[0];
-    if (!last || !last.alive) return;
-    const all = this.allInventorySessions();
-    const session = last.draftScope
-      ? all.find((s) => s.draftScope === last.draftScope)
-      : all.find((s) => s.realm === last.realm && s.server === last.server && s.name === last.name);
+    const session = findLiveSessionForPastRecord(record, this.allInventorySessions());
     if (!session) return;
     const currentWs = this.currentAgentGroupWorkspace();
     if (currentWs?.liveScopes.has(session.draftScope)) {
@@ -8941,8 +9007,7 @@ export class WorkspacePage {
     return out;
   }
 
-  private allInventorySessions(): readonly DashboardSession[] {
-    const snap = this.inventory.latest();
+  private allInventorySessions(snap = this.inventory.latest()): readonly DashboardSession[] {
     if (!snap) return [];
     const out: DashboardSession[] = [];
     for (const realm of snap.inventory.realms) {
@@ -9034,29 +9099,22 @@ export class WorkspacePage {
     const snap = snapshot ?? this.inventory.latest();
     if (!snap) return 0;
     const nowMs = Date.now();
-    const countedScopes = new Set<string>();
+    const terminals: AgentTerminal[] = this.quickShellAgents().filter((agent) => workspaceIdOfScope(agent.workspaceScope) === item.workspaceId);
     if (isCurrent) {
       for (const pane of this.panes.values()) {
         const sess = this.resolveSessionForPane(pane, snap);
-        if (!sess || countedScopes.has(sess.draftScope)) continue;
-        if (!isAgentOccupantEnabled(sess.agent, prefs)) continue;
-        if (presentAgentState(sess.agent, nowMs, sess.outputActivity).tone === "attention") {
-          countedScopes.add(sess.draftScope);
-        }
+        if (sess) terminals.push(sess);
       }
-      return countedScopes.size;
-    }
-    for (const entry of leafEntries(item.tree)) {
-      const resolved = resolveLeaf(snap, entry.leaf.session);
-      if (resolved.kind !== "resolved") continue;
-      const sess = resolved.session;
-      if (countedScopes.has(sess.draftScope)) continue;
-      if (!isAgentOccupantEnabled(sess.agent, prefs)) continue;
-      if (presentAgentState(sess.agent, nowMs, sess.outputActivity).tone === "attention") {
-        countedScopes.add(sess.draftScope);
+    } else {
+      for (const entry of leafEntries(item.tree)) {
+        const resolved = resolveLeaf(snap, entry.leaf.session);
+        if (resolved.kind === "resolved") terminals.push(resolved.session);
       }
     }
-    return countedScopes.size;
+    return new Set(terminals
+      .filter((terminal) => isAgentOccupantEnabled(terminal.agent, prefs)
+        && presentAgentState(terminal.agent, nowMs, terminal.outputActivity).tone === "attention")
+      .map((terminal) => terminal.draftScope)).size;
   }
 
   private syncSinglePaneAgentBadge(pane: PaneRuntime, snapshot?: InventorySnapshot): void {
@@ -9085,9 +9143,7 @@ export class WorkspacePage {
     if (this.torndown) return;
     const snap = snapshot ?? this.inventory.latest();
     const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
-    const sessions = snap
-      ? snap.inventory.realms.flatMap((realm) => realm.servers.flatMap((server) => server.sessions))
-      : [];
+    const terminals: readonly AgentTerminal[] = [...this.allInventorySessions(snap), ...this.quickShellAgents()];
     const viewedScopes = new Set<string>();
     const designatedPane = this.designated ? this.panes.get(this.designated) : undefined;
     const designatedLiveScope = designatedPane && designatedPane.cell.state().kind !== "sleeping"
@@ -9097,16 +9153,17 @@ export class WorkspacePage {
     if (windowFocused && !this.dashboardOverlay?.isOpen && designatedLiveScope) {
       viewedScopes.add(designatedLiveScope);
     }
+    if (windowFocused && !this.dashboardOverlay?.isOpen && this.quickShellDrawer?.shownScope) {
+      viewedScopes.add(this.quickShellDrawer.shownScope);
+    }
     const nowMs = Date.now();
-    const obs = this.agentTracker.observe(sessions, prefs, viewedScopes, nowMs);
+    const obs = this.agentTracker.observe(terminals, prefs, viewedScopes, nowMs);
     this.workspaceAttentionCount = obs.attentionSessions.length;
     this.applyWorkspaceDocumentTitle();
 
     if (this.nextAttentionButton) {
       const jumpableWaiting = prefs.enabled
-        ? (windowFocused && !this.dashboardOverlay?.isOpen && designatedLiveScope
-          ? obs.attentionSessions.filter((s) => s.draftScope !== designatedLiveScope)
-          : obs.attentionSessions)
+        ? obs.attentionSessions.filter((s) => !viewedScopes.has(s.draftScope))
         : [];
       const count = jumpableWaiting.length;
       const wasHidden = this.nextAttentionButton.hidden;
@@ -9144,11 +9201,15 @@ export class WorkspacePage {
     });
   }
 
-  private activateAgentSessionFromNotification(session: DashboardSession): void {
+  private activateAgentSessionFromNotification(session: AgentTerminal): void {
     if (this.torndown) return;
     this.agentTracker.markViewed(session.agent?.handle ?? session.draftScope);
     this.closeDashboardOverlay(false);
     this.agentsMenu?.close(false);
+    if (isEphemeralAgent(session)) {
+      void this.openQuickShell(session.draftScope, false);
+      return;
+    }
     if (this.focusSiblingByScope(session.draftScope)) return;
     const saved = this.orderedWorkspaces().find((ws) => leafEntries(ws.tree).some(
       (entry) =>
@@ -9163,20 +9224,34 @@ export class WorkspacePage {
     this.ensureDashboardOverlay()?.open({ section: "agents", ...(session.agent?.handle ? { agent: session.agent.handle } : {}) });
   }
 
+  /** The terminal the operator is in: the quick shell with focus, or else the active pane. */
+  private attentionScope(): string | undefined {
+    if (this.quickShellDrawer?.containsFocus()) return this.quickShellDrawer.shownScope;
+    const pane = this.designated ? this.panes.get(this.designated) : undefined;
+    return pane ? this.resolvedPaneScope(pane) : undefined;
+  }
+
   private jumpToNextAttentionAgent(): void {
     if (this.torndown) return;
     const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
     if (!prefs.enabled) return;
-    const sessions = this.allInventorySessions();
-    const ordered = orderedAttentionSessions(sessions, prefs);
+    const ordered = orderedAttentionSessions<AgentTerminal>([...this.allInventorySessions(), ...this.quickShellAgents()], prefs);
     if (ordered.length === 0) return;
-    const designatedPane = this.designated ? this.panes.get(this.designated) : undefined;
-    const currentScope = designatedPane ? this.resolvedPaneScope(designatedPane) : undefined;
-    const target = pickNextAttentionSession(ordered, currentScope, this.lastAttentionJumpScope);
+    const currentScope = this.attentionScope();
+    const target = pickNextAttentionSession(ordered, currentScope, this.lastAttentionJump);
     if (!target) return;
-    this.lastAttentionJumpScope = target.draftScope;
+    const jump: AttentionJump = { from: currentScope, to: target.draftScope };
+    this.lastAttentionJump = jump;
     this.closeDashboardOverlay(false);
     this.agentsMenu?.close(false);
+    if (isEphemeralAgent(target)) {
+      void this.openQuickShell(target.draftScope, false).then(() => {
+        // The shell can be in another workspace, which has an active pane of its own.
+        const pane = this.designated ? this.panes.get(this.designated) : undefined;
+        if (this.lastAttentionJump === jump) this.lastAttentionJump = { ...jump, from: pane ? this.resolvedPaneScope(pane) : undefined };
+      });
+      return;
+    }
     if (this.focusSiblingByScope(target.draftScope)) {
       return;
     }
@@ -9301,6 +9376,8 @@ export class WorkspacePage {
           }
           return scopes;
         },
+        quickShellScope: () => this.currentQuickShellScope(),
+        listedQuickShell: this.listedQuickShell,
         activeSessionLeafOrder: () => this.currentAgentGroupWorkspace()?.leafOrder ?? [],
         canAddSessionPane: (session: DashboardSession) => {
           const targetPane = this.activePaneForSplit();
@@ -9343,9 +9420,7 @@ export class WorkspacePage {
           return outcome;
         },
         onFocusQuickShell: async (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => {
-          const drawer = this.ensureQuickShellDrawer();
-          if (!drawer) return false;
-          return drawer.focusShellByDraftScope(draftScope, { ...(opts ?? {}), ...(beforeFocus ? { beforeFocus } : {}) });
+          return this.openQuickShell(draftScope, opts?.openKeep === true, beforeFocus);
         },
         onLaunchEphemeralAgent: async (req, beforeFocus) => {
           const drawer = this.ensureQuickShellDrawer();
