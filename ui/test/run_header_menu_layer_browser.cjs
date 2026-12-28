@@ -320,7 +320,7 @@ async function runStandalone(browser, watched) {
       for (const entry of PANE_MENUS) {
         const trigger = await clickReachable(phone.page, entry.trigger);
         if (!trigger) continue;
-        await phone.page.waitForTimeout(60);
+        await phone.page.locator(entry.menu).waitFor({ state: "visible" });
         assertOnTop(await inspectMenu(phone.page, entry.menu), `phone ${width}x${height} ${entry.name}`);
         await phone.page.keyboard.press("Escape");
         await phone.page.waitForFunction((sel) => document.querySelector(sel) === null, entry.menu);
