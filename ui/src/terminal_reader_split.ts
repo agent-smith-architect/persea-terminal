@@ -2,8 +2,10 @@ import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { CallFoldTracker, type CallFold, type FoldProjection } from "./terminal_call_folds";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
 import { resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
+import type { PreviewSource } from "./formatted_preview";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { extractNormalBufferLinkText, extractNormalBufferRangeRichCopy, extractNormalBufferRangeText, type RichCopyPayload } from "./terminal_rich_copy";
+import { answerAround, bufferRows } from "./terminal_answer";
 import { createXtermGridProbe } from "./terminal_typography";
 import { bindTapActivation } from "./tap_activation";
 
@@ -41,8 +43,8 @@ export type TerminalReaderSplitOptions = Readonly<{
   onOrientationChanged?: () => void;
   onProjectionChanged?: () => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
-  /** Shows the selected text formatted; `lead` is what stands left of it on its first row. */
-  onPreview: (text: string, lead: string) => void;
+  /** Shows text of the reader formatted. */
+  onPreview: (source: Omit<PreviewSource, "columns">) => void;
   getLinkResolveOptions?: () => LinkResolveOptions | undefined;
   onActivateLink?: (item: Readonly<{
     url: string;
@@ -204,9 +206,8 @@ export class TerminalReaderSplit {
     previewBtn.type = "button";
     previewBtn.className = "persea-unified-reader__btn persea-unified-reader__preview";
     previewBtn.textContent = "Preview";
-    previewBtn.hidden = true;
-    previewBtn.title = "Preview formatted reader selection";
-    previewBtn.setAttribute("aria-label", "Preview formatted reader selection");
+    previewBtn.title = "Preview formatted: the selection, or what the reader shows";
+    previewBtn.setAttribute("aria-label", previewBtn.title);
 
     const compactBtn = document.createElement("button");
     compactBtn.type = "button";
@@ -914,11 +915,17 @@ export class TerminalReaderSplit {
     const state = this.options.getSyncState() ?? this.lastSyncState;
     const terminal = state?.terminal;
     const range = this.currentBufferRange(state);
-    if (!this.openState || this.options.isClosed() || !terminal || !range) return;
-    const text = extractNormalBufferRangeText(terminal, range);
-    if (!text) return;
-    const row = terminal.buffer.normal.getLine(range.start.y);
-    this.options.onPreview(text, row?.translateToString(false, 0, range.start.x) ?? "");
+    if (!this.openState || this.options.isClosed() || !terminal) return;
+    const text = range ? extractNormalBufferRangeText(terminal, range) : "";
+    if (range && /\S/.test(text)) {
+      const row = terminal.buffer.normal.getLine(range.start.y);
+      this.options.onPreview({ text, lead: row?.translateToString(false, 0, range.start.x) ?? "" });
+      return;
+    }
+    const { left, top, bottom } = this.scroller.getBoundingClientRect();
+    const rowAt = (y: number): number => this.cellAtClientPoint(left, y, "cell")?.row ?? 0;
+    const { lines, firstLine } = answerAround(bufferRows(terminal.buffer.normal), rowAt(top + 1), rowAt(bottom - 1));
+    this.options.onPreview({ text: lines.join("\n"), firstLine });
   }
 
   dispose(): void {
@@ -1300,8 +1307,6 @@ export class TerminalReaderSplit {
     const hadSelection = this.barEl.dataset.hasSelection === "true";
     this.barEl.dataset.hasSelection = hasSel ? "true" : "false";
     const nextOpenLinkHidden = url === "";
-    // A link by itself has nothing to format, and a narrow bar has no room for both.
-    const nextPreviewHidden = !hasSel || url !== "";
     // If hiding or disabling a selection-scoped control would evict active
     // keyboard focus to document.body while Reader stays open, hand focus to
     // the Reader scroller FIRST so a subsequent Escape still closes Reader.
@@ -1311,7 +1316,6 @@ export class TerminalReaderSplit {
       && active instanceof Node
       && (
         (nextOpenLinkHidden && this.openLinkBtn.contains(active))
-        || (nextPreviewHidden && this.previewBtn.contains(active))
         || (!hasSel && this.copyBtn.contains(active))
       )
     ) {
@@ -1319,7 +1323,6 @@ export class TerminalReaderSplit {
     }
     this.copyBtn.disabled = !hasSel;
     this.openLinkBtn.hidden = nextOpenLinkHidden;
-    this.previewBtn.hidden = nextPreviewHidden;
     if (!hadSelection && hasSel) {
       this.controlsEl.scrollLeft = 0;
     }

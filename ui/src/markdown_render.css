@@ -117,7 +117,7 @@
   background: none;
 }
 
-/* --- Display math -------------------------------------------------------- */
+/* --- Math ---------------------------------------------------------------- */
 
 .persea-md-math {
   margin: 0.85em 0;
@@ -164,6 +164,34 @@
 .persea-md-math__stage > math:has(.persea-math-wide) {
   width: 100%;
   min-width: max-content;
+}
+
+/* In a sentence, a formula and its source are part of the line. One that is wider
+ * than the text cannot break, so it gets a row of its own and scrolls there. */
+.persea-md-math[data-math-inline] {
+  margin: 0;
+}
+
+.persea-md-math[data-math-inline] > .persea-md-math__source {
+  font: inherit;
+  white-space: inherit;
+}
+
+.persea-md-math[data-math-inline] > .persea-md-math__stage {
+  overflow: visible;
+  padding: 0;
+}
+
+.persea-md-math[data-math-inline] > .persea-md-math__stage > math {
+  width: auto;
+  margin: 0;
+}
+
+.persea-md-math[data-math-wide] > .persea-md-math__stage {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35em 1px;
 }
 
 /* Layout that Temml writes as inline styles; math_preview.ts maps each to a class. */

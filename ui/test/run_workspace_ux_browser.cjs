@@ -1576,8 +1576,8 @@ async function main() {
       assert.equal(focusAfterEscape.session, "ws01", `Escape close of Reader must restore focus to ws01 terminal: ${JSON.stringify(focusAfterEscape)}`);
       assert.equal(focusAfterEscape.isXtermTextarea, true, `Escape close of Reader must focus xterm textarea, not ${JSON.stringify(focusAfterEscape)}`);
 
-      // Reopen Reader, select text, focus Preview button (P2 #6), press Escape -> selection
-      // clears AND focus moves to Reader scroller (not body) so a second Escape closes Reader!
+      // Reopen Reader, select text, focus the Copy button (P2 #6), press Escape -> selection
+      // clears, which disables Copy, AND focus moves to Reader scroller (not body) so a second Escape closes Reader!
       // Also test P1 #5: holding Escape (repeat keydowns before keyup) MUST NOT leak ESC bytes
       // into the newly focused live terminal, whereas a subsequent fresh Escape DOES reach it.
       await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-quick-actions').click();
@@ -1585,17 +1585,18 @@ async function main() {
       await readerPanel.waitFor({ state: "visible" });
       await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll').focus();
       await page.keyboard.press("Shift+ArrowDown");
-      const previewBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__preview');
-      await previewBtn.waitFor({ state: "visible" });
-      await previewBtn.focus();
+      const readerCopyBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy');
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy:enabled').waitFor({ state: "visible" });
+      await readerCopyBtn.focus();
       await page.keyboard.press("Escape");
-      assert.equal(await previewBtn.isHidden(), true, "Escape while Preview is focused must clear selection and hide Preview");
-      const focusAfterPreviewClear = await page.evaluate(() => ({
+      assert.equal(await readerCopyBtn.isDisabled(), true, "Escape while Copy is focused must clear selection and disable Copy");
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__preview').isVisible(), true, "Preview needs no selection");
+      const focusAfterCopyClear = await page.evaluate(() => ({
         isReaderScroll: document.activeElement?.classList?.contains("persea-unified-reader__scroll") === true,
         tag: document.activeElement?.tagName ?? "",
       }));
-      assert.equal(focusAfterPreviewClear.isReaderScroll, true,
-        `clearing selection while Preview was focused must move focus to Reader scroller, not ${JSON.stringify(focusAfterPreviewClear)}`);
+      assert.equal(focusAfterCopyClear.isReaderScroll, true,
+        `clearing selection while Copy was focused must move focus to Reader scroller, not ${JSON.stringify(focusAfterCopyClear)}`);
 
       const snapBeforeHeldEsc = await snap();
       const ws01InputsBeforeEsc = (snapBeforeHeldEsc.attachments || [])

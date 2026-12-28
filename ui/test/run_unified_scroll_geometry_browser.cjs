@@ -1821,7 +1821,7 @@ async function checkScrollbackEviction() {
   const check = (ok, message) => { if (!ok) failures.push(message); };
   const previous = { rows: p.scrollbackRows, theme: p.activeThemeID, preview: p.showFormattedPreview };
   let preview;
-  p.showFormattedPreview = text => { preview = text.trimEnd(); };
+  p.showFormattedPreview = ({ text }) => { preview = text.trimEnd(); };
   const copyLive = async () => {
     let copied;
     const copy = p.copyToClips;
@@ -1840,7 +1840,9 @@ async function checkScrollbackEviction() {
     const copy = reader.extractSelectionRichCopy()?.plain.trimEnd();
     const painted = row === undefined ? undefined
       : reader.backdrop.element.querySelector(`[data-row="${row}"]`)?.textContent.trimEnd();
-    check(copy === text && preview === text && painted === text && reader.hasSelection() === (text !== undefined),
+    // Once the selection is evicted, Preview shows the rows in the reader instead.
+    const previewed = text === undefined ? typeof preview === "string" : preview === text;
+    check(copy === text && previewed && painted === text && reader.hasSelection() === (text !== undefined),
       label + ": " + JSON.stringify({ text, row, painted, copy, preview, selected: reader.hasSelection() }));
   };
   const enterAlt = "\x1b[?1049h\x1b[HALTERNATE";

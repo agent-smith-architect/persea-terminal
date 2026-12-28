@@ -3,7 +3,7 @@
 // the worker is slow, broken or no longer wanted. Real layout, CSP and review
 // selections are covered by run_file_browser.cjs and run_notes_browser.cjs.
 
-import { renderSafeMarkdown } from "../src/markdown_render";
+import { findFormulas, renderSafeMarkdown } from "../src/markdown_render";
 import {
   acquireMathPreviewClient,
   buildMathElement,
@@ -22,15 +22,20 @@ function assertEqual(actual: unknown, expected: unknown, message: string): void 
 
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 
-function render(markdown: string): FakeNode {
+function render(markdown: string, terminal?: number): FakeNode {
   const root = new FakeNode("article");
-  root.append(renderSafeMarkdown(markdown, { doc: fakeDoc }) as unknown as FakeNode);
+  root.append(renderSafeMarkdown(markdown, { doc: fakeDoc, ...(terminal === undefined ? {} : { terminal }) }) as unknown as FakeNode);
+  // Whatever a test renders, the search that needs no elements has to find the same formulas.
+  if (terminal !== undefined) {
+    const drawn = root.querySelectorAll("[data-math]").map(({ dataset }) => ({ first: Number(dataset.srcLineStart) - 1, last: Number(dataset.srcLineEnd) - 1 }));
+    assertEqual(findFormulas(markdown, terminal), drawn, `the lines of the formulas in: ${markdown.slice(0, 200)}`);
+  }
   return root;
 }
 
 /** Every block as `kind first-last text`, where the lines are those review notes anchor to. */
-function blocks(markdown: string): string[] {
-  return render(markdown).childNodes.map((node) => {
+function blocks(markdown: string, terminal?: number): string[] {
+  return render(markdown, terminal).childNodes.map((node) => {
     const marked = node.attrs.has("data-src-line-start") ? node : node.querySelector("[data-src-line-start]")!;
     const kind = node.attrs.has("data-math") ? "math" : node.querySelector(".persea-md-code__label")?.textContent ?? node.tag;
     const text = node.attrs.get("data-math") ?? (node.querySelector("pre") ?? node).textContent;
@@ -50,6 +55,18 @@ for (const [markdown, tex] of [
   ["$$a+b=c$$", "a+b=c"],
   ["  $$x$$", "x"],
   ["\\[\na \\\\[4pt]\nb\n\\]", "a \\\\[4pt]\nb"],
+  // Alone on its line, `\[` may stand as deep as a list puts it.
+  ...[4, 5, 6, 7, 8].map((depth) => [["\\[", "x_1", "\\]"].map((line) => `${" ".repeat(depth)}${line}`).join("\n"), "x_1"] as const),
+  ["\\[\nE[n](x) = 1\n\\]", "E[n](x) = 1"],
+  ["\\[ E[n](x) = 1 \\]", "E[n](x) = 1"],
+  ["$$\nE[n](x)\n$$", "E[n](x)"],
+  ["\\[E[n](x)\\]", "E[n](x)"],
+  ["\\[E[n](x/2) = 2\\]", "E[n](x/2) = 2"],
+  ["\\[E[n](0.5) = y\\]", "E[n](0.5) = y"],
+  ["\\[\\mathbb{E}[n](x/2) = \\operatorname{Var}[n](0.5)\\]", "\\mathbb{E}[n](x/2) = \\operatorname{Var}[n](0.5)"],
+  ["$$E[n](x/2)$$", "E[n](x/2)"],
+  ["$$\nrate = 2 x_1\n$$", "rate = 2 x_1"],
+  ["$$\nx = 1 \\text{ if the value is known}\n$$", "x = 1 \\text{ if the value is known}"],
 ] as const) {
   const lines = markdown.split("\n").length;
   assertEqual(blocks(markdown), [`math 1-${lines} ${tex}`], `display math: ${markdown}`);
@@ -77,6 +94,12 @@ for (const markdown of [
   "$$$$",
   "$$a\n=b$$",
   "\\[key=value\\]",
+  "\\[[a_b](./a_b.md)\\]",
+  "\\[see [a_b](./a_b.md) for x_1\\]",
+  "\\[![a_b](a_b.png)\\]",
+  "\\[[A-Z]+\\]",
+  "find . \\( -name a \\)",
+  "[ x^2 ]",
 ]) {
   assertEqual(render(markdown).querySelectorAll("[data-math]").length, 0, `not display math: ${markdown}`);
 }
@@ -91,6 +114,31 @@ assertEqual(
   ["p 1-7 We get $$ x^2 $$ and then $$ y^2 $$ in the end."],
   "the closing $$ of math that opens mid-line does not turn the prose after it into math",
 );
+for (const prose of ["So the value is", "where $n_i = 1$ counts", "Substituting x = 1, we get", "gives y_1 = 2, and"]) {
+  assertEqual(
+    blocks(`x^2\n$$\n\n${prose}\n\n$$\ny^2\n$$\n\nThe end`),
+    ["p 1-2 x^2 $$", `p 4-4 ${prose}`, "math 6-8 y^2", "p 10-10 The end"],
+    `text that starts inside $$ … $$ keeps its prose: ${prose}`,
+  );
+  assertEqual(blocks(`$$\n${prose}\n$$\ny^2\n$$`), [`p 1-2 $$ ${prose}`, "math 3-5 y^2"], `also without blank lines: ${prose}`);
+}
+for (const terminal of [undefined, 80]) {
+  for (const prose of ["Next:", "Next", "Substituting Y_i", "and so, for the rest:"]) {
+    assertEqual(
+      blocks(`x^2\n$$\n\n${prose}\n\n$$\ny^2\n$$`, terminal),
+      [`p 1-2 x^2${terminal ? "\n" : " "}$$`, `p 4-4 ${prose}`, "math 6-8 y^2"],
+      `a $$ that closes math above the text opens none, ${terminal ? "from a terminal" : "in a file"}: ${prose}`,
+    );
+  }
+  for (const prose of ["Next:", "Next", "and so, for the rest:"]) {
+    assertEqual(render(`x^2\n$$\n\n${prose}\n\n$$\ny^2`, terminal).querySelectorAll("[data-math]").length, 0, `also when the next formula is cut off as well: ${prose}`);
+  }
+  assertEqual(
+    blocks("$$\nrate = 2\n$$\n\nNext:\n\n$$\ny^2\n$$\n\n$$\nscore\n= 3\n$$", terminal).filter((block) => block.startsWith("math")),
+    ["math 1-3 rate = 2", "math 7-9 y^2", "math 11-14 score\n= 3"],
+    "but one that is complete may hold words",
+  );
+}
 assertEqual(render("As said:\n\n> \\[ a^2 \\]").querySelector("[data-math]")!.dataset.srcLineStart, "3", "a quoted formula keeps its own line");
 
 // --- Drawings ----------------------------------------------------------------
@@ -156,7 +204,7 @@ for (const [markdown, text] of [["# a", "a"], ["## a ##", "a"], ["# a # #", "a #
 }
 
 /** The inline grammar as one regular expression: exact, but far too slow for a long line. */
-const INLINE_RE = /`[^`\n]+`|!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*)/g;
+const INLINE_RE = /`[^`\n]+`|!\[[^\]]*\]\([^)\s]+\)|(?:(?<!\\)\[[^\]]+|(?<=\\)\[[^[\]]+)\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*)/g;
 
 /** What `text` should look like on the page, piece by piece. */
 function inlineByGrammar(text: string): string[] {
@@ -190,7 +238,7 @@ function testInline(): void {
   // Each of these once made the renderer read the rest of the line again at every step.
   const LONG = 128 * 1024;
   const fill = (part: string): string => part.repeat(Math.ceil(LONG / part.length));
-  for (const [name, text] of [
+  for (const [name, text, terminal] of [
     ["[", fill("[")],
     ["![", fill("![")],
     ["[a](", fill("[a](")],
@@ -199,10 +247,17 @@ function testInline(): void {
     ["a heading with a gap", `# a${fill(" ")}b`],
     ["a heading of #", `# ${fill("#")}x`],
     ["$$ and letters", `$$${fill("a")}$$`],
-  ] as const) {
+    ["\\( before one \\)", `${fill("\\( a ")}\\)`, 80],
+    ["\\( before one \\) and a command", `${fill("\\( a ")}\\) \\alpha`, 80],
+    ["\\( and commands before a quote", `${fill("\\(\\alpha ")}"\\)`, 80],
+    ["\\( that never closes", fill("\\(\\alpha "), 80],
+    ["\\( before links", `${fill("\\( E[n](x) ")}\\)`, 80],
+    ["links before one \\]", `\\[${fill("[a](/")}\\]`],
+    ["$$ around words", fill("$$\nrate\n"), 80],
+  ] as ReadonlyArray<readonly [string, string, number?]>) {
     const times = [0, 1, 2].map(() => {
       const start = performance.now();
-      render(text);
+      renderSafeMarkdown(text, { doc: fakeDoc, ...(terminal === undefined ? {} : { terminal }) });
       return performance.now() - start;
     });
     assertEqual(Math.min(...times) < 100, true, `128 KB of ${name} took ${times.map(Math.round).join(", ")} ms`);
@@ -219,6 +274,32 @@ assertEqual(
   ["ol 1-1 Run:", "Python 2-5 def f():\n    return 1", "ol 6-6 Done"],
   "a fence in a list loses the list's indent, not its own",
 );
+for (const terminal of [undefined, 80]) {
+  const where = terminal ? "from a terminal" : "in a file";
+  const LATEX = "\\[\nx^2\n\\]\n\n$$\ny^2\n$$";
+  const deep = (text: string, depth: number): string => text.replace(/^(?=.)/gm, " ".repeat(depth));
+  for (const [name, item, depth] of [
+    ["a numbered item", "1. Write this:", 4],
+    ["a bulleted item", "- Write this:", 4],
+    ["an item with a long number", "10. Write this:", 7],
+    ["an item of a nested list", "1. One\n   - Write this:", 8],
+    ["a nested item, after its own code", "- One\n\n  ```\n  1. x\n  ```\n\n  - Write this:", 6],
+  ] as const) {
+    const root = render(`${item}\n\n${deep(`\`\`\`latex\n${LATEX}\n\`\`\``, depth)}\n\n${deep("\\[\nz^2\n\\]", depth)}`, terminal);
+    assertEqual(root.querySelectorAll("[data-math]").map(({ dataset }) => dataset.math), ["z^2"], `code below ${name} holds no formulas, and ends, ${where}`);
+    assertEqual(root.querySelectorAll("pre").filter((pre) => pre.textContent === LATEX).length, 1, `and it loses the indent of the list, ${where}`);
+  }
+  assertEqual(render("1. a\n\n\t```\n\t\\[\n\tx\n\t\\]\n\t```", terminal).querySelectorAll("[data-math]").length, 0, `a tab is an indent too, ${where}`);
+  assertEqual(
+    blocks("- a\n\n  ```md\n      ```\n  \\[ x_1 = 2 \\]\n  ```\n\nEnd", terminal),
+    ["ul 1-1 a", "Markdown 3-6     ```\n\\[ x_1 = 2 \\]", "p 8-8 End"],
+    `a fence deeper than the item allows does not end the code, ${where}`,
+  );
+}
+for (const text of ["The text\n\n    ```\n    x\n    ```", "The text\n\n\t```\n\tx\n\t```", "- a\n\nThe text\n\n    ```\n    x\n    ```"]) {
+  assertEqual(render(text).querySelectorAll("pre").length, 0, `without a list around it, four spaces are no fence in a file: ${text}`);
+}
+assertEqual(blocks("The text\n\n     ```\n     \\[\n     x\n     \\]\n     ```", 80)[1], "Text 3-7 \\[\nx\n\\]", "in a terminal they are one");
 assertEqual(blocks("```\nplain\n```"), ["Text 1-3 plain"], "an unlabelled fence is named Text");
 assertEqual(blocks("```zig\nx\n```"), ["zig 1-3 x"], "an unknown language keeps its name");
 assertEqual(render("```mermaid\ngraph TD\n```").querySelectorAll("button").length, 0, "Mermaid brings its own frame");
@@ -247,10 +328,141 @@ async function testCopy(): Promise<void> {
   await until(() => status.textContent === "Copy failed", "Copy reports a refusal");
 }
 
+// --- Text from a terminal ----------------------------------------------------
+
+/** Wraps like an agent does: at blanks, with the rest of a paragraph below its first word. */
+function wrap(text: string, columns: number, hang = ""): string {
+  const rows = [""];
+  for (const word of text.split(" ")) {
+    const row = rows.at(-1)!;
+    if (row.trim() !== "" && row.length + 1 + word.length > columns) rows.push(hang + word);
+    else rows[rows.length - 1] = row + (row.trim() === "" ? "" : " ") + word;
+  }
+  return rows.join("\n");
+}
+const inlineMath = (root: FakeNode): (string | undefined)[] => root.querySelectorAll("[data-math-inline]").map((node) => node.dataset.math);
+
+const EXPECTATION = "\\mathbb E[Y_{ij}] = a_i\\left[c_j D_{ij}+f_{ij}\\right].";
+const ARROW = "g_j \\quad\\longrightarrow\\quad g_j(t_i,\\text{first},\\text{second})";
+for (const depth of [0, 2, 3, 5, 8]) {
+  const pad = " ".repeat(depth);
+  const text = ["The model is", "", `${pad}\\[`, `${pad}${EXPECTATION}`, `${pad}\\]`, "", "It becomes", "", `${pad}\\[`, `${pad}${ARROW}`, `${pad}\\]`].join("\n");
+  for (const terminal of [undefined, 80]) {
+    assertEqual(
+      blocks(text, terminal),
+      ["p 1-1 The model is", `math 3-5 ${EXPECTATION}`, "p 7-7 It becomes", `math 9-11 ${ARROW}`],
+      `formulas ${depth} columns deep, ${terminal ? "from a terminal" : "in a file"}`,
+    );
+  }
+}
+assertEqual(
+  blocks(["1. The first step:", "", "     \\[ x_1 = 2 \\]", "", "2. The second:", "", "       $$", "       x_2 = 3", "       $$", "", "3. Done"].join("\n"), 80),
+  ["ol 1-1 The first step:", "math 3-3 x_1 = 2", "ol 5-5 The second:", "math 7-9 x_2 = 3", "ol 11-11 Done"],
+  "formulas inside a list are drawn at any depth",
+);
+const CODE = "    \\[ x_1 = 2 \\]\n    $$\n    x\n    $$";
+assertEqual(blocks(`\`\`\`\n${CODE}\n\`\`\``, 80), [`Text 1-6 ${CODE}`], "code keeps its indentation");
+for (const terminal of [undefined, 80]) {
+  assertEqual(
+    render("1. a\n2. b\n\n\\[\nx_1\n\\]\n\n3. c\n4. d", terminal).querySelectorAll("ol").map((list) => list.getAttribute("start")),
+    [null, "3"],
+    "a list goes on counting after a formula",
+  );
+}
+
+const LONG_TEX = "\\mathbb E[Y_{ij}] = \\sum_{k=1}^{n} a_k \\left[ c_j D_{ij} + f_{ij} \\right] + \\frac{b_i}{1 + \\lambda_j} + \\operatorname{Var}(Z_{ij}) + \\varepsilon_{ij}";
+const SENTENCE = "Here the constant \\(\\lambda_j \\ge 0\\) shrinks every estimate towards the mean of its group, and the noise \\(\\varepsilon_{ij}\\) has the same variance in all of them, so \\(\\mathbb E[Y_{ij} \\mid a_i] = a_i\\) holds.";
+for (const columns of [58, 80]) {
+  const text = `${wrap(SENTENCE, columns)}\n\n  \\[\n${wrap(`  ${LONG_TEX}`, columns, "  ")}\n  \\]`;
+  const root = render(text, columns);
+  assertEqual(root.childNodes.map((node) => node.tag), ["p", "div"], `wrapped at ${columns} columns, it is one paragraph and one formula`);
+  assertEqual(root.childNodes[0]!.textContent, SENTENCE, `the paragraph reads as it was written, at ${columns} columns`);
+  assertEqual(inlineMath(root), ["\\lambda_j \\ge 0", "\\varepsilon_{ij}", "\\mathbb E[Y_{ij} \\mid a_i] = a_i"], `with its formulas, at ${columns} columns`);
+  assertEqual(root.childNodes[1]!.dataset.math!.replace(/\s+/g, " "), LONG_TEX, `the wrapped formula is whole, at ${columns} columns`);
+  assertEqual(render(text).querySelectorAll("[data-math-inline]").length, 0, "in a file, a formula in a sentence stays text");
+}
+assertEqual(inlineMath(render("# On \\(\\alpha\\)\n\n- \\(E[n](x) \\to 0\\)\n\na | b\n---|---\n\\(\\beta\\) | 2", 80)), ["\\alpha", "E[n](x) \\to 0", "\\beta"], "headings, lists and tables hold formulas too");
+
+for (const [text, expected] of [
+  ["\\(E[n](x/2) \\to 0\\) and \\(E[n](0.5) = \\mu\\)", ["E[n](x/2) \\to 0", "E[n](0.5) = \\mu"]],
+  ["find . \\( -name a \\) gives \\(\\alpha\\)", ["\\alpha"]],
+  ["first \\( and then \\(\\alpha\\)", ["\\alpha"]],
+  ["\\(\\begin{cases} a \\\\(b) \\end{cases}\\)", ["\\begin{cases} a \\\\(b) \\end{cases}"]],
+] as const) {
+  assertEqual(inlineMath(render(text, 80)), expected, `formulas in: ${text}`);
+}
+assertEqual(
+  findFormulas("the mean \\(\\mu_i\\) and \\(\\alpha +\n\\beta\\) hold\n\n> so is\n> \\(\\nu\\) and\n> \\[\n> x_1\n> \\]\n\n| a | \\(\\pi\\) |\n|---|---|\n| 1 | \\(\\rho\\) |", 30),
+  [[0, 0], [0, 1], [4, 4], [5, 7], [9, 9], [11, 11]].map(([first, last]) => ({ first, last })),
+  "every formula is found on its own lines",
+);
+{
+  // Files and notes show these as text, and must not make buttons of their arguments.
+  const links = (text: string): string[] => {
+    const root = new FakeNode("article");
+    root.append(renderSafeMarkdown(text, { doc: fakeDoc, onRelativeLink: () => undefined }) as unknown as FakeNode);
+    return [...root.querySelectorAll("button"), ...root.querySelectorAll("a")].map((link) => link.textContent);
+  };
+  assertEqual(links("where \\(E[n](x)\\), \\[Var[n](x/2)\\] and $$\\mathbb{E}[n](0.5)$$ hold"), [], "math is no link");
+  assertEqual(
+    links("un[link](a.md) \\(see [this](b.md)\\) $$E[n](x)$$ and[then](c.md) \\( [one](https://example.test/) \\[ x[two](d.md)"),
+    ["link", "this", "then", "two", "one"],
+    "a link beside math, inside brackets, or after one that never closes is still a link",
+  );
+}
+
+for (const text of [
+  "find . \\( -name a \\)",
+  "find . \\( -name '*.c' -o -name x \\) -newer y",
+  "sed 's/\\(a\\)/\\1/'",
+  "sed 's/\\(\\w+\\) \\(\\nb\\)/\\2/'",
+  "grep '\\(\\bfoo\\b\\)' x",
+  "\\[[A-Z]+\\]",
+  "      \\[[A-Z]+\\]",
+  "[ -f x ]",
+  "echo $$",
+  "\\$5",
+  "It costs $5 and $x$ is \\(x^2\\).",
+  "the escaped \\\\(\\alpha\\)",
+  "`\\(\\alpha\\)` in code",
+  "\\(\\alpha is never closed",
+]) {
+  const root = render(text, 80);
+  assertEqual(root.querySelectorAll("[data-math]").length, 0, `from a terminal, still text: ${text}`);
+  assertEqual(root.textContent.trim(), text.trim().replace(/`/g, ""), `and nothing is lost: ${text}`);
+}
+
+const FRACTION = "         a + b\nf(x)  =  ─────\n           c";
+const MATRIX = "    ⎡ 1  0 ⎤\nA = ⎢      ⎥\n    ⎣ 0  1 ⎦";
+const ALIGNED = "a      = b + c\nd + e  = f";
+const CONTINUED = "y = a\n    + b\n    + c";
+for (const [name, drawn] of [["a fraction", FRACTION], ["a short fraction", "    a\nx = ─\n    b"], ["a matrix", MATRIX], ["an aligned pair", ALIGNED], ["a sum over several rows", CONTINUED]] as const) {
+  const lines = drawn.split("\n").length;
+  assertEqual(blocks(`So:\n\n${drawn}\n\nDone`, 80), ["p 1-1 So:", `Text 3-${lines + 2} ${drawn}`, `p ${lines + 4}-${lines + 4} Done`], `${name} keeps its rows and columns`);
+}
+assertEqual(blocks("x = 1\ny = 2", 80), ["p 1-2 x = 1\ny = 2"], "short rows are not run together");
+assertEqual(blocks("x = 1\ny = 2"), ["p 1-2 x = 1 y = 2"], "as they are in a file");
+
+const PROSE = "The first estimate is the mean of all values in the group, and the second one also takes the noise into account.";
+assertEqual(blocks(wrap(PROSE, 58), 58), [`p 1-2 ${PROSE}`], "wrapped prose is one paragraph again");
+assertEqual(blocks(`${wrap(PROSE, 72)}\n\n${"x".repeat(78)}`, 80)[0], `p 1-2 ${PROSE}`, "also when it was wrapped a little early");
+assertEqual(
+  blocks(`These hold:\n${wrap(`• ${PROSE}`, 58, "  ")}\n• Short\n${wrap(`- ${PROSE}`, 58, "  ")}`, 58),
+  ["p 1-1 These hold:", `ul 2-4 ${PROSE}Short${PROSE}`],
+  "a list right below a sentence: `•` starts an item, and wrapped items are whole",
+);
+assertEqual(render(`• a\n• b`, 80).querySelectorAll("li").length, 2, "two bullets are two items");
+assertEqual(render(`• a\n• b`).querySelectorAll("li").length, 0, "but only in text from a terminal");
+assertEqual(
+  blocks(`- one\n    - ${wrap(PROSE, 50, "      ")}\n2. two`, 58),
+  [`ul 1-1 one${PROSE}`, "ol 5-5 two"],
+  "a nested list is a list, however deep",
+);
+
 // --- Formulas ----------------------------------------------------------------
 
 type Reply = { id: number; markup?: string; error?: string };
-type Job = { id: number; tex: string };
+type Job = { id: number; tex: string; inline?: boolean };
 const workerScope = globalThis as unknown as { postMessage: (reply: Reply) => void; onmessage: (event: { data: Job }) => void };
 const replies: Reply[] = [];
 
@@ -451,8 +663,26 @@ async function testClient(): Promise<void> {
   }
   {
     const { workers, enhance } = makeClient();
-    const { states } = await enhance(render(Array.from({ length: 66 }, (_, i) => `\\[ x_{${i}} \\]`).join("\n\n")));
-    assertEqual([states.filter((s) => s === "rendered").length, workers[0]!.jobs.length], [64, 64], "one render draws at most 64 formulas");
+    const { states } = await enhance(render(Array.from({ length: 514 }, (_, i) => `\\[ x_{${i}} \\]`).join("\n\n")));
+    assertEqual([states.filter((s) => s === "rendered").length, workers[0]!.jobs.length], [512, 512], "one render draws at most 512 formulas");
+  }
+  {
+    // A long answer: the cap on nodes must not cut in before the one on formulas.
+    const { enhance } = makeClient({}, { jobTimeoutMs: 5_000 });
+    const { states } = await enhance(render(Array.from({ length: 512 }, (_, i) => `\\[\nx_{${i}} = ${LONG_TEX}\n\\]`).join("\n\n")));
+    assertEqual(states.filter((s) => s !== "rendered").length, 0, "512 formulas that each fill a line are all drawn");
+  }
+  {
+    const { workers, enhance } = makeClient();
+    const root = render("With \\(\\sum_i x_i\\) and \\(\\notacommand + \\alpha\\):\n\n\\[ \\sum_i x_i \\]", 80);
+    assertEqual((await enhance(root)).states, ["rendered", "source", "rendered"], "a formula in a sentence is drawn as well");
+    assertEqual(workers[0]!.jobs.filter((tex) => tex === "\\sum_i x_i").length, 2, "and differs from the same one on its own line");
+    const [small, , large] = root.querySelectorAll("[data-math]");
+    assertEqual([small!, large!].map((node) => [node.tag, node.querySelector(".persea-md-math__stage")!.tag, node.querySelector("math")!.getAttribute("display"), node.querySelectorAll("munder").length]), [
+      ["span", "span", null, 0],
+      ["div", "div", "block", 1],
+    ], "it stays in its line, with its limits beside the sum");
+    assertEqual(root.childNodes[0]!.querySelectorAll(".persea-md-math__source").map((node) => [node.hidden, node.textContent]), [[true, "\\(\\sum_i x_i\\)"], [false, "\\(\\notacommand + \\alpha\\)"]], "one that cannot be drawn stays as it was written");
   }
   {
     const { workers, enhance } = makeClient({ answers: (tex) => !tex.startsWith("s") });

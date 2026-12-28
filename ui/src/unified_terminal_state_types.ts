@@ -9,7 +9,7 @@ export type CopyToClipsResult = Readonly<{
 
 export type UnifiedPopoverOwner = "none" | "view" | "tag" | "sheet" | "explainer";
 
-export type UnifiedExplainerTopic = "copy" | "select" | "paste" | "fit" | "view" | "size" | "sessions";
+export type UnifiedExplainerTopic = "copy" | "select" | "paste" | "preview" | "fit" | "view" | "size" | "sessions";
 
 export type ScrollAnchor = Readonly<{
   bufferType: "normal" | "alternate";
