@@ -245,6 +245,27 @@ trusted **Open workspace** click.
   list of quick shells first. A shell never moves out of a workspace that its row
   did not name: a notice names it, and choosing the shell again moves it.
   **Keep** opens the drawer's own Keep bar.
+- **Quick Shell split view:** the drawer shows two shells, stacked when it is
+  docked left or right and side by side at the top or bottom. The active shell
+  has the ring. Focus in a slot makes it active; a tab outside the pair, `+` and
+  a shell opened from elsewhere replace the active slot. Arrow keys in the tab
+  strip only move the focus while split, and Enter or Space selects.
+  - Panes never move in the document: slots are CSS `order`, and Swap changes
+    only that. Splitting, dragging and minimizing send no resize to tmux, and
+    each shell keeps its scroll row or keeps following its output.
+  - Splitting prefers a partner that is attached. A paused one shows **Attach
+    shell** until it is pressed, because attaching takes the shell over from
+    another tab or device. That holds when it is alone on screen too, and opening
+    the drawer again never presses it. For the same reason the pair is kept
+    across Minimize and workspace switches but not across a reload.
+  - A slot is at least 180 px high or 320 px wide. In a smaller drawer the active
+    shell shows alone, and the pair returns with the room. The divider's position
+    is stored with the drawer's dock and size.
+  - When one of the pair ends, is kept or is removed, the other keeps the
+    drawer. A launch that fails gives its slot back to the shell it replaced.
+    If another shell was opened there meanwhile, the launch changes nothing on
+    screen, whether it fails or not.
+  - Moving the focus to the other slot cancels dictation, as between panes.
 - **Next waiting** goes through every waiting agent, oldest first, and then
   starts again. A quick shell opens beside the active pane, so the next click
   continues after that shell and not after the pane.
@@ -292,6 +313,7 @@ Run the workspace unit and browser gates from `ui/`:
 npm run test:workspace-ux-browser       # Chromium + WebKit UX, editor, presets, Maximize, Save switch, phone posture
 npm run test:workspace-runtime-browser  # multi-pane runtime, single-flight inventory, focus veto, error states
 npm run test:workspace-layout-browser   # split tree rendering, dividers, exhaustive pane-state matrix
+npm run test:quick-shell-split-browser  # Quick Shell chrome and themes, Minimize, split view
 npm run test:browser:workspace          # full workspace CI lane (includes dashboard contract + private-stack refit)
 ```
 

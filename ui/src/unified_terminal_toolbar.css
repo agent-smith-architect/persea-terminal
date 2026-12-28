@@ -766,6 +766,27 @@ button[data-copy-state="failed"] {
   min-width: 100%;
 }
 
+/* Tells how far the browser lowered the scroller itself: see movedByLayout. */
+.persea-unified-growth-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 100%;
+  overflow: hidden;
+  /* Scroll anchoring would put it back after a brief growth. */
+  overflow-anchor: none;
+  contain: strict;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.persea-unified-growth-probe::before {
+  content: "";
+  display: block;
+  height: 100000px;
+}
+
 .persea-unified-xterm {
   position: absolute;
   top: 0;

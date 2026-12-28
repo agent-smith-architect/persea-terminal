@@ -855,6 +855,11 @@ export class UnifiedPaneController {
     this.page?.cancelDictation?.();
   }
 
+  /** Whether keys must stay in the Composer. Running dictation takes the focus then. */
+  composerKeepsFocus(): boolean {
+    return this.page?.composerKeepsFocus?.() === true;
+  }
+
   setPresented(presented: boolean): void {
     if (this.disposed) return;
     this.page.setPresented(presented);

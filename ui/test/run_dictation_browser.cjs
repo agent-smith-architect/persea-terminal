@@ -65,6 +65,7 @@ function installMedia(engine) {
     async getUserMedia(constraints) {
       mock.resumedBeforePermission = !!mock.resumes;
       mock.constraints = constraints;
+      mock.slotAtMic = document.querySelector(".persea-quick-shell__pane[data-slot-active]")?.id;
       if (mock.denied) throw new DOMException("denied", "NotAllowedError");
       if (mock.waitPermission) await new Promise(resolve => { mock.grant = resolve; });
       mock.peak = Math.max(mock.peak, ++mock.tracks);
@@ -419,6 +420,7 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     assert.deepEqual(stats.errors, []);
     if (host !== notes) assert.ok(stats.stopRight <= stats.insertLeft, "Stop overlaps Insert");
     await noDelivery();
+    return stats;
   };
   const late = async (host, leave) => {
     const before = await field(host).inputValue();
@@ -472,6 +474,167 @@ async function scenario(browser, engine, capability, mode = "terminal") {
           },
         } } },
       } : {}) } });
+    if (mode === "quick-split") {
+      await api.post("/__fixture/control", { data: { canCreateEphemeral: true, workspace: { name: "Dictate", tree: {
+        kind: "leaf", session: { realm: "local", server: "private", name: "alpha" }, on_missing: "offer",
+      } } } });
+      await page.goto("/workspace?engine=unified-dev#name=Dictate");
+      await page.locator(".ws-landing__open").click();
+      await page.locator('.ws-cell[data-ws-state="live"] .xterm-rows').waitFor();
+      await page.locator(".ws-workspace-quick-shell").click();
+      const quick = page.locator(".persea-quick-shell");
+      await quick.locator(".xterm-rows").waitFor();
+      await quick.locator(".persea-quick-shell__btn--new").click();
+      await page.waitForFunction(() => document.querySelectorAll(".persea-quick-shell .xterm-rows").length === 2);
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      // By identity, because Swap changes which slot a shell is in.
+      const pane = async slot => page.locator("#" + await quick.locator(`.persea-quick-shell__pane[data-slot="${slot}"]`).getAttribute("id"));
+      const first = await pane(0);
+      const second = await pane(1);
+      const active = async (host, label) => assert.ok(await host.evaluate(el => el.hasAttribute("data-slot-active")), label);
+      const released = async label => {
+        await clean();
+        assert.ok(await page.evaluate(() => voice.locks.length > 0 && voice.locks.every(lock => lock.releases === 1)), label + ": the wake lock is released");
+      };
+      for (const host of [first, second]) await host.getByRole("button", { name: "Open composer" }).first().click();
+      for (const host of [first, second]) assert.ok(await field(host).isVisible(), "both Composers are open");
+
+      // Nothing moves in the slot that records, nor in the one beside it.
+      for (const [host, other, label] of [[first, second, "Quick Shell split first"], [second, first, "Quick Shell split second"]]) {
+        await field(other).evaluate(area => {
+          const base = area.getBoundingClientRect();
+          const moved = window.siblingMoved = { max: 0 };
+          const sample = () => {
+            const now = area.getBoundingClientRect();
+            moved.max = Math.max(moved.max, ...["left", "top", "width", "height"].map(side => Math.abs(now[side] - base[side])));
+            moved.frame = requestAnimationFrame(sample);
+          };
+          sample();
+        });
+        const stats = await geometry(host, label);
+        assert.deepEqual([stats.maxTopDelta, stats.maxHeightDelta], [0, 0], label);
+        assert.equal(await page.evaluate(() => { cancelAnimationFrame(siblingMoved.frame); return siblingMoved.max; }), 0, label + ": the slot beside it");
+      }
+
+      // Focus in the other slot ends the capture there and then, and stays.
+      for (const [host, other] of [[first, second], [second, first]]) {
+        await start(host);
+        await active(host, "Mic makes its slot the active one");
+        assert.equal(await page.evaluate(() => voice.slotAtMic), await host.getAttribute("id"), "before the microphone opens");
+        await field(other).click();
+        await released("sibling Composer");
+        assert.ok(await action(host, "stop").isHidden());
+        await focused(field(other));
+        await active(other, "the focused slot is the active one");
+        await late(host, () => field(other).click());
+        await focused(field(other));
+        await start(host);
+        await other.locator(".xterm-screen").click();
+        await released("sibling terminal");
+      }
+
+      // Mic beside a running capture takes over: one microphone at a time, and
+      // no Composer is focused on the way.
+      await page.evaluate(() => {
+        voice.peak = voice.focusedEditors = 0;
+        document.addEventListener("focusin", event => {
+          if (event.target.matches(".attachment-page__composer-textarea")) voice.focusedEditors++;
+        });
+      });
+      await start(first);
+      await start(second);
+      assert.ok(await action(first, "stop").isHidden());
+      await active(second, "the later Mic");
+      assert.deepEqual(await page.evaluate(() => [voice.peak, voice.focusedEditors]), [1, 0]);
+      // Order and view changes leave the shell that records alone.
+      await quick.locator(".persea-quick-shell__swap").click();
+      assert.equal(await page.evaluate(() => voice.tracks), 1, "Swap");
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      assert.ok(await first.isHidden());
+      assert.equal(await page.evaluate(() => voice.tracks), 1, "one shell");
+      assert.ok(await stopReachable(second));
+      await click(second, "cancel");
+      await released("Cancel");
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      await first.waitFor();
+
+      // Escape and Ctrl+Enter reach neither shell, also right after the other
+      // terminal had the focus, and Escape leaves the drawer open.
+      for (const [host, other] of [[first, second], [second, first]]) {
+        await field(other).fill("do not deliver");
+        await other.locator(".xterm-screen").click();
+        for (const keys of [["Control+Enter", "Escape"], ["Escape"]]) {
+          await start(host);
+          for (const key of keys) await page.keyboard.press(key);
+          await settle();
+          await released(keys.join(", "));
+          assert.ok(await action(host, "stop").isHidden());
+          assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "the drawer stays open");
+          await noDelivery();
+        }
+        assert.equal(await field(other).inputValue(), "do not deliver");
+        await field(other).fill("");
+      }
+
+      // The same right after the split ends around the recording.
+      for (const host of [first, second]) {
+        for (const keys of [["Escape"], ["Control+Enter", "Escape"]]) {
+          await start(host);
+          await quick.locator(".persea-quick-shell__btn--split").click();
+          await page.keyboard.press(keys[0]);
+          assert.equal(await page.evaluate(() => voice.tracks), keys.length - 1, `${keys[0]} after unsplitting`);
+          assert.ok(await host.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement)), "the focus stays in the Composer");
+          if (keys[1]) await page.keyboard.press(keys[1]);
+          await released(`unsplit, ${keys.join(", ")}`);
+          assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "the drawer stays open");
+          await noDelivery();
+          await quick.locator(".persea-quick-shell__btn--split").click();
+          await page.waitForFunction(() => [...document.querySelectorAll(".persea-quick-shell__pane")].filter(el => el.getClientRects().length > 0).length === 2);
+        }
+      }
+
+      // Pending review and upload failure survive unsplitting and an immediate
+      // Escape because focus moves to a visible dictation action, not hidden Cancel.
+      await respond({ text: "reviewed line" });
+      await start(first);
+      await field(first).fill("edited while recording");
+      await click(first, "stop");
+      await action(first, "accept").waitFor();
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      assert.ok(await second.isHidden());
+      assert.ok(await first.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement)), "review focus stays in Composer");
+      await page.keyboard.press("Escape");
+      await settle();
+      assert.ok(await action(first, "accept").isVisible(), "Escape after unsplit preserves pending review");
+      assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "drawer stays open on Escape in review");
+      await noDelivery();
+      await click(first, "discard");
+      await field(first).fill("");
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      await page.waitForFunction(() => [...document.querySelectorAll(".persea-quick-shell__pane")].filter(el => el.getClientRects().length > 0).length === 2);
+
+      await respond({ status: 400, code: "audio_upload_incomplete" });
+      await start(first);
+      await click(first, "stop");
+      await action(first, "retry").waitFor();
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      assert.ok(await second.isHidden());
+      assert.ok(await first.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement)), "failure focus stays in Composer");
+      await page.keyboard.press("Escape");
+      await settle();
+      assert.ok(await action(first, "retry").isVisible(), "Escape after unsplit preserves retry failure");
+      assert.ok(await quick.locator(".persea-quick-shell__header").isVisible(), "drawer stays open on Escape in failure");
+      await noDelivery();
+      await click(first, "discard");
+      await quick.locator(".persea-quick-shell__btn--split").click();
+      await page.waitForFunction(() => [...document.querySelectorAll(".persea-quick-shell__pane")].filter(el => el.getClientRects().length > 0).length === 2);
+
+      await start(first);
+      await quick.locator(".persea-quick-shell__btn--minimize").click();
+      await released("Minimize");
+      await noDelivery();
+      return;
+    }
     if (mode === "workspace" || mode === "workspace-offline") {
       const tree = { kind: "split", direction: "row", weights: [19, 81],
         children: ["alpha", "beta"].map(name => ({
@@ -2405,6 +2568,7 @@ async function main() {
       await scenario(browser, engine, speech, "double");
       await scenario(browser, engine, speech, "guard");
       await scenario(browser, engine, speech, "workspace");
+      await scenario(browser, engine, speech, "quick-split");
       await scenario(browser, engine, { ...speech, remote: true }, "details");
       await scenario(browser, engine, speech, "resilience");
       await scenario(browser, engine, speech, "policy");

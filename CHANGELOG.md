@@ -19,10 +19,12 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
   Nothing is sent to the terminal, stored or shared, and file paths and images in the text stay text. A selection over 128 KB is shown raw.
 - **Agents in quick shells appear in the Agents menu and the Dashboard.** They count as running or waiting, can notify, and come up under **Next waiting** and in search. Choosing one opens its quick shell. If it belongs to another saved workspace, Persea goes to that workspace; a quick shell that moves to the page you are on says so first. **Keep** on its row turns the quick shell into a session. The Dashboard lists them under **Quick shells**, each with its workspace.
 - **Agent launch and fork commands are shared by all your devices.** Set them in Dashboard → **Settings** → **Agent sessions**, or choose **Configure…** in **+ Agent** and in the Agents menu. A launch command is one word, such as `my-claude` or `/usr/local/bin/claude`; put options in a shell alias. A fork command may have options and is only placed in Composer. The first device you open uploads the commands it had, and the shared ones then apply everywhere.
+- **Quick Shell can show two shells at once.** The Split button beside **Keep** stacks them in a left or right drawer and puts them side by side in a top or bottom one. Drag the divider, use its arrow keys, or double-click it for equal sizes; the button next to it swaps the two. The ringed shell is the active one: a tab, `+` and **Keep** act there. Splitting never resizes tmux and never attaches a paused shell by itself. It needs room for both shells and is not offered on phones.
 
 ### Changed
 
 - On a phone, **Agents** in Quick actions opens the Agents menu.
+- **Quick Shell's header matches the workspace header** in size, icons and theme. **Minimize** is an amber `_` at the end, apart from the other buttons, and still leaves the shells running.
 - **The shared clipboard keeps up to 1 GB of large text**, up from 64 MB: 64 items of the largest size. Only the disk is used; the text is not held in memory.
 
 ### Fixed
@@ -34,6 +36,8 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - Box drawings line up in Notes, while editing and in the preview. Code blocks indented under a list item no longer show the list's indent.
 - A review comment on the source of a Mermaid diagram marks the diagram, and opening the comment scrolls to it, while the source is hidden.
 - In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.
+- Quick Shell follows the Rosé Pine Dawn theme before the first terminal opens, and its text, icons and focus rings are readable in every theme.
+- A terminal that follows its output keeps following while its pane is resized.
 - Header menus open above Files, Notes and Quick Shell instead of behind them, and the Quick Shell shortcut closes an open menu. On tablets, **Edit workspace** now floats above the panes as it does on a desktop.
 - **Agent settings** opens the agent settings rather than the Dashboard's first page, and **All agents** on a standalone terminal keeps the search text.
 - An ended agent no longer opens a different session that reuses its terminal's name. Ended agents that ran in a quick shell say so.

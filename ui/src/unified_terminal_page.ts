@@ -633,6 +633,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private followingTail = true;
   private lastLiveSyncAt = -Infinity;
   private lastSyncedScrollTop = 0;
+  private lastSyncedScrollHeight = 0;
+  private lastSyncedClientHeight = 0;
+  private lastScrollInputAt = Number.NEGATIVE_INFINITY;
+  // Always scrolled to its end, in a box as tall as the viewport.
+  private readonly growthProbe: HTMLDivElement;
+  private growthProbeEnd = 0;
   private lastSyncedScrollLeft = 0;
   private lastLiveTailTop: number | undefined;
   private syncedBaseY = 0;
@@ -1812,7 +1818,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     liveSearchLayer.className = "persea-unified-live-search";
     liveSearchLayer.setAttribute("aria-hidden", "true");
     scrollRange.append(historyBackdrop.element, host, liveSearchLayer, liveLinkLayer);
-    viewport.append(scrollRange);
+    const growthProbe = document.createElement("div");
+    growthProbe.className = "persea-unified-growth-probe";
+    growthProbe.setAttribute("aria-hidden", "true");
+    viewport.append(scrollRange, growthProbe);
     this.historyBackdrop = historyBackdrop;
     this.liveLinkLayer = liveLinkLayer;
     this.liveSearchLayer = liveSearchLayer;
@@ -2567,6 +2576,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     host.addEventListener("focus", () => { if (!this.selectMode) this.terminal.focus(); });
     this.viewport = viewport;
     this.scrollRange = scrollRange;
+    this.growthProbe = growthProbe;
     this.host = host;
     this.geometryReadout = geometryReadout;
     this.activeBufferType = this.terminal.buffer.active.type;
@@ -2856,6 +2866,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.nativeInput === undefined && !this.viewportPointerDown && !positiveUserMove) return;
         this.parkedAnchor = undefined;
       }
+      if (this.movedByLayout()) {
+        // Note the new state, so that the next step up counts as the operator's.
+        this.noteSyncedScroll();
+        if (this.autoFitFrame === undefined) this.scheduleReconcile();
+        return;
+      }
       const unchangedProgrammatic = movedDistance <= 2
         && movedLeft <= 2
         && this.nativeInput === undefined
@@ -2905,8 +2921,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     viewport.addEventListener("scroll", onViewportScroll, { passive: true });
     this.cleanupListeners.push(() => viewport.removeEventListener("scroll", onViewportScroll));
 
-    const markNativeInput = (kind: "wheel" | "touch" | "key" | "pointer", holdMs = 0) => {
+    const markNativeInput = (kind: "wheel" | "touch" | "key" | "pointer", holdMs = 0, scrolls = true) => {
       this.nativeInput = kind;
+      if (scrolls) this.lastScrollInputAt = performance.now();
       if (this.nativeInputTimer !== undefined) {
         window.clearTimeout(this.nativeInputTimer);
         this.nativeInputTimer = undefined;
@@ -2917,10 +2934,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }, holdMs);
     };
     const onWheel = () => markNativeInput("wheel");
-    const onTouch = () => markNativeInput("touch");
+    // A tap also starts and ends a touch, and does not scroll.
+    const onTouch = (event: TouchEvent) => markNativeInput("touch", 0, event.type === "touchmove");
     const onViewportPointerDown = () => {
       this.viewportPointerDown = true;
-      markNativeInput("pointer", 100);
+      markNativeInput("pointer", 100, false);
     };
     const onViewportPointerEnd = () => {
       this.viewportPointerDown = false;
@@ -8964,7 +8982,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private refreshPendingLiveAnchor(): boolean {
     if (!this.pendingLiveScroll) return false;
     const anchor = this.captureAnchor();
-    const followTail = this.followingTail && anchor.following;
+    const followTail = this.followingTail && (anchor.following || this.movedByLayout());
     this.pendingLiveScroll = {
       generation: this.pendingLiveScroll.generation, followTail, anchor: { ...anchor, following: followTail },
     };
@@ -9035,6 +9053,32 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.viewport.scrollTop >= maximum - 2;
   }
 
+  // True when only layout took the view off the tail. The browser lowers
+  // scrollTop by itself when the text shrinks or the pane grows. The pane can be
+  // short again, or back at its old size, before a LIVE write or the scroll
+  // event looks, and then this resembles a step into the history. The probe
+  // tells them apart: the tallest moment lowered it just as far.
+  private movedByLayout(): boolean {
+    const lost = this.lastSyncedScrollTop - this.viewport.scrollTop;
+    if (!this.followingTail || !(lost > 0) || this.viewportPointerDown || this.terminal.buffer.active.type !== "normal") return false;
+    if (performance.now() - Math.max(this.lastScrollInputAt, this.lastUserScrollAt) <= 500) return false;
+    const growth = Math.max(
+      0,
+      this.viewport.clientHeight - this.lastSyncedClientHeight,
+      this.growthProbeEnd - this.growthProbe.scrollTop,
+    );
+    const shrink = Math.max(0, this.lastSyncedScrollHeight - this.viewport.scrollHeight);
+    return lost <= growth + shrink + 2;
+  }
+
+  private noteSyncedScroll(): void {
+    this.lastSyncedScrollTop = this.viewport.scrollTop;
+    this.lastSyncedScrollHeight = this.viewport.scrollHeight;
+    this.lastSyncedClientHeight = this.viewport.clientHeight;
+    this.growthProbe.scrollTop = this.growthProbe.scrollHeight;
+    this.growthProbeEnd = this.growthProbe.scrollTop;
+  }
+
   private liveScrollDecision(): Readonly<{ followTail: boolean; anchor: ScrollAnchor }> {
     if (this.parkedAnchor !== undefined) {
       const parked = this.parkedAnchor;
@@ -9050,7 +9094,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       && this.nativeInput === undefined
       && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2;
     const followTail = this.terminal.buffer.active.type === "normal"
-      ? (this.followingTail && (current.following || unmovedAtTail))
+      ? (this.followingTail && (current.following || unmovedAtTail || this.movedByLayout()))
       : true;
     if (this.terminal.buffer.active.type === "normal" && !followTail) {
       this.followingTail = false;
@@ -9363,7 +9407,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.projectedBuffer = buffer.type;
     this.projectedRow = historyRows;
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
-    this.lastSyncedScrollTop = this.viewport.scrollTop;
+    this.noteSyncedScroll();
     if (followTail) {
       this.revealCursorHorizontally(false);
     }
@@ -9564,6 +9608,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   cancelDictation(): void {
     this.composer?.cancelDictation();
+  }
+
+  composerKeepsFocus(): boolean {
+    return this.composer?.keepsFocus() === true;
   }
 
   // Suspends DOM/layout/rAF projection and auto-claim eligibility while a pane
@@ -10330,7 +10378,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return this.parkedAnchor;
     }
     const captured = this.captureAnchor();
-    if (this.followingTail && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2) {
+    if (this.followingTail && (Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2 || this.movedByLayout())) {
       return { ...captured, following: true };
     }
     return captured;
@@ -10579,7 +10627,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const preserveTail = effective.following
         || (this.userScrollEpoch === scrollEpoch
           && this.followingTail
-          && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2);
+          && (Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2 || this.movedByLayout()));
       const resolvedAnchor = preserveTail === effective.following ? effective : { ...effective, following: preserveTail };
       if (!replaying && !this.replaying && this.prepared === admission) {
         this.backlogScrollSyncDeferred = false;

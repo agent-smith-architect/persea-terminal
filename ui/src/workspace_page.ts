@@ -116,7 +116,10 @@ export { stablePostureEnvironment };
 
 function applyWorkspaceTheme(theme: UnifiedThemeID): void {
   if (typeof document === "undefined" || !document.body) return;
+  // The --persea-* colours follow perseaTheme. Terminal panes set it too, but a
+  // drawer can open before the first pane does.
   document.body.dataset.wsTheme = theme;
+  document.body.dataset.perseaTheme = theme;
 }
 
 // --- The ephemeral arrangement. Written once at the trusted open.
@@ -454,6 +457,7 @@ export class WorkspaceInventory {
         }
         return this.current;
       }).finally(() => { if (this.inflight?.promise === promise) this.inflight = undefined; });
+      promise.catch(() => undefined);
       this.inflight = Object.freeze({ readOrder, promise });
     }
     return this.detachable(this.inflight.promise, signal);

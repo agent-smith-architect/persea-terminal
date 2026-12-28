@@ -301,6 +301,7 @@ async function dashboardPage(browser, fixture, watched) {
     await open.click();
     await page.waitForFunction(() => location.pathname === "/workspace");
     await page.locator(".ws-workspace-header").waitFor();
+    await page.locator('.ws-cell[data-ws-state="live"] .xterm-rows').waitFor();
     assert.equal(await workspaceName(page), "Beta");
   } finally {
     await context.close();
