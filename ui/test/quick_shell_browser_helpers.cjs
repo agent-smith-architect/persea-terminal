@@ -1,5 +1,5 @@
 "use strict";
-// Shared by the Quick Shell split and arrange suites.
+// Shared by the Quick Shell split, arrange and tab order suites.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -7,8 +7,9 @@ const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
 const { agent, launchBrowser, leaf, openPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
 
 const UI = process.env.PERSEA_UI_DIR || path.resolve(__dirname, "..");
-const ENGINE = process.env.PERSEA_QUICK_SHELL_SPLIT_ENGINE || process.env.PERSEA_QUICK_SHELL_ARRANGE_ENGINE || "chromium";
+const ENGINE = process.env.PERSEA_QUICK_SHELL_SPLIT_ENGINE || process.env.PERSEA_QUICK_SHELL_ARRANGE_ENGINE || process.env.PERSEA_QUICK_SHELL_TAB_ORDER_ENGINE || "chromium";
 const DESKTOP = { viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" };
+const WIDE = { viewport: { width: 1600, height: 1000 }, reducedMotion: "reduce" };
 const TABLET = { viewport: { width: 1180, height: 1100 }, hasTouch: true, isMobile: ENGINE !== "firefox", reducedMotion: "reduce" };
 const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: ENGINE !== "firefox", deviceScaleFactor: 2 };
 const THEMES = ["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
@@ -196,6 +197,84 @@ const reading = (page, n) => page.evaluate((number) => {
   return { row: Number(rows[0]?.text.slice(5) ?? -1), tail: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 4 };
 }, n);
 
+const DROP = `${DRAWER} .persea-quick-shell__drop`;
+const FULL = { rightPct: 85, bottomPct: 80 };
+
+// The arrangement as painted, as nested rows and columns of tab numbers, with
+// the active shell marked. Fails where panes overlap or leave a gap.
+const layout = (page) => page.evaluate(() => {
+  const drawer = document.querySelector(".persea-quick-shell");
+  const tabs = [...drawer.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')];
+  const panes = [...drawer.querySelectorAll(".persea-quick-shell__pane")].filter((pane) => pane.getClientRects().length > 0).map((pane) => {
+    const { left, top, right, bottom } = pane.getBoundingClientRect();
+    const index = tabs.findIndex((button) => button.getAttribute("aria-controls") === pane.id);
+    return { name: `${index + 1}${tabs[index].getAttribute("aria-selected") === "true" ? "*" : ""}`, left, top, right, bottom };
+  });
+  const read = (group) => {
+    if (group.length === 1) return group[0].name;
+    for (const [word, start, end] of [["row", "left", "right"], ["column", "top", "bottom"]]) {
+      const parts = [];
+      let edge;
+      for (const pane of [...group].sort((a, b) => a[start] - b[start])) {
+        if (edge === undefined || pane[start] >= edge + 7) parts.push([pane]);
+        else parts.at(-1).push(pane);
+        if (parts.at(-1).length === 1 && edge !== undefined && Math.abs(pane[start] - edge - 8) > 0.6) return `gap of ${pane[start] - edge}px`;
+        edge = Math.max(edge ?? 0, pane[end]);
+      }
+      if (parts.length > 1) return `${word}(${parts.map(read).join(" ")})`;
+    }
+    return "overlap";
+  };
+  return read(panes);
+});
+const expectLayout = (page, expected, label) => until(async () => {
+  const now = await layout(page);
+  return now === expected || now;
+}, `${label}: expected ${expected}`);
+
+const paneOf = (page, n) => tab(page, n).getAttribute("aria-controls").then((id) => page.locator(`#${id}`));
+const labelOf = async (page, n) => (await paneOf(page, n)).locator(".persea-quick-shell__pane-label");
+const middle = async (locator) => { const box = await locator.boundingBox(); return [box.x + box.width / 2, box.y + box.height / 2]; };
+const POINTS = { left: [0.08, 0.5], right: [0.92, 0.5], top: [0.5, 0.08], bottom: [0.5, 0.92], center: [0.5, 0.5] };
+
+// Presses on a tab or a label and moves over a zone of shell `onto`. The caller
+// releases.
+async function dragOver(page, source, onto, zone) {
+  await page.mouse.move(...await middle(source));
+  await page.mouse.down();
+  const box = await (await paneOf(page, onto)).boundingBox();
+  const [rx, ry] = POINTS[zone];
+  await page.mouse.move(box.x + box.width * rx, box.y + box.height * ry, { steps: 6 });
+}
+async function drop(page, source, onto, zone) {
+  await dragOver(page, source, onto, zone);
+  assert.equal(await page.locator(DROP).getAttribute("data-zone"), zone, `preview at ${zone} of ${onto}`);
+  await page.mouse.up();
+  assert.equal(await page.locator(DROP).isVisible(), false, "the preview goes with the release");
+}
+
+// Marks every pane and its place in the document, to find out later whether a
+// pane was moved, or built again.
+async function watchPanes(page) {
+  await page.evaluate(() => {
+    const host = document.querySelector(".persea-quick-shell__terminal-host");
+    window.paneNodes = [...host.querySelectorAll(".persea-quick-shell__pane")];
+    window.paneMoves = [];
+    new MutationObserver((records) => {
+      for (const record of records) for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (node.classList?.contains("persea-quick-shell__pane") || node.querySelector?.(".xterm")) window.paneMoves.push(node.id || node.className);
+      }
+    }).observe(host, { childList: true, subtree: true });
+  });
+}
+async function expectSamePanes(page, label) {
+  assert.deepEqual(await page.evaluate(() => {
+    const now = [...document.querySelectorAll(".persea-quick-shell__terminal-host > .persea-quick-shell__pane")];
+    return { same: now.length === window.paneNodes.length && now.every((node, index) => node === window.paneNodes[index]), moves: window.paneMoves };
+  }), { same: true, moves: [] }, `${label}: every pane stays where it is in the document`);
+}
+const attachments = async (origin, n) => (await readState(origin)).attachments.filter((item) => item.session === shellName(n)).length;
+
 // Runs the cases in lanes. Each lane has a fixture of its own and takes the next
 // case when it is free.
 async function runCases(title, all) {
@@ -227,7 +306,8 @@ async function runCases(title, all) {
 }
 
 module.exports = {
-  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, ENGINE, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES,
-  arrange, centre, dockTo, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectView, installColours, openDrawer, reading, runCases,
-  scrap, seed, settle, shellName, shellState, slotLabel, slotPane, tab, until, view,
+  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, DROP, ENGINE, FULL, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES, WIDE,
+  arrange, attachments, centre, dockTo, dragOver, drop, expectLayout, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
+  expectView, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, runCases, scrap, seed, settle, shellName, shellState, slotLabel,
+  slotPane, tab, until, view, watchPanes,
 };

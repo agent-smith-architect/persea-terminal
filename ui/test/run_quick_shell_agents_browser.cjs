@@ -1,6 +1,7 @@
 "use strict";
 // Agents that run in quick shells: they count and sort like every other agent,
 // and opening one goes to the page it belongs to instead of moving it silently.
+// Insert puts a reference into the quick shell if the operator worked there last.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -133,6 +134,7 @@ async function menuInWorkspace(browser, fixture, watched) {
     await row(page, "Agent 7").locator(".persea-agent-row__main").click();
     await expectShown(page, SOLO, "the standalone shell");
     await page.getByText("Moved quick shell here").first().waitFor();
+    await page.waitForFunction((selector) => document.querySelector(selector)?.contains(document.activeElement), DRAWER);
     assert.equal(await workspaceName(page), "Beta");
     assert.equal((await shellState(origin, SOLO)).workspaceScope, `ws:${id.Beta}`);
   } finally {
@@ -239,6 +241,8 @@ async function standalone(browser, fixture, watched, viewport) {
   }
 }
 
+// The cards can come before the list of workspaces that names their places.
+const betaCard = (page) => page.locator(".agent-card", { hasText: "Agent 6" }).filter({ hasText: "Beta" });
 const dashboardGroups = (page) => page.locator(".agent-group").evaluateAll((nodes) => nodes.map((node) => ({
   name: node.querySelector(".agent-group__name").textContent,
   count: node.querySelector(".agent-group__count").textContent,
@@ -279,7 +283,7 @@ async function dashboardPage(browser, fixture, watched) {
   try {
     await page.goto(`${origin}/#section=agents`);
     const card = (name) => page.locator(".agent-card", { hasText: name });
-    await card("Agent 6").waitFor();
+    await betaCard(page).waitFor();
     const groups = await dashboardGroups(page);
     assert.deepEqual(groups.map((group) => group.name), ["Quick shells", "Alpha"], "one group for the quick shells, before the workspaces");
     assert.deepEqual([groups[0].cards[0], ...groups[0].cards.slice(1).sort()], ["Agent 6 @ Beta", "Agent 5 @ Alpha", "Agent 7 @ Standalone terminal"], "the waiting one first, each with its workspace");
@@ -318,7 +322,7 @@ async function dashboardOverlay(browser, fixture, watched) {
     await openAgentsMenu(page);
     await page.locator("button.persea-agents-menu__all-link:visible").click();
     const card = page.locator(".agent-card", { hasText: "Agent 6" });
-    await card.waitFor();
+    await betaCard(page).waitFor();
     const groups = await dashboardGroups(page);
     assert.deepEqual(groups.slice(0, 2), [
       { name: "Alpha", count: "2", cards: ["Agent 1", "Agent 2"] },
@@ -422,7 +426,7 @@ async function earlierBroker(browser, fixture, watched) {
       ["Agent 6", ""], ["Agent 5", "Alpha"], ["Agent 7", "Moves here from the standalone terminal"],
     ]);
     await page.locator("button.persea-agents-menu__all-link:visible").click();
-    await page.locator(".agent-card", { hasText: "Agent 6" }).waitFor();
+    await betaCard(page).waitFor();
     assert.deepEqual((await dashboardGroups(page)).find((group) => group.name === "Quick shells").cards,
       ["Agent 6 @ Beta", "Agent 5 @ Alpha", "Agent 7 @ Standalone terminal"]);
   } finally {
@@ -447,8 +451,10 @@ async function earlierBroker(browser, fixture, watched) {
   try {
     const { page } = terminal;
     await openStandalone(page, origin);
+    const named = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/workspaces");
     await openAgentsMenu(page, "button.persea-unified-agents");
     await page.locator(".persea-agent-row__place", { hasText: "Workspace unknown" }).nth(2).waitFor();
+    await named;
     await postControl(origin, { ephemeralListFault: false });
     await row(page, "Agent 6").locator(".persea-agent-row__main").click();
     await page.getByText("That quick shell belongs to Beta. Choose it again to move it here.").first().waitFor();
@@ -568,6 +574,575 @@ async function lateInventory(browser, fixture, watched) {
   }
 }
 
+// --- Insert puts a reference into the Composer that the operator worked in last.
+
+const REF = '[tmux=s1 agent=claude name="Agent 1" handle=ag_k7v2aaab]';
+const PAUSED = "Attach this quick shell or focus a live pane to insert";
+const TEXTAREA = ".attachment-page__composer-textarea";
+const SHELL_PANES = `${DRAWER} .persea-quick-shell__pane:not([hidden])`;
+const cell = (page, name) => page.locator(`.ws-cell[data-ws-session="${name}"]`);
+
+// As seed(), with two shells in Alpha and two in the standalone terminal.
+async function seedInsert(fixture) {
+  const id = await seed(fixture);
+  await postControl(fixture.origin, { ephemeralScopes: { [BETA]: `ws:${id.Alpha}` } });
+}
+
+// Answers the requests for a reference. `hold` keeps the next answer back until
+// the returned function is called.
+async function answerRefs(page) {
+  const sources = [];
+  let gate; let asked;
+  await page.route("**/api/agent-sessions/*/ref", async (route) => {
+    sources.push(route.request().postDataJSON().destination_source);
+    const wait = gate;
+    gate = undefined;
+    asked?.();
+    await wait;
+    const handle = new URL(route.request().url()).pathname.split("/").at(-2);
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ handle, destination_realm: "local", file_staged: true, path: "/srv/ref.json", text: REF, descriptor: { handle } }) });
+  });
+  return {
+    sources,
+    hold() {
+      let release;
+      gate = new Promise((done) => { release = done; });
+      const sent = new Promise((done) => { asked = done; });
+      return { sent, release: async () => { release(); await page.waitForTimeout(250); } };
+    },
+  };
+}
+
+// Every Composer with text in it: a pane by its session, a quick shell by its tab.
+const drafts = (page) => page.evaluate((selector) => {
+  const tabs = [...document.querySelectorAll('.persea-quick-shell__tablist [role="tab"]')].map((tab) => tab.getAttribute("aria-controls"));
+  return Object.fromEntries([...document.querySelectorAll(selector)].filter((node) => node.value !== "").map((node) => {
+    const shell = node.closest(".persea-quick-shell__pane");
+    return [shell ? `tab ${tabs.indexOf(shell.id) + 1}` : node.closest(".ws-cell")?.dataset.wsSession ?? "terminal", node.value];
+  }));
+}, TEXTAREA);
+
+// Writes a draft and leaves the cursor inside it.
+async function write(pane, text, at) {
+  const area = pane.locator(TEXTAREA);
+  if (!await area.isVisible()) await pane.getByRole("button", { name: "Open composer" }).first().click();
+  await area.fill(text);
+  await area.evaluate((node, place) => { node.focus(); node.setSelectionRange(place, place); }, at);
+}
+async function clearDrafts(page) {
+  for (const area of await page.locator(TEXTAREA).all()) if (await area.isVisible()) await area.fill("");
+}
+
+const insertButton = (page) => row(page, "Agent 1").locator('[data-ref-action="insert"]');
+async function insertFromMenu(page, button) {
+  await openAgentsMenu(page, button);
+  await row(page, "Agent 1").hover();
+  await insertButton(page).click();
+}
+// The reference is in one place only, and that Composer has the focus again.
+async function expectInserted(page, where, text, label) {
+  await page.waitForFunction(([selector, ref]) => [...document.querySelectorAll(selector)].some((node) => node.value.includes(ref)), [TEXTAREA, REF]).catch(() => {});
+  assert.deepEqual(await drafts(page), { [where]: text }, `${label}: inserted there and nowhere else`);
+  await page.locator(".persea-agents-menu").waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate((ref) => {
+    const node = document.activeElement;
+    return { text: node.value, cursor: node.value?.slice(0, node.selectionStart).trimEnd().endsWith(ref) };
+  }, REF), { text, cursor: true }, `${label}: that Composer has the focus, with the cursor after the reference`);
+}
+
+// Holds what is asked of the list of quick shells, or a new one, until the
+// returned function is called. `drawerOpen` lets through what comes before the drawer.
+async function holdShells(page, method = "GET", drawerOpen = false) {
+  let open;
+  const gate = new Promise((done) => { open = done; });
+  const path = (url) => url.pathname === "/api/ephemeral-shells";
+  const answer = async (route) => {
+    if (route.request().method() === method && (!drawerOpen || await page.locator(DRAWER).isVisible())) await gate;
+    await route.continue().catch(() => {});
+  };
+  await page.route(path, answer);
+  return async () => { open(); await page.unroute(path, answer); };
+}
+const state = (button) => button.evaluate((node) => [node.getAttribute("aria-disabled"), node.title]);
+const agentCard = (page) => page.locator(".agent-card", { hasText: "Agent 1" }).locator('[data-ref-action="insert"]');
+
+const openDrawerFrom = async (page, button) => {
+  await page.locator(button).click();
+  await page.locator(`${SHELL_PANES} .xterm-rows`, { hasText: "persea-ephem" }).waitFor();
+};
+
+async function insertInWorkspace(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const refs = await answerRefs(page);
+    await openWorkspace(page, origin);
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
+    const shell = async (n) => page.locator(`#${await tabs.nth(n - 1).getAttribute("aria-controls")}`);
+
+    // A draft with the cursor in its middle, and a click on the header in between.
+    await write(page.locator(SHELL_PANES), "ask  about it", 4);
+    await insertFromMenu(page);
+    await expectInserted(page, "tab 1", `ask ${REF} about it`, "one quick shell");
+
+    // Two side by side: the one that was worked in, and not its neighbour.
+    await tabs.nth(1).click();
+    await page.locator(`${SHELL_PANES} .xterm-rows`, { hasText: BETA }).waitFor();
+    await page.locator(`${DRAWER} .persea-quick-shell__btn--split`).click();
+    await (await shell(1)).locator(".xterm-screen").waitFor();
+    assert.equal(await page.locator(SHELL_PANES).count(), 2);
+    await clearDrafts(page);
+    await write(await shell(2), "second  shell", 7);
+    await insertFromMenu(page);
+    await expectInserted(page, "tab 2", `second ${REF} shell`, "the second of two");
+    await clearDrafts(page);
+    await write(await shell(1), "first  shell", 6);
+    await insertFromMenu(page);
+    await expectInserted(page, "tab 1", `first ${REF} shell`, "the first of two");
+
+    // The same from the Dashboard, which covers the drawer.
+    await clearDrafts(page);
+    await write(await shell(2), "from  above", 5);
+    await openAgentsMenu(page);
+    await page.locator("button.persea-agents-menu__all-link:visible").click();
+    const card = agentCard(page);
+    await card.waitFor();
+    assert.equal(await card.getAttribute("title"), "Insert reference into active Composer");
+    await card.click();
+    await expectInserted(page, "tab 2", `from ${REF} above`, "from the Dashboard");
+    assert.equal(await page.locator(".agent-card").first().isVisible().catch(() => false), false, "the Dashboard closes");
+    assert.equal(await page.locator(DRAWER).isVisible(), true, "the drawer stays");
+    assert.equal(new Set(refs.sources).size, 2, "each quick shell is asked for as itself");
+
+    // Back in a pane of the workspace, with the drawer still open.
+    await clearDrafts(page);
+    await cell(page, "s1").locator(".xterm-screen").click({ position: { x: 30, y: 30 } });
+    await insertFromMenu(page);
+    await expectInserted(page, "s1", REF, "a pane of the workspace");
+    assert.equal(refs.sources.slice(0, -1).includes(refs.sources.at(-1)), false, "the file goes to that pane");
+    assert.equal(await page.locator(DRAWER).isVisible(), true, "the drawer stays");
+
+    // In the quick shell again, and then without it.
+    await clearDrafts(page);
+    await (await shell(1)).locator(".xterm-screen").click();
+    await page.locator(`${DRAWER} .persea-quick-shell__btn--minimize`).click();
+    await page.locator(DRAWER).waitFor({ state: "hidden" });
+    await insertFromMenu(page);
+    await expectInserted(page, "s1", REF, "minimized");
+  } finally {
+    await context.close();
+  }
+
+  // A panel that takes the drawer's place closes it, and moves no focus to a pane.
+  const beside = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const { page: other } = beside;
+    await answerRefs(other);
+    await postControl(origin, { noteRealms: ["local"] });
+    await other.addInitScript(() => localStorage.setItem("persea-quick-shell-prefs-v1", JSON.stringify({ dock: "right", rightPct: 45 })));
+    await openWorkspace(other, origin);
+    await openDrawerFrom(other, "button.ws-workspace-quick-shell");
+    await other.locator(`${SHELL_PANES} .xterm-screen`).click();
+    await other.locator("button.ws-workspace-notes").click();
+    await other.locator(DRAWER).waitFor({ state: "hidden" });
+    assert.equal(await other.evaluate(() => document.activeElement.closest(".ws-cell") === null), true, "no pane has the focus");
+    await insertFromMenu(other);
+    await other.waitForFunction(([selector, ref]) => [...document.querySelectorAll(selector)].some((node) => node.value.includes(ref)), [TEXTAREA, REF]);
+    assert.deepEqual(await drafts(other), { s1: REF }, "closed by another panel");
+  } finally {
+    await beside.context.close();
+  }
+}
+
+// The handles of a connection that a case dropped are refused, as they should be.
+function expectRefusedHandles(watched) {
+  assert.deepEqual(watched.splice(0).filter((line) => line !== "410 /api/attachment-handles" && !/status of 410/.test(line)), []);
+}
+
+// A quick shell that takes no text gives no target. The pane behind it is none either.
+async function insertWithoutTarget(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const refs = await answerRefs(page);
+    await openWorkspace(page, origin);
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
+    await tabs.nth(0).focus();
+    await page.keyboard.press("ArrowRight");
+    const attach = page.locator(`${SHELL_PANES} .persea-quick-shell__btn--attach`);
+    await attach.waitFor();
+
+    const refused = async (label) => {
+      await openAgentsMenu(page);
+      await row(page, "Agent 1").hover();
+      assert.deepEqual(await state(insertButton(page)), ["true", PAUSED], label);
+      await insertButton(page).evaluate((node) => node.click());
+      await page.waitForTimeout(150);
+      assert.deepEqual([await drafts(page), refs.sources], [{}, []], `${label}: nothing inserted, nothing asked for`);
+    };
+    await refused("paused");
+    await page.locator("button.persea-agents-menu__all-link:visible").click();
+    const card = agentCard(page);
+    await card.waitFor();
+    assert.deepEqual(await state(card), ["true", PAUSED], "paused, in the Dashboard");
+    await card.evaluate((node) => node.click());
+    await page.locator(".agent-card", { hasText: "Agent 1" }).getByText(PAUSED).or(page.getByText(PAUSED)).first().waitFor({ state: "attached" });
+    assert.deepEqual([await drafts(page), refs.sources], [{}, []], "the Dashboard inserts nothing either");
+    await page.keyboard.press("Escape");
+    await page.locator(".agent-card").first().waitFor({ state: "hidden" });
+
+    // While it connects Insert is off, and an open menu turns it on when it is live.
+    const turns = async (off, label) => {
+      await page.waitForFunction((want) => (document.querySelector('.persea-agents-menu .persea-agent-row [data-ref-action="insert"]').getAttribute("aria-disabled") === "true") === want, off);
+      assert.equal(await page.locator(".persea-agents-menu").isVisible(), true, `${label}: the menu is still open`);
+    };
+    let release = await holdShells(page);
+    await attach.click();
+    await refused("connecting");
+    await release();
+    await turns(false, "live");
+    // The same while a live one lost its connection.
+    release = await holdShells(page);
+    await postControl(origin, { dropEphemeralSocket: true });
+    await turns(true, "connection lost");
+    assert.deepEqual(await state(insertButton(page)), ["true", PAUSED]);
+    await release();
+    await turns(false, "live again");
+    expectRefusedHandles(watched);
+    await row(page, "Agent 1").hover();
+    await insertButton(page).click();
+    await expectInserted(page, "tab 2", REF, "live again");
+  } finally {
+    await context.close();
+  }
+}
+
+// The operator goes elsewhere while the reference is on its way.
+async function insertTargetChanged(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const refs = await answerRefs(page);
+    await openWorkspace(page, origin);
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
+    await tabs.nth(1).click();
+    await page.locator(`${SHELL_PANES} .xterm-rows`, { hasText: BETA }).waitFor();
+    for (const [label, leave] of [
+      ["another tab", () => tabs.nth(0).click()],
+      ["a pane of the workspace", () => cell(page, "s1").locator(".xterm-screen").click({ position: { x: 30, y: 30 } })],
+      ["minimized", () => page.locator(`${DRAWER} .persea-quick-shell__btn--minimize`).click()],
+    ]) {
+      await tabs.nth(1).click();
+      await page.locator(`${SHELL_PANES} .xterm-screen`).click();
+      const held = refs.hold();
+      await insertFromMenu(page);
+      await held.sent;
+      await leave();
+      await held.release();
+      assert.deepEqual(await drafts(page), {}, `${label}: the reference goes nowhere`);
+    }
+    // Back in time, it still arrives.
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    await page.locator(`${SHELL_PANES} .xterm-screen`).click();
+    const held = refs.hold();
+    await insertFromMenu(page);
+    await held.sent;
+    await held.release();
+    await expectInserted(page, "tab 2", REF, "undisturbed");
+  } finally {
+    await context.close();
+  }
+}
+
+// Alt+Shift+F6 leads through the header, and still from the quick shell.
+async function insertByKeys(browser, fixture, watched) {
+  await seedInsert(fixture);
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  const chord = async (key) => { await page.keyboard.press("Alt+Shift+F6"); await page.keyboard.press(key); };
+  const openCard = async () => {
+    await chord("d");
+    await page.locator('.ws-dashboard-overlay .dashboard-navigation button[aria-controls="dashboard-agents"]').click();
+    await agentCard(page).waitFor();
+  };
+  try {
+    await answerRefs(page);
+    await openWorkspace(page, fixture.origin);
+    await cell(page, "s1").locator(".xterm-screen").click({ position: { x: 30, y: 30 } });
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    const terminal = page.locator(`${SHELL_PANES} .xterm-screen`);
+    await terminal.click();
+    await chord("a");
+    await row(page, "Agent 1").hover();
+    await insertButton(page).click();
+    await expectInserted(page, "tab 1", REF, "A, live");
+    await clearDrafts(page);
+    await terminal.click();
+    await openCard();
+    await agentCard(page).click();
+    await expectInserted(page, "tab 1", REF, "D, live");
+
+    await clearDrafts(page);
+    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
+    await tabs.nth(0).focus();
+    await page.keyboard.press("ArrowRight");
+    await page.locator(`${SHELL_PANES} .persea-quick-shell__btn--attach`).waitFor();
+    await chord("a");
+    assert.deepEqual(await state(insertButton(page)), ["true", PAUSED], "A, paused");
+    await page.keyboard.press("Escape");
+    await tabs.nth(1).focus();
+    await openCard();
+    assert.deepEqual(await state(agentCard(page)), ["true", PAUSED], "D, paused");
+    await page.keyboard.press("Escape");
+    await page.locator(".agent-card").first().waitFor({ state: "hidden" });
+
+    // T goes from a pane to the paused shell, which has no terminal to focus.
+    await cell(page, "s1").locator(".xterm-screen").click({ position: { x: 30, y: 30 } });
+    await chord("t");
+    assert.equal(await page.evaluate(() => document.activeElement.className), "persea-quick-shell__pane-state", "T focuses the notice");
+    assert.equal(await page.locator(DRAWER).isVisible(), true);
+    await openAgentsMenu(page);
+    assert.deepEqual(await state(insertButton(page)), ["true", PAUSED], "T, paused");
+    await page.keyboard.press("Escape");
+    // Escape in the picker still leads back to the pane.
+    await cell(page, "s1").locator(".xterm-screen").click({ position: { x: 30, y: 30 } });
+    await chord("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement.closest(".ws-cell")?.dataset.wsSession), "s1");
+  } finally {
+    await context.close();
+  }
+}
+
+// A quick shell that arrives late does not take the focus from where the operator went.
+const LATE = [["an attachment", "GET", true], ["a list and a new shell", "GET", false], ["a new shell", "POST", false]];
+// Chosen in the Agents menu, from the other view. The workspace asks for a list before it opens the drawer, and again after.
+const LATE_MOVES = [["a moved shell", "GET", true, "main"], ["a moved shell, drawer open", "GET", true, "main"], ["a moved shell to keep", "GET", true, "keep"]];
+const lateShells = (list) => async (browser, fixture, watched) => {
+  const { origin } = fixture;
+  for (const [label, method, running, choice] of list) {
+    for (const view of ["workspace", "terminal"]) {
+      const drawerOpen = label.endsWith("drawer open");
+      if (drawerOpen && view === "terminal") continue;
+      const name = `${label}, ${view}`;
+      await seedInsert(fixture);
+      if (!running) await postControl(origin, { killEphemeral: true });
+      const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+      try {
+        await answerRefs(page);
+        const [opener, agents, pane, where] = view === "workspace"
+          ? ["button.ws-workspace-quick-shell", "button.ws-workspace-agents", cell(page, "s1"), "s1"]
+          : ["button.persea-unified-quick-shell", "button.persea-unified-agents", page.locator("#app"), "terminal"];
+        await page.addInitScript(() => localStorage.setItem("persea-quick-shell-prefs-v1", JSON.stringify({ dock: "right", rightPct: 45 })));
+        await (view === "workspace" ? openWorkspace : openStandalone)(page, origin);
+        await page.locator(opener).waitFor();
+        const [mover, shown] = !choice ? [undefined, "persea-ephem"] : view === "workspace" ? ["Agent 7", SOLO] : ["Agent 5", HERE];
+        if (mover) {
+          await openAgentsMenu(page, agents);
+          await row(page, mover).locator(".persea-agent-row__place", { hasText: "Moves here" }).waitFor();
+          await row(page, mover).hover();
+        }
+        const release = await holdShells(page, method, drawerOpen);
+        await (mover ? row(page, mover).locator(choice === "keep" ? '[data-ref-action="keep"]' : ".persea-agent-row__main") : page.locator(opener)).click();
+        if (!mover || drawerOpen) await page.locator(DRAWER).waitFor();
+        if (method === "POST") await page.locator(DRAWER).getByText("Starting quick shell").first().waitFor();
+        await pane.locator(".xterm-screen").first().click({ position: { x: 30, y: 30 } });
+        await write(pane, "ask  about it", 4);
+        await openAgentsMenu(page, agents);
+        await release();
+        await page.locator(`${SHELL_PANES} .xterm-rows`, { hasText: shown }).waitFor();
+        if (choice === "keep") await page.locator(`${DRAWER} form.persea-quick-shell__keep`).waitFor();
+        await page.waitForTimeout(300);
+        assert.equal(await page.evaluate(() => document.activeElement.className), "persea-agents-menu__search", `${name}: the search keeps the focus`);
+        await row(page, "Agent 1").hover();
+        await insertButton(page).click();
+        await expectInserted(page, where, `ask ${REF} about it`, name);
+      } finally {
+        await context.close();
+      }
+    }
+  }
+};
+
+// Alpha and Gamma show the same sessions in the same panes.
+async function insertAcrossWorkspaces(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  await postControl(origin, { workspace: { name: "Gamma", tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("s1"), leaf("s2")] } } });
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  const go = async (name) => {
+    await page.locator(`.ws-workspace-tab[data-ws-workspace="${name}"]`).click();
+    await page.waitForFunction((want) => new URLSearchParams(location.hash.slice(1)).get("name") === want, name);
+    await page.locator('.ws-cell[data-ws-session="s1"][data-ws-state="live"] .xterm-screen').click({ position: { x: 30, y: 30 } });
+  };
+  try {
+    const refs = await answerRefs(page);
+    await openWorkspace(page, origin);
+    await go("Alpha");
+    const held = refs.hold();
+    await insertFromMenu(page);
+    await held.sent;
+    await go("Gamma");
+    await held.release();
+    assert.deepEqual(await drafts(page), {}, "the reference was meant for the other workspace");
+    await insertFromMenu(page);
+    await expectInserted(page, "s1", REF, "in Gamma itself");
+
+    // A quick shell can go along to the other workspace, with its draft.
+    await clearDrafts(page);
+    await go("Alpha");
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    await expectShown(page, HERE, "in Alpha");
+    const shell = page.locator(SHELL_PANES);
+    await write(shell, "ask  about it", 4);
+    const late = refs.hold();
+    await insertFromMenu(page);
+    await late.sent;
+    await go("Gamma");
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    await page.locator(".persea-quick-shell__btn--new-menu").click();
+    await page.locator(".persea-quick-shell__realm-menu .persea-quick-shell__other-row", { hasText: "Agent 5" }).getByText("Move here").click();
+    await expectShown(page, HERE, "moved to Gamma");
+    const tab = Object.keys(await drafts(page));
+    assert.equal(tab.length, 1, "with its draft");
+    await late.release();
+    assert.deepEqual(await drafts(page), { [tab]: "ask  about it" }, "the reference was meant for the shell in Alpha");
+    await insertFromMenu(page);
+    await expectInserted(page, tab[0], `ask ${REF} about it`, "in the moved shell itself");
+  } finally {
+    await context.close();
+  }
+}
+
+// Every other place with an Insert button tells the same as the Agents menu.
+async function insertAvailability(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  const workspace = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const { page } = workspace;
+    const refs = await answerRefs(page);
+    await openWorkspace(page, origin);
+    await openDrawerFrom(page, "button.ws-workspace-quick-shell");
+    await page.locator(`${SHELL_PANES} .xterm-screen`).click();
+    await page.locator("a.ws-workspace-dashboard").click();
+    const overlay = page.locator(".ws-dashboard-overlay");
+    const session = overlay.locator("#dashboard-sessions .session-card", { hasText: "s1" }).first();
+    await session.locator(".session-disclosure").click();
+    const details = session.locator('[data-ref-action="insert"]');
+    const both = async (expected, label) => {
+      await page.waitForFunction((off) => [...document.querySelectorAll('.ws-dashboard-overlay [data-ref-action="insert"]')].every((node) => node.hasAttribute("aria-disabled") === off), expected[0] === "true");
+      assert.deepEqual([await state(details), await state(agentCard(page))], [expected, expected], label);
+    };
+    const session0 = await state(details);
+    assert.deepEqual([session0[0], session0[1] === PAUSED], [null, false], "session details, live");
+    await overlay.locator('.dashboard-navigation button[aria-controls="dashboard-agents"]').click();
+    await agentCard(page).waitFor();
+
+    // The connection goes while a reference is on its way.
+    const held = refs.hold();
+    await agentCard(page).click();
+    await held.sent;
+    const release = await holdShells(page);
+    await postControl(origin, { dropEphemeralSocket: true });
+    await both(["true", PAUSED], "connection lost");
+    await held.release();
+    await both(["true", PAUSED], "still off when the reference is there");
+    assert.deepEqual(await drafts(page), {}, "which goes nowhere");
+    await release();
+    await page.waitForFunction(() => !document.querySelector('.agent-card [data-ref-action="insert"]').hasAttribute("aria-disabled"));
+    assert.deepEqual([await state(details), await state(agentCard(page))], [session0, [null, "Insert reference into active Composer"]], "live again");
+    expectRefusedHandles(watched);
+  } finally {
+    await workspace.context.close();
+  }
+
+  await postControl(origin, { quickShells: [{ name: "persea-ephem-dddddddddddddddd", workspaceScope: "standalone" }] });
+  const terminal = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const { page } = terminal;
+    const refs = await answerRefs(page);
+    await openStandalone(page, origin);
+    await openDrawerFrom(page, "button.persea-unified-quick-shell");
+    await page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"][aria-selected="true"]`).focus();
+    await page.keyboard.press("ArrowRight");
+    const attach = page.locator(`${SHELL_PANES} .persea-quick-shell__btn--attach`);
+    await attach.waitFor();
+    await page.locator("#app .persea-unified-tag").click();
+    await page.locator(".persea-session-switcher:visible").getByRole("tab", { name: /^Agents/ }).click();
+    const insert = page.locator(".persea-session-switcher:visible .persea-agent-row", { hasText: "Agent 1" }).locator('[data-ref-action="insert"]');
+    await insert.waitFor();
+    assert.deepEqual(await state(insert), ["true", PAUSED], "the switcher of the terminal, paused");
+    await insert.evaluate((node) => node.click());
+    await page.waitForTimeout(150);
+    assert.deepEqual([await drafts(page), refs.sources], [{}, []], "it inserts nothing");
+    // The open list follows the quick shell.
+    await attach.evaluate((node) => node.click());
+    await page.waitForFunction(() => !document.querySelector('.persea-session-switcher .persea-agent-row [data-ref-action="insert"]').hasAttribute("aria-disabled"));
+  } finally {
+    await terminal.context.close();
+  }
+}
+
+async function insertInTerminal(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  const agents = "button.persea-unified-agents";
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const refs = await answerRefs(page);
+    await openStandalone(page, origin);
+    await openDrawerFrom(page, "button.persea-unified-quick-shell");
+    await write(page.locator(SHELL_PANES), "ask  about it", 4);
+    await insertFromMenu(page, agents);
+    await expectInserted(page, "tab 1", `ask ${REF} about it`, "the quick shell");
+
+    await clearDrafts(page);
+    const terminal = page.locator(".persea-unified-stage").filter({ hasNot: page.locator(".persea-quick-shell__pane") }).first();
+    await terminal.locator(".xterm-screen").click({ position: { x: 30, y: 30 } });
+    await insertFromMenu(page, agents);
+    await expectInserted(page, "terminal", REF, "back in the terminal");
+    assert.equal(await page.locator(DRAWER).isVisible(), true, "the drawer stays");
+    assert.equal(new Set(refs.sources).size, 2, "each is asked for as itself");
+
+    await clearDrafts(page);
+    await page.locator(`${SHELL_PANES} .xterm-screen`).click();
+    let held = refs.hold();
+    await insertFromMenu(page, agents);
+    await held.sent;
+    await page.locator(`${DRAWER} .persea-quick-shell__btn--minimize`).click();
+    await held.release();
+    assert.deepEqual(await drafts(page), {}, "minimized on the way: it goes nowhere");
+    await page.keyboard.press("Escape");
+    await insertFromMenu(page, agents);
+    await expectInserted(page, "terminal", REF, "minimized");
+  } finally {
+    await context.close();
+  }
+
+  // Paused, after a reload that opens nothing by itself.
+  const again = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    const { page: second } = again;
+    await answerRefs(second);
+    await postControl(origin, { quickShells: [{ name: "persea-ephem-dddddddddddddddd", workspaceScope: "standalone" }] });
+    await openStandalone(second, origin);
+    await openDrawerFrom(second, "button.persea-unified-quick-shell");
+    await second.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"][aria-selected="true"]`).focus();
+    await second.keyboard.press("ArrowRight");
+    await second.locator(`${SHELL_PANES} .persea-quick-shell__btn--attach`).waitFor();
+    await openAgentsMenu(second, agents);
+    await row(second, "Agent 1").hover();
+    assert.deepEqual(await insertButton(second).evaluate((node) => [node.getAttribute("aria-disabled"), node.title]), ["true", PAUSED], "paused, in the terminal view");
+  } finally {
+    await again.context.close();
+  }
+}
+
 (async () => {
   const browser = await launchBrowser(ENGINE);
   const only = process.env.PERSEA_ONLY_CASE;
@@ -581,6 +1156,15 @@ async function lateInventory(browser, fixture, watched) {
     "next waiting in turn": nextWaiting,
     "earlier broker": earlierBroker,
     "late inventory answer": lateInventory,
+    "insert in a workspace": insertInWorkspace,
+    "insert without a target": insertWithoutTarget,
+    "insert on its way": insertTargetChanged,
+    "insert in the terminal view": insertInTerminal,
+    "insert by keys": insertByKeys,
+    "insert after a late shell": lateShells(LATE),
+    "insert after a late move": lateShells(LATE_MOVES),
+    "insert across workspaces": insertAcrossWorkspaces,
+    "insert availability": insertAvailability,
   }).filter(([name]) => !only || name.includes(only));
   // Each lane has a fixture of its own and takes the next case when it is free.
   const lane = async () => {

@@ -32,6 +32,7 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   onAddSessionPane: (session: DashboardSession) => boolean;
   activeRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
+  insertDisabledTitle?: () => string | undefined;
   onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => AgentRefInsertResult;
   onStageForkCommand?: (command: string, targetRealm?: string, beforeFocus?: () => void) => Promise<"staged" | "unavailable" | "failed">;
   onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => Promise<boolean>;
@@ -191,6 +192,7 @@ export class WorkspaceDashboardOverlay {
         },
         ...(this.options.activeRealm ? { activeRealm: this.options.activeRealm } : {}),
         ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),
+        ...(this.options.insertDisabledTitle ? { insertDisabledTitle: this.options.insertDisabledTitle } : {}),
         ...(this.options.onInsertReference
           ? {
             onInsertReference: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => {

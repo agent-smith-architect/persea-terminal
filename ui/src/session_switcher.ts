@@ -307,6 +307,7 @@ export type SessionSwitcherViewOptions = Readonly<{
   // Optional destination realm used when materializing short-handle ref files.
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
+  insertDisabledTitle?: () => string | undefined;
   // Optional handler for the "All agents & history" footer link.
   onOpenAllAgents?: (query?: string) => void;
   onAgentPatched?: (record: AgentRegistryRecord) => void;
@@ -439,6 +440,7 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
+  insertDisabledTitle?: () => string | undefined;
   onOpenAllAgents?: (query?: string) => void;
   onAgentPatched?: (record: AgentRegistryRecord) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
@@ -551,6 +553,7 @@ export class SessionSwitcherView {
       ...(options.insertReference ? { insertReference: options.insertReference } : {}),
       ...(options.getDestinationRealm ? { getDestinationRealm: options.getDestinationRealm } : {}),
       ...(options.getInsertTarget ? { getInsertTarget: options.getInsertTarget } : {}),
+      ...(options.insertDisabledTitle ? { insertDisabledTitle: options.insertDisabledTitle } : {}),
       ...(options.onOpenAllAgents ? { onOpenAllAgents: options.onOpenAllAgents } : {}),
       ...(options.onAgentPatched ? { onAgentPatched: options.onAgentPatched } : {}),
       ...(options.getFinishedKeys ? { getFinishedKeys: options.getFinishedKeys } : {}),
@@ -2079,7 +2082,9 @@ export class SessionSwitcherView {
     const distinctServers = new Set(rows.map((r) => `${r.session.realm}\u0000${r.serverLabel}`));
     const showServerLabel = distinctServers.size > 1;
     const hasWorkspaceScope = this.hostCallbacks.siblingLiveScopes !== undefined;
-    const canInsertRef = this.hostCallbacks.insertReference !== undefined;
+    const canInsertRef = this.hostCallbacks.insertReference !== undefined
+      && (!this.hostCallbacks.getInsertTarget || this.hostCallbacks.getInsertTarget() !== undefined);
+    const insertDisabledTitle = this.hostCallbacks.insertDisabledTitle?.() ?? "Focus a live pane to insert";
 
     const existingSections = new Map<string, HTMLElement>();
     for (const child of Array.from(this.agentList.children)) {
@@ -2176,7 +2181,7 @@ export class SessionSwitcherView {
         ...(isEditingThis && activeEditorEl ? { editFormId: activeEditorEl.id } : {}),
         ...(workspaceLabel ? { workspaceLabel } : {}),
         canInsertRef,
-        insertDisabledTitle: "Focus a live pane to insert",
+        insertDisabledTitle,
         nowMs,
       };
       let rowHandle = this.pastRowHandles.get(record.handle);
@@ -2279,7 +2284,7 @@ export class SessionSwitcherView {
           showServerLabel,
           serverDisplayLabel: row.serverLabel,
           canInsertRef,
-          insertDisabledTitle: "Focus a live pane to insert",
+          insertDisabledTitle,
           nowMs,
         };
         let handle = this.agentRowHandles.get(scope);

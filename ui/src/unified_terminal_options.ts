@@ -1,4 +1,5 @@
 // Public terminal page options, viewport integration, and insertion results.
+import type { AgentInsertTarget, AgentRefInsertResult } from "./agent_row";
 import type { AttachmentPagePort } from "./attachment_port";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { SnippetServicePort } from "./snippet_client";
@@ -35,6 +36,13 @@ export type InsertTextResult = "SENT" | "COMPOSER" | "ATTACHED" | "TOO_LARGE" | 
 // and show progress or refusal on its own manual Take control button.
 export type TakeoverUIState = Readonly<{ status: "idle" | "reclaiming" | "pending" | "failed"; code?: string }>;
 
+/** Where Insert goes while the operator was last in the quick shell and not in this terminal. */
+export type QuickShellInsertPort = Readonly<{
+  engaged(): boolean;
+  target(): AgentInsertTarget | undefined;
+  insert(text: string, expectedScope: string, opts: Readonly<{ placement: "inline"; beforeFocus: () => void }>): AgentRefInsertResult;
+}>;
+
 export type UnifiedQuickShellUIState = Readonly<{
   available: boolean;
   open: boolean;
@@ -46,6 +54,7 @@ export type UnifiedQuickShellUIState = Readonly<{
   /** Where a quick shell belongs, as the server last listed it. */
   listedShell?: (draftScope: string) => Readonly<{ workspaceScope?: string }> | undefined;
   detachedTtlSeconds?: number;
+  insert?: QuickShellInsertPort;
 }>;
 
 export type UnifiedTerminalPageOptions = Readonly<{

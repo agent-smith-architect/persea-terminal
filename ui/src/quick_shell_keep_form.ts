@@ -146,7 +146,7 @@ export class QuickShellKeepForm {
     return this.shell;
   }
 
-  open(shell: string, title: string, name: string): void {
+  open(shell: string, title: string, name: string, takesFocus = true): void {
     this.shell = shell;
     this.titleEl.textContent = title;
     this.clearError();
@@ -157,9 +157,14 @@ export class QuickShellKeepForm {
     this.fields.alias.value = "";
     this.element.hidden = false;
     this.refresh();
+    if (!takesFocus) return;
     const input = this.fields.name as HTMLInputElement;
     input.focus();
     input.select();
+  }
+
+  retitle(title: string): void {
+    this.titleEl.textContent = title;
   }
 
   close(): void {

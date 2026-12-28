@@ -22,6 +22,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - **Quick Shell can show up to four shells at once.** The Split button beside **Keep** shows two. Drag a tab or a pane's label to an edge of a pane to add or move a shell there, or to its center to swap. The label also opens a menu that does this without dragging, on touch screens too, and `Shift`+arrow keys move the pane. **Only this shell** shows one pane for a while; Split brings the others back.
 
   Drag a divider, use its arrow keys, or double-click it for equal sizes. The ringed shell is the active one: a tab, `+` and **Keep** act there. Arranging never resizes tmux and never attaches a paused shell by itself. In a small drawer the layout turns or shows the active shell alone until there is room again. It is not offered on phones.
+- **Quick Shell tabs can be sorted.** Drag a tab along the strip, or press `Shift`+Left or Right on it. Each workspace keeps its order on this device, and new shells go last.
 
 ### Changed
 
@@ -41,6 +42,8 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - Box drawings line up in Notes, while editing and in the preview. Code blocks indented under a list item no longer show the list's indent.
 - A review comment on the source of a Mermaid diagram marks the diagram, and opening the comment scrolls to it, while the source is hidden.
 - In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.
+- **Insert** in the Agents menu and the Dashboard puts an agent reference into the quick shell you were typing in; it used to go to the pane behind it. While that quick shell is paused or connecting, Insert is off and says why.
+- A quick shell that starts or moves slowly no longer takes the keyboard away from the terminal, Composer or menu you went to in the meantime.
 - Keeping a quick shell no longer reports a failure when only the server's answer was lost.
 - Splitting from a maximized pane brings back the grid, so the new pane is no longer hidden behind it.
 - Quick Shell follows the Rosé Pine Dawn theme before the first terminal opens, and its text, icons and focus rings are readable in every theme.
