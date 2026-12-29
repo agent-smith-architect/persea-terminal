@@ -1595,8 +1595,11 @@ async function exercise(context, engine, capability, mode) {
         await tap(x, y);
         await page.waitForTimeout(95);
         const add = action(host, "accept");
-        assert.ok(await add.evaluate((b, [x, y]) => b.contains(document.elementFromPoint(x, y)), [x, y]),
-          "second tap must actually land on " + await add.textContent());
+        const hit = await add.evaluate((b, [x, y]) => ({
+          ok: b.contains(document.elementFromPoint(x, y)),
+          text: b.textContent,
+        }), [x, y]);
+        assert.ok(hit.ok, "second tap must actually land on " + hit.text);
         await tap(x, y);
         await settle();
         assert.deepEqual(await field(host).evaluate(t => [t.value, t.selectionStart, t.selectionEnd]), ["preserve me", 0, 11]);
@@ -2768,6 +2771,10 @@ function scenarios() {
   ];
 }
 
+// Real-time 350 ms swap-guard / rapid-tap regressions run uncontended so a
+// sibling worker on a 2-vCPU CI runner cannot delay the stray tap past 350 ms.
+const SERIAL_TIMING_MODES = new Set(["double", "guard", "rapid", "pending", "more", "fallback", "limits"]);
+
 async function main() {
   const workers = Number(process.env.PERSEA_DICTATION_WORKERS ?? 2);
   assert.ok(workers === 1 || workers === 2, "PERSEA_DICTATION_WORKERS must be 1 or 2");
@@ -2775,9 +2782,11 @@ async function main() {
     const browser = await playwright[engine].launch(engine === "chromium"
       ? { executablePath: require("./browser_path.cjs")(), args: ["--no-sandbox"] } : {});
     try {
-      const queue = scenarios();
+      const all = scenarios();
+      const parallelQueue = workers > 1 ? all.filter(item => !SERIAL_TIMING_MODES.has(item.mode)) : all.slice();
+      const serialQueue = workers > 1 ? all.filter(item => SERIAL_TIMING_MODES.has(item.mode)) : [];
       const errors = [];
-      const worker = async tlsMaterial => {
+      const runQueue = (queue) => async tlsMaterial => {
         while (queue.length) {
           const item = queue.shift();
           const name = engine + " dictation " + (item.label ?? item.mode);
@@ -2792,8 +2801,14 @@ async function main() {
         }
       };
       // A failure must not close the shared browser under another worker.
-      const results = await Promise.allSettled(Array.from({ length: workers }, () => withWorkspaceTLS(worker)));
+      const results = await Promise.allSettled(
+        Array.from({ length: Math.min(workers, Math.max(1, parallelQueue.length)) }, () => withWorkspaceTLS(runQueue(parallelQueue))),
+      );
       for (const result of results) if (result.status === "rejected") errors.push(result.reason);
+      if (serialQueue.length) {
+        const serialResult = await Promise.allSettled([withWorkspaceTLS(runQueue(serialQueue))]);
+        if (serialResult[0].status === "rejected") errors.push(serialResult[0].reason);
+      }
       if (errors.length) throw new AggregateError(errors, engine + " dictation failed");
     } finally { await browser.close(); }
   }

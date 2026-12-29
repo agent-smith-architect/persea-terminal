@@ -223,6 +223,9 @@ function startWorkspaceFixture(ui, options = {}) {
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
     state.holdEphemeralCreateMs = 0;
+    state.holdEphemeralCreate = false;
+    for (const resolve of state.heldEphemeralCreateResolvers || []) resolve();
+    state.heldEphemeralCreateResolvers = [];
     state.holdEphemeralDiscoverMs = 0;
     state.ephemeralDetachedTtlSeconds = 0;
     state.ephemeralShells = new Map();
@@ -546,6 +549,11 @@ function startWorkspaceFixture(ui, options = {}) {
         if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
         if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
         if (typeof input.holdEphemeralCreateMs === "number") state.holdEphemeralCreateMs = input.holdEphemeralCreateMs;
+        if (typeof input.holdEphemeralCreate === "boolean") state.holdEphemeralCreate = input.holdEphemeralCreate;
+        if (input.releaseEphemeralCreate) {
+          state.holdEphemeralCreate = false;
+          for (const resolve of state.heldEphemeralCreateResolvers.splice(0)) resolve();
+        }
         if (typeof input.holdEphemeralDiscoverMs === "number") state.holdEphemeralDiscoverMs = input.holdEphemeralDiscoverMs;
         if (typeof input.ephemeralDetachedTtlSeconds === "number") state.ephemeralDetachedTtlSeconds = input.ephemeralDetachedTtlSeconds;
         if (typeof input.ephemeralBusyCommand === "string") {
@@ -1707,6 +1715,11 @@ function startWorkspaceFixture(ui, options = {}) {
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/ephemeral-shells") {
+      if (state.holdEphemeralCreate) {
+        state.holdEphemeralCreate = false;
+        await new Promise((done) => { state.heldEphemeralCreateResolvers.push(done); });
+        if (response.destroyed) return;
+      }
       if (state.holdEphemeralCreateMs > 0) {
         await new Promise((r) => setTimeout(r, state.holdEphemeralCreateMs));
       }

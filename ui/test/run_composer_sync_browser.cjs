@@ -1041,8 +1041,10 @@ async function sixPanes({ stack, visit }) {
 }
 
 const PRODUCT = { everyPage: ["s1", "s2"], sixPanes: ["s1", "s2", "s3", "s4", "s5", "s6"] };
+// Keep the two full-stack product cases (everyPage, sixPanes) on the same lane
+// so two real broker+tmux+multi-pane stacks don't contend on a 2-vCPU CI runner.
 const CASES = {
-  everyPage, sixPanes, follows, conflicts, lostAnswers, pageHide, serverKilled, neverByItself, longest, strandedDraft, whileInUse,
+  everyPage, follows, conflicts, sixPanes, lostAnswers, pageHide, serverKilled, neverByItself, longest, strandedDraft, whileInUse,
   takenBack, forgottenRepeat, firstDrafts, previousVersion, restored, fullList, refusedStays, removalOutlives,
 };
 

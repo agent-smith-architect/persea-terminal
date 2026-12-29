@@ -162,13 +162,18 @@ async function startComposerStack({ ui, binary }, { tls = false, days = 30, sess
     server.on("upgrade", (request, socket, head) => {
       stack.requests.push({ method: request.method, pathname: new URL(request.url, "http://localhost").pathname, at: Date.now(), agent: request.headers["user-agent"], body: "" });
       const upstream = net.connect(at("front.sock"), () => {
+        if (socket.destroyed) { upstream.destroy(); return; }
         const headers = Object.entries(forwarded(request)).map(([name, value]) => `${name}: ${value}`);
         upstream.write(`${request.method} ${request.url} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
         upstream.write(head);
         socket.pipe(upstream).pipe(socket);
       });
-      const end = () => { upstream.destroy(); socket.destroy(); };
-      for (const side of [upstream, socket]) side.on("error", end).on("close", end);
+      // Flush any HTTP rejection or immediate WS close frame to the client
+      // before destroying socket; abrupt socket.destroy() on upstream close
+      // can truncate the 101 handshake under CPU load.
+      upstream.on("error", () => socket.destroy());
+      upstream.on("close", () => { if (!socket.destroyed) socket.end(() => socket.destroy()); });
+      socket.on("error", () => upstream.destroy()).on("close", () => upstream.destroy());
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     stack.host = `127.0.0.1:${server.address().port}`;
