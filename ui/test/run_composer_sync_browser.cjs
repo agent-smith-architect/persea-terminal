@@ -1042,9 +1042,10 @@ async function sixPanes({ stack, visit }) {
 
 const PRODUCT = { everyPage: ["s1", "s2"], sixPanes: ["s1", "s2", "s3", "s4", "s5", "s6"] };
 // Keep the two full-stack product cases (everyPage, sixPanes) on the same lane
-// so two real broker+tmux+multi-pane stacks don't contend on a 2-vCPU CI runner.
+// (lane 0 with lanes=2 -> indices 0 and 2) so two real broker+tmux stacks never
+// contend on a 2-vCPU CI runner.
 const CASES = {
-  everyPage, follows, conflicts, sixPanes, lostAnswers, pageHide, serverKilled, neverByItself, longest, strandedDraft, whileInUse,
+  everyPage, follows, sixPanes, conflicts, lostAnswers, pageHide, serverKilled, neverByItself, longest, strandedDraft, whileInUse,
   takenBack, forgottenRepeat, firstDrafts, previousVersion, restored, fullList, refusedStays, removalOutlives,
 };
 
@@ -1101,7 +1102,7 @@ const CASES = {
   try {
     server = buildServer(UI);
     const cases = Object.entries(CASES).filter(([name]) => !only || only.includes(name));
-    const lanes = 3;
+    const lanes = 2;
     await Promise.all(Array.from({ length: lanes }, async (_, lane) => {
       for (const item of cases.filter((_case, index) => index % lanes === lane)) await run(item);
     }));
