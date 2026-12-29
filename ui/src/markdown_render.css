@@ -131,7 +131,7 @@
   overflow-wrap: anywhere;
 }
 
-.persea-md-math__source[hidden] {
+.persea-md-math[data-math-state="rendered"] > .persea-md-math__source {
   display: none;
 }
 
@@ -185,6 +185,11 @@
 .persea-md-math[data-math-inline] > .persea-md-math__stage > math {
   width: auto;
   margin: 0;
+}
+
+/* WebKit underlines each operator in a link, which would pass for part of the symbol. */
+:is(a, button) > .persea-md-math[data-math-inline]:not([data-math-wide]) > .persea-md-math__stage {
+  display: inline-block;
 }
 
 .persea-md-math[data-math-wide] > .persea-md-math__stage {

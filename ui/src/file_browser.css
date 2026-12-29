@@ -811,6 +811,9 @@
 .persea-fb__markdown a { color: var(--fb-accent); }
 
 .persea-md-rel-link {
+  /* A wide formula in it scrolls instead of stretching it. */
+  max-width: 100%;
+  text-align: inherit;
   border: none;
   padding: 0;
   margin: 0;

@@ -704,6 +704,7 @@ async function productReload(browser, fixture, watched, contextOptions, name, op
       server.onMessage((message) => { if (!hold || !String(message).startsWith("PERSEA-INPUT/1")) client.send(message); });
     });
     await open(page, origin);
+    await page.locator('.persea-unified-tag__dot[data-state="live"], .ws-cell[data-ws-state="live"]').first().waitFor();
     await page.getByRole("button", { name: "Open composer" }).first().click();
     await page.locator(BOX).fill("rm -r ./build && make");
     hold = true;

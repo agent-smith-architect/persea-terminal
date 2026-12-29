@@ -812,12 +812,14 @@ async function insertWithoutTarget(browser, fixture, watched) {
     assert.deepEqual(await state(insertButton(page)), ["true", PAUSED]);
     await release();
     await turns(false, "live again");
-    expectRefusedHandles(watched);
     await row(page, "Agent 1").hover();
     await insertButton(page).click();
     await expectInserted(page, "tab 2", REF, "live again");
   } finally {
     await context.close();
+    // Drain 410 handle refusals after close so a sibling tab's late reconnect
+    // after dropEphemeralSocket does not land after the check.
+    expectRefusedHandles(watched);
   }
 }
 

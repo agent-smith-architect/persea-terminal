@@ -3543,7 +3543,7 @@ export class FileBrowserView {
         },
       };
       this.mermaidHandle.client.enhanceContainer(this.docContent, enhancement);
-      this.mathHandle.client.enhanceContainer(this.docContent, enhancement);
+      this.mathHandle.client.enhanceContainer(this.docContent, { ...enhancement, fitInline: true });
       return;
     }
 
@@ -5490,7 +5490,7 @@ export class FileBrowserView {
     if (resolved.status === "exact") {
       const quoted = resolved.range.startContainer.parentElement ?? this.docContent;
       // The source of a rendered formula or diagram is hidden; its wrapper is on screen.
-      const targetEl = quoted.closest("[hidden]")?.parentElement ?? quoted;
+      const targetEl = atomicBlockAt(quoted) ?? quoted.closest("[hidden]")?.parentElement ?? quoted;
       targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
     } else if (resolved.status === "lines") {
       resolved.scrollTarget.scrollIntoView({ block: "center", behavior: "smooth" });

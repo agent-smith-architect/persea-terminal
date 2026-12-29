@@ -34,9 +34,34 @@ const RICH = [
   `\`\`\`python\n${CODE}\n\`\`\``,
   FILLER,
 ].join("\n\n");
-const PLAIN = "# Plain\n\nIt costs $5 to $10, and `$$` is a shell's pid.\n\n```sh\necho $$\n```";
+const PLAIN = "# Plain\n\nIt costs $5 to $10, and `$$` is a shell's pid. Set $HOME/$PATH, not \\$x\\$ or `$x$`.\n\n| Price ($) | Cost ($) |\n|---|---|\n| $5 | 6$ |\n\n```sh\necho $$\n```";
+
+/** Formulas inside sentences, by the element that holds each. */
+const LONG_INLINE = "W_k=\\min_j(M_j+\\mathbf{1}_{j=k})/(M_k+1)+p_k\\mathbb E[W_k]+\\Delta u_{j,1}\\Delta u_{j,2}/Q_j";
+const SENTENCE = "The rate $R^2$ of $y_{ij}=a_i+b_j$ costs $5 to $10.";
+const INLINE = [
+  "# Effect of $\\theta$",
+  SENTENCE,
+  "**Step 3 at $\\alpha=.75$ passed**, *see $U$*, [Model at $\\theta=0$](results.csv) and [the $w^*$](https://example.test/a).",
+  "| Group A \u00b7 $U$ reduction (%) | $|\\delta|/2$ |\n|---|---|\n| $1-\\binom{n-k}{m}/\\binom{n}{m}$ | 5 |",
+  "- An item with \\(x^2\\) and `$x$`",
+  `Then $${LONG_INLINE}$ holds.`,
+].join("\n\n");
+
+/** A formula three times as wide as a phone, where the element around it could grow with it. */
+const WIDE_INLINE = [LONG_INLINE, LONG_INLINE, LONG_INLINE].join("=");
+const WIDE_LINKS = [
+  `See [the file for $${WIDE_INLINE}$](a.md) here.`,
+  `See [the page for $${WIDE_INLINE}$](https://example.test/a) here.`,
+  `See **the words for $${WIDE_INLINE}$** here.`,
+].join("\n\n");
 
 const LONG = 128 * 1024;
+/** 32,768 formulas, of which only this many are drawn. */
+const DENSE = `# Dense\n\n${"$x$ ".repeat(LONG / 4)}`;
+const DENSE_DRAWN = 1_024;
+/** It froze the page for one to two seconds in Chromium, and for more than 40 in WebKit. */
+const DENSE_STALL_LIMIT_MS = 1_000;
 const LONG_DOCS = {
   // A regular expression that looks for links takes seconds on this line.
   "brackets.md": `# Brackets\n\n${"[".repeat(LONG)}`,
@@ -93,6 +118,51 @@ async function waitForFormulas(page, reader) {
     const found = [...document.querySelectorAll(`${selector} [data-math]`)];
     return found.length > 0 && found.every((block) => block.dataset.mathState);
   }, reader, { timeout: 15_000 });
+}
+
+/** What both readers must show for INLINE. `isNarrow` if the long formula is wider than the text. */
+async function assertInlineDocument(page, reader, label, { hasFileLinks, isNarrow }) {
+  await waitForFormulas(page, reader);
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForFunction(([selector, expected]) =>
+    [...document.querySelectorAll(`${selector} [data-math-inline]`)].at(-1).hasAttribute("data-math-wide") === expected, [reader, isNarrow]);
+  const seen = await page.evaluate((selector) => {
+    const root = document.querySelector(selector);
+    const formulas = [...root.querySelectorAll("[data-math]")];
+    const sentence = root.querySelector("p");
+    const square = sentence.querySelector("math msup");
+    const long = formulas.at(-1).querySelector(".persea-md-math__stage");
+    return {
+      states: [...new Set(formulas.map((el) => el.dataset.mathState))],
+      holders: formulas.map((el) => el.parentElement.tagName),
+      sourceShown: formulas.some((el) => el.querySelector(".persea-md-math__source").getClientRects().length > 0),
+      isMath: formulas.every((el) => {
+        const math = el.querySelector("math");
+        return math.namespaceURI === "http://www.w3.org/1998/Math/MathML" && math.getBoundingClientRect().width > 3;
+      }),
+      tableCells: [...root.querySelectorAll("tr")].map((row) => row.children.length),
+      code: root.querySelector("li > code").textContent,
+      prices: sentence.lastChild.textContent,
+      isOneLine: sentence.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(sentence).lineHeight),
+      isRaised: square.children[1].getBoundingClientRect().top < square.children[0].getBoundingClientRect().top,
+      longFits: long.getBoundingClientRect().right <= root.getBoundingClientRect().right + 1,
+      inlineStyles: root.querySelectorAll("[style]").length,
+    };
+  }, reader);
+  assert.deepEqual(seen, {
+    states: ["rendered"],
+    // A note has no files to link to, so there the label stays in its paragraph.
+    holders: ["H1", "P", "P", "STRONG", "EM", hasFileLinks ? "BUTTON" : "P", "A", "TH", "TH", "TD", "LI", "P"],
+    sourceShown: false,
+    isMath: true,
+    tableCells: [2, 2],
+    code: "$x$",
+    prices: " costs $5 to $10.",
+    isOneLine: !isNarrow || seen.isOneLine,
+    isRaised: true,
+    longFits: true,
+    inlineStyles: 0,
+  }, `${label}: formulas in sentences`);
 }
 
 /** What both readers must show for RICH, measured from the layout. */
@@ -181,7 +251,7 @@ async function main() {
   const api = await playwright.request.newContext({ baseURL: fixture.origin, ignoreHTTPSErrors: true });
   const control = async (data) => (await api.post("/__fixture/control", { data })).json();
   const workerRequests = async () => (await (await api.get("/__fixture/control")).json()).requestsByPath["/math-worker.js"] || 0;
-  const threads = async () => (await (await api.get("/api/files/reviews?realm=local&path=%2Fsrv%2Frepo%2Frich.md")).json()).document.threads;
+  const threads = async (name = "rich.md") => (await (await api.get(`/api/files/reviews?realm=local&path=${encodeURIComponent(`/srv/repo/${name}`)}`)).json()).document.threads;
   const reader = ".persea-fb__markdown";
   const reset = () => control({
     reset: true,
@@ -194,7 +264,7 @@ async function main() {
     fileBrowserData: {
       local: {
         roots: [{ label: "repo", path: "/srv/repo" }],
-        entries: Object.fromEntries(Object.entries({ "rich.md": RICH, "plain.md": PLAIN, ...LONG_DOCS })
+        entries: Object.fromEntries(Object.entries({ "rich.md": RICH, "plain.md": PLAIN, "inline.md": INLINE, "links.md": WIDE_LINKS, "dense.md": DENSE, ...LONG_DOCS })
           .map(([name, content]) => [`/srv/repo/${name}`, mockFile(name, content)])),
       },
     },
@@ -208,6 +278,8 @@ async function main() {
       await page.goto(fixture.origin + fileURL("plain.md"));
       await page.locator(`${reader} .persea-md-code`).waitFor();
       await page.waitForTimeout(150);
+      assert.equal(await page.locator(`${reader} p`).first().textContent(), "It costs $5 to $10, and $$ is a shell's pid. Set $HOME/$PATH, not $x$ or $x$.", `${ENGINE}: prices and variables keep their dollar signs`);
+      assert.deepEqual(await page.locator(`${reader} :is(th, td)`).allTextContents(), ["Price ($)", "Cost ($)", "$5", "6$"], `${ENGINE}: and their table cells`);
       assert.equal(await workerRequests(), 0, `${ENGINE}: a document without formulas never fetches the math worker`);
 
       await page.goto(fixture.origin + fileURL("rich.md"));
@@ -222,6 +294,105 @@ async function main() {
       assert.ok(Math.abs(await accentHeight() - first) < 0.5, `${ENGINE}: accents are in place from the start (${first}, then ${await accentHeight()})`);
       await assertCopy(page, reader, `${ENGINE} Files`);
       await finish("Files");
+    }
+
+    // 1b. Formulas inside sentences, links, emphasised words and tables. One that
+    //     is wider than the text gets a row of its own, also after a resize.
+    {
+      const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
+      await page.goto(fixture.origin + fileURL("inline.md"));
+      await assertInlineDocument(page, reader, `${ENGINE} Files`, { hasFileLinks: true, isNarrow: false });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await assertInlineDocument(page, reader, `${ENGINE} Files, made narrow`, { hasFileLinks: true, isNarrow: true });
+      await page.setViewportSize({ width: 1280, height: 840 });
+      await assertInlineDocument(page, reader, `${ENGINE} Files, made wide again`, { hasFileLinks: true, isNarrow: false });
+
+      // A comment on the sentence quotes it as written, under a heading named as written.
+      // Dragged, because a triple click ends at a formula in both engines.
+      const { left, right, y } = await page.locator(`${reader} p`).first().evaluate((el) => {
+        const text = document.createRange();
+        text.selectNodeContents(el);
+        const box = text.getBoundingClientRect();
+        return { left: box.left, right: box.right, y: box.top + box.height / 2 };
+      });
+      await page.mouse.move(left + 1, y);
+      await page.mouse.down();
+      await page.mouse.move(right + 4, y, { steps: 8 });
+      await page.mouse.up();
+      await page.locator(".persea-fb__sel-pill-comment").click();
+      await page.locator(".persea-fb__inline-comment-input").fill("sentence");
+      await page.locator(".persea-fb__inline-save").click();
+      await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
+      const [thread] = await threads("inline.md");
+      assert.equal(thread.anchor.exact, SENTENCE, `${ENGINE}: a sentence is quoted with its LaTeX`);
+      assert.equal(thread.anchor.section_heading, "Effect of $\\theta$", `${ENGINE}: its heading is not doubled by the drawing`);
+      const marked = await page.locator(`${reader} [data-math]`).evaluateAll((found) => found.map((el) => /persea-fb__note-block/.test(el.className)));
+      assert.deepEqual(marked.slice(0, 4), [false, true, true, false], `${ENGINE}: the formulas in it are marked, and no others`);
+      await finish("inline formulas");
+    }
+
+    // 1c. A wide formula in a link scrolls there, and does not stretch the link.
+    {
+      const { page, finish } = await openPage(browser, { width: 390, height: 844 });
+      await page.goto(fixture.origin + fileURL("links.md"));
+      await waitForFormulas(page, reader);
+      await page.waitForFunction((selector) => document.querySelectorAll(`${selector} [data-math-wide]`).length === 3, reader);
+      for (const holder of ["button", "a", "strong"]) {
+        const stage = page.locator(`${reader} ${holder} .persea-md-math__stage`);
+        const seen = () => stage.evaluate((el) => {
+          const text = el.closest("p").getBoundingClientRect();
+          const inside = (box) => box.left >= text.left - 1 && box.right <= text.right + 1;
+          return {
+            fits: inside(el.getBoundingClientRect()) && inside(el.closest("button, a, strong").getBoundingClientRect()),
+            scrolls: el.scrollWidth > el.clientWidth + 50,
+            left: el.scrollLeft,
+            symbolShown: inside([...el.querySelectorAll("mi")].at(-1).getBoundingClientRect()),
+          };
+        });
+        assert.deepEqual(await seen(), { fits: true, scrolls: true, left: 0, symbolShown: false }, `${ENGINE}: a wide formula in <${holder}> stays in its text`);
+        await stage.hover();
+        await page.mouse.wheel(2_000, 0);
+        // WebKit scrolls there step by step.
+        await page.waitForFunction(([selector, name]) => {
+          const el = document.querySelector(`${selector} ${name} .persea-md-math__stage`);
+          return el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+        }, [reader, holder]);
+        assert.equal((await seen()).symbolShown, true, `${ENGINE}: and scrolls to its end in <${holder}>`);
+      }
+      assert.deepEqual(await page.evaluate((selector) => [document.querySelector(selector), document.documentElement].map((el) => el.scrollWidth > el.clientWidth + 1), reader), [false, false], `${ENGINE}: the page does not scroll sideways`);
+      await finish("wide formulas in links");
+    }
+
+    // 1d. Thousands of formulas: a limited number is drawn, and the page goes on responding.
+    {
+      const stalls = [];
+      for (let round = 0; round < 2; round++) {
+        const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
+        await page.addInitScript(() => {
+          window.__stall = 0;
+          let last = performance.now();
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => {
+            const now = performance.now();
+            window.__stall = Math.max(window.__stall, now - last);
+            last = now;
+            setTimeout(() => port2.postMessage(0), 0);
+          };
+          port2.postMessage(0);
+        });
+        await page.goto(fixture.origin + fileURL("dense.md"));
+        await waitForFormulas(page, reader);
+        await page.waitForTimeout(300);
+        const seen = await page.evaluate((selector) => {
+          const root = document.querySelector(selector);
+          return { formulas: root.querySelectorAll("[data-math]").length, drawn: root.querySelectorAll("math").length, rest: root.querySelector("p").lastChild.textContent.length, stall: Math.round(window.__stall) };
+        }, reader);
+        assert.deepEqual([seen.formulas, seen.drawn, seen.rest], [DENSE_DRAWN, DENSE_DRAWN, LONG - 4 * DENSE_DRAWN + 1], `${ENGINE}: the formulas after the first ${DENSE_DRAWN} stay text`);
+        stalls.push(seen.stall);
+        await finish("dense formulas");
+      }
+      console.log(`   ${ENGINE} dense.md stalled the page for at most ${stalls.join(", ")} ms`);
+      assert.ok(Math.min(...stalls) < DENSE_STALL_LIMIT_MS, `${ENGINE}: dense.md stalled the page for ${stalls.join(", ")} ms`);
     }
 
     // 2. Review comments on a formula quote its LaTeX, survive Raw and a reload,
@@ -461,6 +632,36 @@ async function main() {
       await page.locator(".persea-notes__preview-toggle").click();
       assert.equal(await page.locator(".persea-notes__editor").inputValue(), RICH, `${ENGINE}: the note itself is untouched`);
       await finish("Notes");
+    }
+    {
+      await control({ seedNote: { realm: "local", name: "inline.md", title: "Inline note", content: INLINE } });
+      const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=MathWS`);
+      await page.locator(".ws-landing__open").click();
+      await page.locator('.ws-cell[data-ws-state="live"] .xterm-rows').waitFor();
+      await page.locator(".ws-workspace-notes").click();
+      await page.locator('.persea-notes__list-item:has-text("Inline note")').click();
+      await page.waitForFunction((text) => document.querySelector(".persea-notes__editor")?.value === text, INLINE);
+      await page.locator(".persea-notes__preview-toggle").click();
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes`, { hasFileLinks: false, isNarrow: false });
+      // Another font size leaves the drawer as wide as it is, but not the formulas.
+      const setFontSize = async (button, px) => {
+        await page.locator(".persea-notes__overflow").click();
+        const size = () => page.locator(".persea-notes__preview").evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+        for (let tries = 0; tries < 20 && await size() !== px; tries++) await page.locator(`[data-menu-key="${button}"]`).click();
+        assert.equal(await size(), px, `${ENGINE}: the preview has the font size asked for`);
+        await page.keyboard.press("Escape");
+      };
+      const width = () => page.locator(".persea-notes__preview").evaluate((el) => el.clientWidth);
+      const before = await width();
+      await setFontSize("font:inc", 24);
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a large font`, { hasFileLinks: false, isNarrow: true });
+      await setFontSize("font:dec", 14);
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a small font again`, { hasFileLinks: false, isNarrow: false });
+      assert.equal(await width(), before, `${ENGINE}: only the font size has changed`);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, made narrow`, { hasFileLinks: false, isNarrow: true });
+      await finish("Notes with inline formulas");
     }
 
     console.log(`MARKDOWN_BROWSER_PASS (${ENGINE})`);

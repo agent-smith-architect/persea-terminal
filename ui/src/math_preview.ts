@@ -1,9 +1,10 @@
 import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
+import { MAX_FORMULAS } from "./markdown_render";
 
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 
 const MAX_TEX_BYTES = 8 * 1024;
-/** A long scientific answer has a few hundred. */
+/** Different ones; a long scientific answer has a few hundred. `MAX_FORMULAS` counts repeated ones as well. */
 const MAX_EXPRESSIONS = 512;
 /** 512 formulas that each fill a line need about 30,000; layout cost grows with this. */
 const MAX_NODES = 40_000;
@@ -233,13 +234,32 @@ const isInline = (block: HTMLElement): boolean => block.dataset.mathInline === "
 /** TeX draws the same formula lower in a sentence than on lines of its own. */
 const jobKey = (block: HTMLElement): string => `${isInline(block) ? "inline" : "display"} ${block.dataset.math ?? ""}`;
 
+/** The text around an inline formula. A link or emphasised words in it are only as wide as the formula itself. */
+const textAround = (formula: Element): Element | null => formula.closest("p, li, h1, h2, h3, h4, h5, h6, td, th");
+
+const drawnInline = (container: HTMLElement): HTMLElement[] =>
+  [...container.querySelectorAll<HTMLElement>("[data-math-inline]")].filter(({ dataset }) => dataset.mathState === "rendered");
+
+/** Gives an inline formula that is wider than its paragraph a row of its own. Returns whether any changed. */
+export function fitInlineFormulas(container: HTMLElement): boolean {
+  const sizes = drawnInline(container).map((formula) => {
+    const text = textAround(formula);
+    const isInTable = text === null || /^t[dh]$/i.test(text.tagName);
+    return { formula, isWide: !isInTable && formula.querySelector("math")!.getBoundingClientRect().width > text.clientWidth };
+  });
+  const changed = sizes.filter(({ formula, isWide }) => formula.hasAttribute("data-math-wide") !== isWide);
+  for (const { formula, isWide } of changed) formula.toggleAttribute("data-math-wide", isWide);
+  return changed.length > 0;
+}
+
 /**
  * Replaces the LaTeX source in `[data-math]` blocks with native MathML.
  *
  * The worker starts with the first formula and stops after a minute without
  * work. Renders run one after another, and a cancelled one makes way for the
- * next. A formula that is refused, too large or too slow keeps its source, which
- * stays in the DOM either way because review notes are anchored to it.
+ * next. A formula that is refused, too large, too slow or beyond the first
+ * `MAX_FORMULAS` keeps its source, which stays in the DOM either way because
+ * review notes are anchored to it.
  */
 export class MathPreviewClient {
   private worker?: Worker;
@@ -262,7 +282,8 @@ export class MathPreviewClient {
 
   enhanceContainer(
     container: HTMLElement,
-    opts: Readonly<{ signal?: AbortSignal; onEnhanced?: () => void }> = {},
+    /** With `fitInline`, inline formulas are kept within the width of their text, also when that or its font size changes. */
+    opts: Readonly<{ signal?: AbortSignal; onEnhanced?: () => void; fitInline?: boolean }> = {},
   ): void {
     this.cleanupContainer(container);
     const blocks = Array.from(container.querySelectorAll<HTMLElement>("[data-math]"));
@@ -271,8 +292,12 @@ export class MathPreviewClient {
     this.runs.set(container, run);
     const cancel = (): void => run.abort();
     opts.signal?.addEventListener("abort", cancel);
+    const onRendered = (): void => {
+      if (opts.fitInline && blocks.some(isInline)) this.keepInlineFitted(container, [run.signal, opts.signal], opts.onEnhanced);
+      opts.onEnhanced?.();
+    };
     this.queue = this.queue
-      .then(() => this.renderBlocks(blocks, run.signal, opts.onEnhanced))
+      .then(() => this.renderBlocks(blocks, run.signal, onRendered))
       .catch(() => undefined)
       .finally(() => opts.signal?.removeEventListener("abort", cancel));
   }
@@ -282,7 +307,31 @@ export class MathPreviewClient {
     this.stopWorker();
   }
 
-  private async renderBlocks(blocks: readonly HTMLElement[], signal: AbortSignal, onEnhanced?: () => void): Promise<void> {
+  private keepInlineFitted(container: HTMLElement, signals: ReadonlyArray<AbortSignal | undefined>, onChanged?: () => void): void {
+    fitInlineFormulas(container);
+    const { ResizeObserver: Observer } = this.win as Window & typeof globalThis;
+    if (typeof Observer !== "function") return;
+    let frame = 0;
+    const resizes = new Observer(() => {
+      // A row more or less changes the height, which an observer must not do in its own callback.
+      this.win.cancelAnimationFrame(frame);
+      frame = this.win.requestAnimationFrame(() => {
+        if (fitInlineFormulas(container)) onChanged?.();
+      });
+    });
+    resizes.observe(container);
+    // Another font size leaves the container as it is, but not the height of the text.
+    // Fitting changes that as well, but not what is wide, so it ends after one more look.
+    const texts = new Set(drawnInline(container).map(textAround));
+    for (const text of texts) if (text) resizes.observe(text);
+    const stop = (): void => {
+      resizes.disconnect();
+      this.win.cancelAnimationFrame(frame);
+    };
+    for (const signal of signals) signal?.addEventListener("abort", stop, { once: true });
+  }
+
+  private async renderBlocks(blocks: readonly HTMLElement[], signal: AbortSignal, onRendered: () => void): Promise<void> {
     const isCurrent = (): boolean => !this.disposed && !signal.aborted;
     if (!isCurrent()) return;
     const cancelled = new Promise<undefined>((resolve) => {
@@ -291,7 +340,8 @@ export class MathPreviewClient {
     clearTimeout(this.idleTimer);
     const markups = new Map<string, string | undefined>();
     let hangs = 0;
-    for (const block of blocks) {
+    const drawable = blocks.slice(0, MAX_FORMULAS);
+    for (const block of drawable) {
       const key = jobKey(block);
       if (markups.has(key)) continue;
       if (markups.size >= MAX_EXPRESSIONS || hangs >= MAX_HANGS) break;
@@ -310,7 +360,8 @@ export class MathPreviewClient {
     // Everything lands in one pass, so the page moves and re-anchors once.
     const budget = { nodes: MAX_NODES };
     let rendered = 0;
-    for (const block of blocks) {
+    for (const block of blocks.slice(MAX_FORMULAS)) block.dataset.mathState = "source";
+    for (const block of drawable) {
       const markup = markups.get(jobKey(block));
       const math = markup === undefined ? undefined : buildMathElement(markup, block.ownerDocument, budget);
       const source = block.querySelector<HTMLElement>(".persea-md-math__source");
@@ -323,12 +374,13 @@ export class MathPreviewClient {
       stage.setAttribute("data-review-ignore", "true");
       stage.append(math);
       source.before(stage);
-      source.hidden = true;
+      // The style sheet hides the source by this state. For a `hidden` on each, WebKit goes
+      // through the page again every time, because the page has `:has(> :not([hidden]))` rules.
       block.dataset.mathState = "rendered";
       block.dataset.reviewAtomic = "true";
       rendered += 1;
     }
-    if (rendered > 0) onEnhanced?.();
+    if (rendered > 0) onRendered();
   }
 
   /** Resolves once the script has loaded and answered, so its download never counts against a formula. */
