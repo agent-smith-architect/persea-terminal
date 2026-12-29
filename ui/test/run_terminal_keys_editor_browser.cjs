@@ -9,7 +9,7 @@ const SOURCE = process.env.PERSEA_KEYS_EDITOR_SOURCE || path.join(UI, "src");
 const ENGINE = process.env.PERSEA_KEYS_ENGINE || "chromium";
 function assert(ok, message) { if (!ok) throw new Error(message); }
 async function main() {
-  const bundle = esbuild.buildSync({ outdir: path.join(process.env.PERSEA_KEYS_EVIDENCE || "/tmp/agent_logs", "keys-editor-build"), nodePaths: [path.join(UI, "node_modules")], stdin: { contents: `
+  const bundle = esbuild.buildSync({ outdir: path.join(process.env.PERSEA_KEYS_EVIDENCE || "/tmp/agent_logs", `keys-editor-build-${ENGINE}`), nodePaths: [path.join(UI, "node_modules")], stdin: { contents: `
     import { TerminalKeysPanel } from ${JSON.stringify(path.join(SOURCE, "terminal_keys_panel"))};
     import { KeyboardPreferencesService, DEFAULT_KEYBOARD_PREFERENCES } from ${JSON.stringify(path.join(SOURCE, "keyboard_preferences"))};
     import { planKey } from ${JSON.stringify(path.join(SOURCE, "terminal_actions"))};

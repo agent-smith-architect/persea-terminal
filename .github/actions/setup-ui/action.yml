@@ -46,7 +46,22 @@ runs:
         BROWSERS: ${{ inputs.browsers }}
       run: |
         read -r -a browser_list <<< "$BROWSERS"
-        time npx --no-install playwright install --with-deps "${browser_list[@]}"
+        sudo tee /etc/apt/apt.conf.d/99ci-fast >/dev/null <<'APT'
+        Acquire::http::Timeout "20";
+        Acquire::https::Timeout "20";
+        Acquire::Retries "3";
+        Acquire::ForceIPv4 "true";
+        APT
+        time npx --no-install playwright install "${browser_list[@]}"
+        install_deps() {
+          time timeout --signal=TERM --kill-after=15 150 npx --no-install playwright install-deps "${browser_list[@]}"
+        }
+        if ! install_deps; then
+          echo "Retrying Playwright system dependency installation after apt timeout/failure..."
+          sudo dpkg --configure -a || true
+          sudo apt-get clean
+          time npx --no-install playwright install-deps "${browser_list[@]}"
+        fi
     - name: Browser versions
       shell: bash
       working-directory: ui

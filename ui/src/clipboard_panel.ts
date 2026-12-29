@@ -212,11 +212,10 @@ export class ClipboardPanel {
       this.options.text.subscribe((snapshot) => { this.textSnapshot = snapshot; this.renderList(); }).dispose,
       this.images.subscribe((snapshot) => {
         this.imageSnapshot = snapshot;
-        if (!this.thumbnailsReady && snapshot !== cachedImages && snapshot.status === "ready") {
-          this.thumbnailsReady = true;
-          if (snapshot.items.length) this.listKey = "";
-        }
+        const becameReady = !this.thumbnailsReady && snapshot !== cachedImages && snapshot.status === "ready";
+        if (becameReady) this.thumbnailsReady = true;
         this.renderList();
+        if (becameReady) this.hydrateThumbnails();
       }),
       this.preferences.subscribe((snapshot) => {
         this.settings.title = snapshot.status === "ready" ? "Clipboard settings · New items: " + clipboardRetentionLabel(snapshot.defaultRetentionSeconds) : "Clipboard settings";
@@ -359,7 +358,9 @@ export class ClipboardPanel {
       open.className = "persea-clipboard__open"; open.dataset.clipboardFocus = id + ":open";
       if (item.kind === "image") {
         const thumbnail = el("img", "persea-clipboard__thumbnail"); thumbnail.alt = ""; thumbnail.loading = "lazy";
-        if (this.thumbnailsReady) thumbnail.src = clipboardImageURL(item.record);
+        const thumbUrl = clipboardImageURL(item.record);
+        thumbnail.dataset.clipboardThumbSrc = thumbUrl;
+        if (this.thumbnailsReady) thumbnail.src = thumbUrl;
         open.append(thumbnail);
       }
       const text = el("span", "persea-clipboard__item-content");
@@ -398,6 +399,11 @@ export class ClipboardPanel {
     this.list.replaceChildren(...content);
     this.setBusy(this.busy);
     if (focused) Array.from(this.list.querySelectorAll<HTMLElement>("[data-clipboard-focus]")).find((node) => node.dataset.clipboardFocus === focused)?.focus({ preventScroll: true });
+  }
+  private hydrateThumbnails(): void {
+    for (const img of this.list.querySelectorAll<HTMLImageElement>("img.persea-clipboard__thumbnail[data-clipboard-thumb-src]")) {
+      if (!img.getAttribute("src") && img.dataset.clipboardThumbSrc) img.src = img.dataset.clipboardThumbSrc;
+    }
   }
   private expiryControl(item: Item): HTMLElement {
     const wrapper = el("label", "persea-clipboard__expiry"); wrapper.dataset.urgency = urgency(item.record.expiresAt);
