@@ -17,7 +17,8 @@ The broker refuses unconfigured servers and does not discover them automatically
   Component references: [ui/dashboard.md](ui/dashboard.md),
   [ui/workspaces.md](ui/workspaces.md), [ui/clipboard.md](ui/clipboard.md)
   (server contract: [internal/frontdoor/clipboard.md](internal/frontdoor/clipboard.md)),
-  [ui/dictation.md](ui/dictation.md), [ui/scrollback.md](ui/scrollback.md), and
+  [ui/composer.md](ui/composer.md), [ui/dictation.md](ui/dictation.md),
+  [ui/scrollback.md](ui/scrollback.md), and
   [ui/KEYBOARD_CONTROLS.md](ui/KEYBOARD_CONTROLS.md).
 - `deploy/` — production packaging. See [deploy/README.md](deploy/README.md).
 

@@ -126,6 +126,10 @@ jobs:
             command: npm run test:slow-link-private-stack:webkit
             browsers: webkit
             needs_go: "true"
+          - name: Composer Sync
+            command: npm run test:composer-sync-browser
+            browsers: chromium webkit
+            needs_go: "true"
     defaults:
       run:
         working-directory: ui

@@ -9,10 +9,12 @@ import {
   expireComposerDrafts,
   holdComposerInsert,
   listComposerInserts,
+  listUnsyncedComposerDrafts,
   readComposerDraft,
   releaseComposerInsert,
   saveComposerDraft,
   storageBytes,
+  updateComposerDraftSync,
   type ComposerDraftRecord,
   type ComposerStorage,
 } from "../src/composer_draft_store";
@@ -21,8 +23,12 @@ function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(`Assertion failed: ${message}`);
 }
 
+// In whatever order an object has its fields.
+const sorted = (value: unknown): string => JSON.stringify(value, (_key, item: unknown) =>
+  item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1))) : item) ?? "undefined";
+
 function equal<T>(actual: T, expected: T, message?: string): void {
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+  if (sorted(actual) !== sorted(expected)) {
     throw new Error(`${message ? `${message}: ` : ""}expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }
@@ -208,15 +214,20 @@ const json = (value: unknown): string => JSON.stringify(value);
 }
 
 // 8. What a server copy needs is kept from save to save, and checked when read.
+// Other text is a new change: the operation that has the old one may arrive yet.
 {
   const primary = memoryStorage();
   const backends = { primary, fallback: null, now: () => T0 + 100 };
   const sync = { recordId: "r1", baseRev: 4, seenRev: 5, storeGen: "g1", opId: "o2", unacked: ["o1"], dirty: true };
   saveComposerDraft("s", { ...draft("synced"), ...sync }, backends);
   saveComposerDraft("s", draft("edited", T0 + 1), backends);
-  equal(readComposerDraft("s", backends).draft, { ...sync, ...draft("edited", T0 + 1) });
-  saveComposerDraft("s", { ...draft("", T0 + 2), dirty: false }, backends);
-  equal(readComposerDraft("s", backends).draft, { ...sync, dirty: false, ...draft("", T0 + 2) }, "also through a clear");
+  const changed = { recordId: "r1", baseRev: 4, seenRev: 5, storeGen: "g1", unacked: ["o1", "o2"], dirty: true };
+  equal(readComposerDraft("s", backends).draft, { ...changed, ...draft("edited", T0 + 1) });
+  updateComposerDraftSync("s", { opId: "o3", dirty: false }, backends);
+  saveComposerDraft("s", draft("edited", T0 + 2), backends);
+  equal(readComposerDraft("s", backends).draft, { ...changed, opId: "o3", dirty: false, ...draft("edited", T0 + 2) }, "the same text is no change");
+  saveComposerDraft("s", draft("", T0 + 3), backends);
+  equal(readComposerDraft("s", backends).draft, { ...changed, unacked: ["o1", "o2", "o3"], ...draft("", T0 + 3) }, "a clear is one");
   primary.map.set(composerDraftKey("s"), json({ ...draft("t"), recordId: 7, baseRev: -1, unacked: ["a", null, ..."bcdefghi"], other: true }));
   equal(readComposerDraft("s", backends).draft, { unacked: [..."bcdefghi"], ...draft("t") }, "bad and unknown fields are left out");
   for (const bad of [null, [], { ...draft("t"), text: 1 }, { ...draft("t"), mode: "x" }, { ...draft("t"), size: "x" }, { ...draft("t"), savedAt: "x" }, draft("t", T0 + 1_000_000)]) {
@@ -306,7 +317,9 @@ const json = (value: unknown): string => JSON.stringify(value);
   equal(readComposerDraft("s", backends).draft, undefined, "and what was cleared stays so");
 }
 
-// An edit from the previous version's tab keeps what a server copy needs.
+// The previous version has no marks, so its text was not written for a server
+// copy. It takes none from the draft that it replaces, and gets some only when
+// somebody edits it.
 {
   const primary = memoryStorage();
   const backends = { primary, fallback: null, now: () => T0 + 100 };
@@ -315,10 +328,25 @@ const json = (value: unknown): string => JSON.stringify(value);
   primary.map.set(`${V1}s`, json(draft("theirs", T0 + 1)));
   const read = readComposerDraft("s", backends);
   equal([read.draft?.text, read.displaced], ["theirs", "ours"], "the newer text is read, and the replaced one is reported");
-  const { text, savedAt, ...rest } = JSON.parse(primary.map.get(composerDraftKey("s"))!) as ComposerDraftRecord;
+  const { text, savedAt, ...rest } = JSON.parse(primary.map.get(composerDraftKey("s"))!) as Record<string, unknown>;
   equal([text, savedAt], ["theirs", T0 + 1]);
-  for (const [name, value] of Object.entries(sync)) equal((rest as Record<string, unknown>)[name], value, `${name} is kept`);
+  equal(rest, { mode: "code", size: "compact" }, "without a mark");
+  equal(listUnsyncedComposerDrafts("g", backends), [], "nothing is to be sent");
   equal(readComposerDraft("s", backends).displaced, undefined, "it is reported once");
+  saveComposerDraft("s", draft("theirs", T0 + 2), backends);
+  equal(readComposerDraft("s", backends).draft, draft("theirs", T0 + 2), "nor by being stored again");
+
+  // The same text there is no other draft.
+  saveComposerDraft("t", { ...draft("same"), ...sync }, backends);
+  primary.map.set(`${V1}t`, json(draft("same", T0 + 1)));
+  equal(readComposerDraft("t", backends).draft, { ...draft("same", T0 + 1), ...sync });
+
+  // A copy that this version left in sessionStorage has its own marks.
+  const fallback = memoryStorage();
+  const own = { ...sync, opId: "later", baseRev: 5 };
+  saveComposerDraft("u", { ...draft("before"), ...sync }, backends);
+  fallback.map.set(composerDraftKey("u"), json({ ...draft("after", T0 + 1), ...own }));
+  equal(readComposerDraft("u", { ...backends, fallback }).draft, { ...draft("after", T0 + 1), ...own });
 }
 
 // No room beside the draft: the Insert that it became can have its place.

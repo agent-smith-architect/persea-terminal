@@ -70,6 +70,10 @@ export type DocumentCapabilities = Readonly<{
   noteImageMaxBytes: number;
   usageGauge: boolean;
   ephemeralApi: boolean;
+  // How long the server keeps Composer drafts and prompts, 0 when it keeps
+  // none, and the state it had when it served the page.
+  composerRetentionDays: number;
+  composerEtag: string;
 }>;
 
 /**
@@ -86,6 +90,8 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
       noteImageMaxBytes: 0,
       usageGauge: false,
       ephemeralApi: false,
+      composerRetentionDays: 0,
+      composerEtag: "",
     });
   }
   const speechToText = documentSpeech(doc);
@@ -96,6 +102,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
   const usageGauge = usageMeta?.content?.trim() === "1";
   const ephemeralMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-ephemeral-api"]');
   const ephemeralApi = ephemeralMeta?.content?.trim() === "1";
+  const retentionRaw = doc.querySelector<HTMLMetaElement>('meta[name="persea-composer-retention-days"]')?.content?.trim() ?? "";
   const parseRealmList = (metaName: string): readonly string[] => {
     const el = doc.querySelector<HTMLMetaElement>(`meta[name="${metaName}"]`);
     const rawList = el?.content?.trim() ?? "";
@@ -126,5 +133,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     noteImageMaxBytes,
     usageGauge,
     ephemeralApi,
+    composerRetentionDays: /^[1-9][0-9]?$/.test(retentionRaw) ? Math.min(Number(retentionRaw), 90) : 0,
+    composerEtag: doc.querySelector<HTMLMetaElement>('meta[name="persea-composer-etag"]')?.content?.trim() ?? "",
   });
 }

@@ -85,12 +85,11 @@ func trustedContext(ctx context.Context, c net.Conn) context.Context {
 
 // The operator request budget: a token bucket charged once per secured
 // request. The burst is sized for the coldest single operator action the
-// product performs: a cold-cache six-pane workspace load is the document,
-// three static assets, an optional favicon, the workspace-record slot, one
-// shared inventory snapshot, and six times (adoption, initial upgrade refused
-// lease_held, the takeover helper's CSRF-refresh GET, takeover, replacement
-// upgrade) — 36 requests, 37 with the favicon — with no refill
-// between requests.
+// product performs: a cold-cache six-pane workspace load that finds every pane
+// in use. That is the page with its files and settings, and for each pane an
+// adoption, an upgrade answered lease_held, a takeover and a second upgrade:
+// 38 requests, and one more when the CSRF cookie has expired. They are listed
+// in ui/test/fixtures/cold_workspace_load.json.
 const (
 	operatorBurst   = 40.0
 	operatorRefill  = 10.0

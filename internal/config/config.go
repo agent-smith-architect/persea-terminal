@@ -296,6 +296,11 @@ type Front struct {
 	// KeyboardPreferencesStorePath is separate so rollback leaves older closed
 	// preference schemas readable. Optional for existing/dev configurations.
 	KeyboardPreferencesStorePath string `json:"keyboard_preferences_store_path,omitempty"`
+	// ComposerRetentionDays opts in to keeping Composer drafts and recent prompts
+	// on the server, as plain text, for this many days (1..90) in
+	// ComposerStatePath. Zero, the default, keeps them in the browser only, and
+	// the front door removes a file that an earlier setting left.
+	ComposerRetentionDays int `json:"composer_retention_days,omitempty"`
 
 	DiagnosticTraceDir string `json:"diagnostic_trace_dir,omitempty"`
 	// ImageStagingRoot overrides DefaultImageStagingRoot for this host; empty
@@ -825,6 +830,42 @@ func validateOptionalStorePath(field, value string, others ...string) error {
 	return nil
 }
 
+// MaxComposerRetentionDays bounds composer_retention_days.
+const MaxComposerRetentionDays = 90
+
+// ComposerStatePath is where the front door keeps Composer drafts and recent
+// prompts: beside the preferences store. Empty when that is not configured.
+func (c Front) ComposerStatePath() string {
+	if c.PreferencesStorePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.PreferencesStorePath), "composer-state.json")
+}
+
+// validateComposerState refuses a store at the derived path even when the
+// feature is off: the front door then removes that file at start.
+func validateComposerState(c Front) error {
+	if c.ComposerRetentionDays < 0 || c.ComposerRetentionDays > MaxComposerRetentionDays {
+		return fmt.Errorf("composer_retention_days must be between 0 and %d", MaxComposerRetentionDays)
+	}
+	if c.ComposerRetentionDays > 0 && c.PreferencesStorePath == "" {
+		return fmt.Errorf("composer_retention_days requires preferences_store_path")
+	}
+	derived := c.ComposerStatePath()
+	for _, store := range [][2]string{
+		{"alias_store_path", c.AliasStorePath},
+		{"preferences_store_path", c.PreferencesStorePath},
+		{"snippet_store_path", c.SnippetStorePath},
+		{"workspace_store_path", c.WorkspaceStorePath},
+		{"keyboard_preferences_store_path", c.KeyboardPreferencesStorePath},
+	} {
+		if derived != "" && store[1] == derived {
+			return fmt.Errorf("%s must not be %s, which holds Composer state", store[0], derived)
+		}
+	}
+	return nil
+}
+
 func LoadFront(path string) (Front, error) {
 	var c Front
 	if err := load(path, &c); err != nil {
@@ -861,6 +902,9 @@ func LoadFront(path string) (Front, error) {
 	}
 	if c.KeyboardPreferencesStorePath != "" && filepath.Dir(c.KeyboardPreferencesStorePath) != filepath.Dir(c.AliasStorePath) {
 		return c, fmt.Errorf("keyboard_preferences_store_path must be a sibling of alias_store_path")
+	}
+	if err := validateComposerState(c); err != nil {
+		return c, err
 	}
 	if c.DiagnosticTraceDir != "" && !diagnosticTracePath(c.DiagnosticTraceDir) {
 		return c, fmt.Errorf("diagnostic_trace_dir must be a clean absolute path below %s", DiagnosticTraceRoot)

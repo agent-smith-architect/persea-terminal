@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"path"
 	"regexp"
@@ -43,6 +44,10 @@ func (f *Front) UnmarshalJSON(data []byte) error {
 	for k, v := range raw {
 		if strings.EqualFold(k, "speech_to_text") && (k != "speech_to_text" || bytes.Equal(v, []byte("null"))) {
 			return errSpeechConfig
+		}
+		// As 0, a null would have the front door delete what is stored.
+		if strings.EqualFold(k, "composer_retention_days") && (k != "composer_retention_days" || bytes.Equal(v, []byte("null"))) {
+			return fmt.Errorf("composer_retention_days must be between 0 and %d", MaxComposerRetentionDays)
 		}
 	}
 	type plain Front

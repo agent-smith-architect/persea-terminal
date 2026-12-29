@@ -142,9 +142,9 @@ and may not live under `/var/lib/persea-terminal`, `/tmp`, or
 deliberately a sibling of the front's state directory, never inside it: the
 front's alias store refuses to start unless `/var/lib/persea-terminal` has
 mode exactly `0700` (its siblings — `preferences.json`, `dashboard-preferences.json`,
-`keyboard-v1.json`, `snippets.json`, and `workspaces.json` — are rendered
-into that same directory and answer 503 rather than start elsewhere), so the
-front unit gains nothing image-related and its
+`keyboard-v1.json`, `snippets.json`, `workspaces.json`, and, when enabled,
+`composer-state.json` — are rendered into that same directory and answer 503
+rather than start elsewhere), so the front unit gains nothing image-related and its
 `StateDirectoryMode` stays `0700` unconditionally (the front only relays
 upload bytes to the realm broker; brokers own the staged files). The installer
 pre-creates the root (`root:root 0711`, traversal only) and each realm
@@ -546,6 +546,45 @@ that creates a session cannot carry one.
 field: after a rollback across it, favorites report unavailable. Before you
 start the earlier release, remove `favorite_names` from each operator entry and
 keep the file's owner and mode.
+
+### Composer drafts on the server
+
+`front.composer_retention_days` keeps Composer drafts and Recent prompts on the
+server, so that they appear on every device. It is an integer from 0 to 90. Absent
+or 0 means off, and nothing is written: an upgrade never starts storing prompts by
+itself.
+
+```json
+"composer_retention_days": 30
+```
+
+The front stores them in `composer-state.json` beside `preferences.json`, owner-only
+and in plain text, at most 512 KiB. No other store may use that path. A text
+expires that many days after it was last saved or inserted, also when no browser
+is open. Text written before this was turned on stays in the browser that has it.
+
+If the front cannot use the file, for example because its mode is wrong, terminals
+work as before and the Composer keeps its text in the browser. The front's log says why.
+
+To turn it off, set 0 or remove the field and install again. The front then deletes
+the file when it starts. Turning it on again starts an empty file, and no browser
+fills that with what the old one held.
+
+**Rollback.** `deploy/rollback.sh` restores the earlier release with its own front
+configuration. A release from before this feature neither reads nor expires
+`composer-state.json`, so the file stays as it is. If you do not intend to return to
+the newer release, remove it, or turn the feature off and install before you roll back:
+
+```sh
+sudo rm /var/lib/persea-terminal/composer-state.json
+```
+
+**Manual downgrade.** Earlier releases refuse a host manifest or front configuration
+with this field. If you install one from the current manifest, remove
+`composer_retention_days` from it first, and remove the file as above.
+
+`deploy/uninstall.sh` keeps the front's state directory, and with it this file. Remove
+it by hand if the text should go.
 
 ### Shared keyboard preferences and rollback
 

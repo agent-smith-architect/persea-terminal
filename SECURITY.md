@@ -47,6 +47,14 @@ non-root, same-user loopback configuration; it is not a production ingress mode.
 Application responses set one-year exact-host HSTS without
 `includeSubDomains`.
 
+With `front.composer_retention_days` set, the front keeps Composer drafts and
+recent prompts in `composer-state.json`, in plain text, readable by its own Unix
+account only (`0600` in a `0700` directory). That includes unfinished and dictated
+text, and whatever was typed into the Composer by mistake. It is off by default.
+Only the operator's browser can read it: the agent API has no route to it, and
+errors and logs do not contain the text. Expiry, deletion and turning it off remove
+the text from the file. They do not scrub disk blocks, snapshots or backups.
+
 Secrets belong outside the repository. The deployment scripts do not accept a
 Tailscale auth key argument, and browser attachment handles are short-lived,
 single-purpose capabilities that must not appear in logs or reports.

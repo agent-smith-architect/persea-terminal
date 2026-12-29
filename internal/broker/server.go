@@ -2914,7 +2914,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	nonShadowFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
 	ephemeralFlag := "0"
 	if s.ephemeralEnabledForSelector(server) {
-		ephemeralFlag = "#{?#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}},1#{=" + strconv.Itoa(proto.EphemeralWorkspaceScopeMaxLen+1) + ":" + ephemeralWorkspaceOption + "},0}"
+		ephemeralFlag = "#{?#{&&:#{m:" + proto.EphemeralSessionPrefix + strings.Repeat("[0-9a-f]", proto.EphemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}},1#{=" + strconv.Itoa(proto.EphemeralWorkspaceScopeMaxLen+1) + ":" + ephemeralWorkspaceOption + "},0}"
 	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
 	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}" + colSent + ephemeralFlag

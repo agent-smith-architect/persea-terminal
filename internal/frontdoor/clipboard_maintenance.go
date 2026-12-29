@@ -7,7 +7,7 @@ import (
 
 const clipboardReapInterval = time.Minute
 
-// Run owns this loop and its cancellation. Expired secrets are removed even
+// maintainClipboard also expires Composer state. Run owns this loop and its cancellation. Expired secrets are removed even
 // with no connected browser; request-time expiry still refuses them exactly
 // at the deadline. Disk reclamation follows within one maintenance interval.
 func (s *Server) maintainClipboard(ctx context.Context, ticks <-chan time.Time) {
@@ -28,6 +28,9 @@ func (s *Server) maintainClipboard(ctx context.Context, ticks <-chan time.Time) 
 				if err := s.clipboardImages.reap(); err != nil {
 					frontLogf("component=frontdoor event=clipboard_reap_failed store=images")
 				}
+			}
+			if err := s.composer.reap(); err != nil {
+				frontLogf("component=frontdoor event=composer_state_reap_failed")
 			}
 		}
 	}

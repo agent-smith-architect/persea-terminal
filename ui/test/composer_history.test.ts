@@ -2,7 +2,6 @@ import {
   COMPOSER_HISTORY_MAX_AGE_MS,
   COMPOSER_HISTORY_MAX_DELETED,
   COMPOSER_HISTORY_MAX_ENTRIES,
-  COMPOSER_HISTORY_MAX_ENTRY_CHARS,
   COMPOSER_HISTORY_MAX_STORAGE_BYTES,
   COMPOSER_HISTORY_PREFIX,
   COMPOSER_HISTORY_PREVIEW_MAX_CHARS,
@@ -140,8 +139,15 @@ const BASE_TIME = 1_750_000_000_000;
   assert(all[0]?.text === `prompt-${COMPOSER_HISTORY_MAX_ENTRIES + 4}`, "newest entry must be retained");
   assert(all[all.length - 1]?.text === "prompt-5", "oldest entries beyond cap must be evicted");
 
-  const tooLong = "x".repeat(COMPOSER_HISTORY_MAX_ENTRY_CHARS + 1);
-  assert(recordComposerHistory(tooLong, "s1", { nowMs: BASE_TIME + 300_000, storage, cache }) === undefined, "entry above char ceiling must be rejected");
+  // The most that a server copy takes: 128 KiB as JSON, quotes and escapes included.
+  for (const [text, listed] of [
+    ["x".repeat(65_537), true], ["x".repeat(131_070), true], ["x".repeat(131_071), false],
+    ["\"".repeat(65_535), true], ["\"".repeat(65_536), false], ["\u6f22".repeat(43_690), true], ["\u6f22".repeat(43_691), false],
+  ] as const) {
+    const own = createComposerHistoryCache();
+    const entry = recordComposerHistory(text, "s1", { nowMs: BASE_TIME + 300_000, storage: new MemoryStorage(), cache: own });
+    assert((entry !== undefined) === listed, `a sent prompt of ${text.length} characters`);
+  }
 
   // Fill with large entries of 60,000 characters (120,000 bytes in UTF-16) to verify that the total byte budget evicts the oldest.
   const bigStorage = new MemoryStorage();
@@ -476,7 +482,7 @@ const insert = (id: string, text: string, startedAt: number, scope = "s1") => ({
 {
   const storage = new MemoryStorage();
   const options = at(storage);
-  const entry = { id: "a", scope: "s1", text: "synced", insertedAt: BASE_TIME, state: "sent", storeGen: "g1", seenRev: 7, synced: true };
+  const entry = { id: "a", scope: "s1", text: "synced", insertedAt: BASE_TIME, state: "sent", seenRev: 7, storeGen: "g1", synced: true };
   storage.put(entry);
   storage.put({ ...entry, id: "b", text: "odd", state: "later", storeGen: 5, seenRev: "x", synced: 1, other: true });
   for (const [index, seenRev] of [-1, 1.5, 2 ** 53].entries()) storage.put({ ...entry, id: `c${index}`, text: `revision ${seenRev}`, seenRev });

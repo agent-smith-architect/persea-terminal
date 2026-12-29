@@ -441,6 +441,20 @@ class HostConfigTest(unittest.TestCase):
             value["realms"][0].update({"image_staging": "yes"}),
         ))
 
+    def test_composer_retention_is_opt_in_and_bounded(self) -> None:
+        plain = self.root / "composer-absent"
+        self.run_helper("render", self.write(fixture()), plain)
+        self.assertNotIn("composer_retention_days", (plain / "config/front.json").read_text(encoding="utf-8"))
+        for days in (0, 1, 30, 90):
+            value = fixture()
+            value["front"]["composer_retention_days"] = days
+            release = self.root / f"composer-{days}"
+            self.run_helper("render", self.write(value), release)
+            front = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+            self.assertEqual(front["composer_retention_days"], days)
+        for bad in (-1, 91, 1.5, True, "30", None):
+            self.assert_invalid(lambda value, bad=bad: value["front"].update({"composer_retention_days": bad}))
+
     def test_image_staging_defaults_to_every_realm_and_preserves_explicit_opt_out(self) -> None:
         value = fixture()
         for realm in value["realms"]:

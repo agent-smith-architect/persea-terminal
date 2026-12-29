@@ -914,7 +914,7 @@ async function quickShellCase(browser) {
   try {
     await seed(fixture, 2);
     const watched = [];
-    const { page, context } = await openDrawer(browser, watched, fixture.origin, { attach: [2, 1], context: { viewport: DESKTOP, ignoreHTTPSErrors: true } });
+    const { page, context } = await openDrawer(browser, watched, fixture.origin, { attach: [2, 1], context: { viewport: DESKTOP, ignoreHTTPSErrors: true, reducedMotion: "reduce" } });
     await postControl(fixture.origin, { session: shellName(1), writeLive: screen(FORMULAS) });
     const pane = page.locator(".persea-quick-shell__pane:not([hidden])");
     const chip = chipOf(pane);
@@ -1232,21 +1232,29 @@ async function main() {
   const browser = await launch();
   const only = process.env.PERSEA_PREVIEW_CASE;
   try {
-    // Each case has a fixture of its own, so they can run side by side.
-    await Promise.all([mouseCase, phoneCase, answerCase, readingSpotCase, passageCase, streamCase, recognitionCase, phoneAnswerCase, themesCase, limitsCase, rectangleCase, replacedCase].filter((run) => !only || run.name === only).map(async (run) => {
-      const fixture = await startFixture(UI, { tls: true });
-      const api = await playwright.request.newContext({ baseURL: fixture.origin, ignoreHTTPSErrors: true });
-      try {
-        await run({
-          browser, fixture, api,
-          control: async (data) => (await api.post("/__fixture/control", { data })).json(),
-          snapshot: async () => (await api.get("/__fixture/control")).json(),
-        });
-      } finally {
-        await api.dispose();
-        await fixture.close();
-      }
-    }).concat([workspaceCase, quickShellCase].filter((run) => !only || run.name === only).map((run) => run(browser))));
+    // Each case has a fixture of its own; run in bounded lanes so WebKit on
+    // two-core CI runners does not starve click-stability waits.
+    const tasks = [mouseCase, phoneCase, answerCase, readingSpotCase, passageCase, streamCase, recognitionCase, phoneAnswerCase, themesCase, limitsCase, rectangleCase, replacedCase]
+      .filter((run) => !only || run.name === only)
+      .map((run) => async () => {
+        const fixture = await startFixture(UI, { tls: true });
+        const api = await playwright.request.newContext({ baseURL: fixture.origin, ignoreHTTPSErrors: true });
+        try {
+          await run({
+            browser, fixture, api,
+            control: async (data) => (await api.post("/__fixture/control", { data })).json(),
+            snapshot: async () => (await api.get("/__fixture/control")).json(),
+          });
+        } finally {
+          await api.dispose();
+          await fixture.close();
+        }
+      })
+      .concat([workspaceCase, quickShellCase].filter((run) => !only || run.name === only).map((run) => () => run(browser)));
+    const lanes = Math.min(4, tasks.length);
+    await Promise.all(Array.from({ length: lanes }, async () => {
+      for (let task = tasks.shift(); task; task = tasks.shift()) await task();
+    }));
     console.log(`FORMATTED_PREVIEW_BROWSER_PASS engine=${ENGINE}`);
   } finally {
     await browser.close();
