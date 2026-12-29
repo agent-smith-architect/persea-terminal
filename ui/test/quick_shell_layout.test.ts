@@ -1,16 +1,19 @@
 // Quick Shell split layout: geometry against a flexbox reference, edits, the
 // pane cap, what fits, short leaf keys, and the drop zones shared with
 // workspaces.
-import { dockZoneAt, legalDockZoneAt } from "../src/dock_zones";
+import { dockTargetAt, dockZoneAt, legalDockZoneAt } from "../src/dock_zones";
 import {
   QUICK_SHELL_MIN_SLOT_HEIGHT_PX,
   QUICK_SHELL_MIN_SLOT_WIDTH_PX,
   QUICK_SHELL_PANE_CAP,
   QUICK_SHELL_SEAM_PX,
+  QUICK_SHELL_TOUCH_MIN_SLOT_HEIGHT_PX,
+  QUICK_SHELL_TOUCH_MIN_SLOT_WIDTH_PX,
   QuickShellKeys,
   chooseFit,
   compileLayout,
   cssLength,
+  dockPane,
   dropPane,
   flipLayout,
   followDock,
@@ -24,6 +27,7 @@ import {
   pairLayout,
   paneKeys,
   paneLeaf,
+  refusalOf,
   replacePane,
   seamShare,
   swapPanes,
@@ -190,6 +194,18 @@ function moves(): void {
   equal(go(A, "a"), [undefined, undefined, undefined, undefined], "a single pane");
   const uneven = split("row", [A, B], [70, 30]);
   equal((movePane(uneven, "a", "right") as WorkspaceSplit).weights, [70, 30], "sizes belong to the place");
+  // A pane from outside goes to a whole side, with a share like the others.
+  const docked = (rest: WorkspaceNode) => (["left", "right", "top", "bottom"] as const).map((side) => shape(dockPane(rest, "d", side)));
+  equal(docked(A), ["row(d,a)", "row(a,d)", "column(d,a)", "column(a,d)"], "beside one pane");
+  equal(docked(row(A, B)), ["row(d,a,b)", "row(a,b,d)", "column(d,row(a,b))", "column(row(a,b),d)"], "beside a row");
+  equal(docked(column(row(A, B), C)), ["row(d,column(row(a,b),c))", "row(column(row(a,b),c),d)", "column(d,row(a,b),c)", "column(row(a,b),c,d)"], "beside a nested one");
+  for (const [rest, side, share] of [[row(A, B, C), "right", 0.25], [row(A, B), "left", 1 / 3], [row(A, B), "top", 0.5]] as const) {
+    const { children, weights } = dockPane(rest, "d", side) as WorkspaceSplit;
+    const at = children.findIndex((child) => layoutShape(child) === "d");
+    near(weights[at]! / weights.reduce((sum, weight) => sum + weight, 0), share, `the share at the ${side}`);
+  }
+  const wideFirst = dockPane(split("row", [A, B], [70, 30]), "d", "right") as WorkspaceSplit;
+  near(wideFirst.weights[0]! / wideFirst.weights[1]!, 70 / 30, "the others keep their shares among themselves");
   // Every arrangement of two and three panes can be reached with moves alone.
   for (const [start, total] of [[row(A, B), 4], [row(A, B, C), 6 * 6]] as const) {
     const seen = new Map([[layoutShape(start), start]]);
@@ -205,7 +221,7 @@ function moves(): void {
 
 function fit(): void {
   const [w, h, gap] = [QUICK_SHELL_MIN_SLOT_WIDTH_PX, QUICK_SHELL_MIN_SLOT_HEIGHT_PX, QUICK_SHELL_SEAM_PX];
-  equal([w, h, gap], [320, 180, 8], "smallest pane");
+  equal([w, h, gap], [260, 120, 8], "smallest pane");
   const [wide, tall] = [2 * w + gap, 2 * h + gap];
   ok(layoutFits(row(A, B), { width: wide, height: 100 }), "a low drawer can still be split side by side");
   ok(!layoutFits(row(A, B), { width: wide - 1, height: 900 }), "too narrow");
@@ -223,12 +239,39 @@ function fit(): void {
 
   // Only zones with room are offered.
   equal(legalDropZones(A, "b", "a", ROOMY), ["left", "right", "top", "bottom", "center"], "room on all sides");
-  equal(legalDropZones(A, "b", "a", { width: 640, height: 500 }), ["top", "bottom", "center"], "too narrow for side by side");
-  equal(legalDropZones(A, "b", "a", { width: 900, height: 300 }), ["left", "right", "center"], "too low for a stack");
+  equal(legalDropZones(A, "b", "a", { width: wide - 1, height: 500 }), ["top", "bottom", "center"], "too narrow for side by side");
+  equal(legalDropZones(A, "b", "a", { width: 900, height: tall - 1 }), ["left", "right", "center"], "too low for a stack");
   equal(legalDropZones(row(column(A, B), column(C, D)), "e", "a", ROOMY), ["center"], "no fifth pane");
-  equal(legalDropZones(row(A, B), "a", "b", { width: 700, height: 300 }), ["left", "right", "center"], "a pane on screen");
+  equal(legalDropZones(row(A, B), "a", "b", { width: 700, height: tall - 1 }), ["left", "right", "center"], "a pane on screen");
   equal(legalDropZones(A, "a", "a", ROOMY), [], "onto itself");
-  equal(legalDropZones(row(A, B), "a", "b", { width: 558, height: 330 }), ["center"], "a pair without room for two offers no edge, not even the one it has");
+  equal(legalDropZones(row(A, B), "a", "b", { width: wide - 1, height: tall - 1 }), ["center"], "a pair without room for two offers no edge, not even the one it has");
+
+  // Why a zone is refused, in the order in which the drawer says it.
+  equal(refusalOf(row(A, B), { width: wide, height: 60 }), undefined, "a direction that is not divided needs no room");
+  equal(refusalOf(row(A, B), { width: wide - 1, height: 900 }), "narrow", "too narrow");
+  equal(refusalOf(column(A, B), { width: 100, height: tall - 1 }), "low", "too low");
+  equal(refusalOf(column(row(A, B), C), { width: wide - 1, height: tall - 1 }), "narrow", "both: the width first");
+  equal(refusalOf(row(A, column(B, C)), { width: wide, height: tall - 1 }), "low", "a nested column");
+  equal(refusalOf(dropPane(row(column(A, B), column(C, D)), "e", "a", "left"), ROOMY), "full", "a fifth pane, whatever the room");
+  for (let round = 0; round < 200; round += 1) {
+    const tree = randomTree(["a", "b", "c", "d"].slice(0, 2 + random(3)));
+    const size = { width: 200 + random(1100), height: 100 + random(600) };
+    equal(refusalOf(tree, size) === undefined, layoutFits(tree, size), `${layoutShape(tree)} in ${size.width} x ${size.height}`);
+  }
+  // Four edges in the drawers that a small laptop opens.
+  equal(legalDropZones(A, "b", "a", { width: 530, height: 698 }), [...DOCK_ZONES], "at the side");
+  equal(legalDropZones(A, "b", "a", { width: 1280, height: 249 }), [...DOCK_ZONES], "at the bottom");
+
+  // Panes for fingers are larger, wherever a size counts.
+  const [tw, th] = [QUICK_SHELL_TOUCH_MIN_SLOT_WIDTH_PX, QUICK_SHELL_TOUCH_MIN_SLOT_HEIGHT_PX];
+  equal([tw, th], [320, 180], "smallest pane for fingers");
+  const touch = { width: 2 * tw + gap, height: 2 * th + gap, touch: true };
+  ok(layoutFits(row(A, column(B, C)), touch), "just enough for fingers");
+  equal([refusalOf(row(A, B), { ...touch, width: touch.width - 1 }), refusalOf(column(A, B), { ...touch, height: touch.height - 1 })], ["narrow", "low"], "one pixel less is not");
+  equal(legalDropZones(A, "b", "a", { width: 530, height: 249, touch: true }), ["center"], "a drawer that only a mouse can split");
+  const least = compileLayout(holdMinimums(split("row", [A, B], [5, 95]), { ...touch, width: 1000 })).panes;
+  near(px(least.get("a")!, { width: 1000, height: 400 }).width, tw, "a held pane for fingers");
+  near(seamShare(row(A, B), compileLayout(row(A, B)).seams[0]!, { ...touch, width: 1008 }).min, 32, "and its divider stops there", 0.1);
 
   // Chosen sizes give way to the minimum, and come back with the room.
   const uneven = split("column", [A, B], [80, 20]);
@@ -238,7 +281,7 @@ function fit(): void {
   near(px(held.get("a")!, { width: 600, height: 600 }).height, 600 - gap - h, "the other one gives way");
   for (let round = 0; round < 400; round += 1) {
     const tree = randomTree(["a", "b", "c", "d"].slice(0, 2 + random(3)));
-    const size = { width: 660 + random(900), height: 370 + random(700) };
+    const size = { width: 530 + random(900), height: 250 + random(700) };
     if (!layoutFits(tree, size)) continue;
     const layout = compileLayout(holdMinimums(tree, size));
     for (const [key, box] of layout.panes) {
@@ -267,7 +310,7 @@ function dividers(): void {
   const size = { width: 1000 + 2 * QUICK_SHELL_SEAM_PX, height: 800 };
   const tree = split("row", [A, B, C], [50, 25, 25]);
   const [first, second] = compileLayout(tree).seams;
-  equal(seamShare(tree, first!, { ...size, width: 2016 }), { now: 66.7, min: 21.4, max: 78.6 }, "a share of the two neighbours");
+  equal(seamShare(tree, first!, { ...size, width: 1616 }), { now: 66.7, min: 21.7, max: 78.3 }, "a share of the two neighbours");
   const moved = withSeamShare(tree, tree, second!.path, second!.index, 60) as WorkspaceSplit;
   equal(moved.weights, [50, 30, 20], "the first pane keeps its size");
   equal((withSeamShare(moved, moved, [], 1, 50) as WorkspaceSplit).weights, [50, 25, 25], "equal again");
@@ -313,6 +356,18 @@ function zones(): void {
   equal(dockZoneAt({ ...rect, width: 0 }, 100, 60), undefined, "a pane without a size");
   const legal = (...allowed: string[]) => legalDockZoneAt(rect, 120, 150, (zone) => allowed.includes(zone));
   equal([legal("left", "center"), legal("center"), legal("right"), legal()], ["left", "center", undefined, undefined], "an edge without room gives way to the center");
+
+  // Where a refusal shows, an edge without room keeps the pointer.
+  const target = (rx: number, ry: number, ...allowed: string[]) => {
+    const hit = dockTargetAt(rect, rect.left + rx * rect.width, rect.top + ry * rect.height, (zone) => allowed.includes(zone));
+    return hit && `${hit.legal ? "" : "no "}${hit.zone}`;
+  };
+  equal([target(0.05, 0.5, "left", "center"), target(0.05, 0.5, "center"), target(0.05, 0.5)], ["left", "no left", "no left"], "never the center instead");
+  equal([target(0.5, 0.5, "center"), target(0.5, 0.5, "left")], ["center", "no center"], "the center itself");
+  equal([target(0.05, 0.1, "top"), target(0.05, 0.9, "bottom"), target(0.05, 0.1, "bottom")], ["top", "bottom", "no left"], "from a side to the other edge of its corner");
+  equal([target(0.1, 0.05, "left"), target(0.9, 0.05, "right"), target(0.9, 0.95, "left")], ["left", "right", "no bottom"], "from above or below too");
+  equal([target(0.05, 0.1, "left", "top"), target(0.05, 0.3, "top")], ["left", "no left"], "only where the nearer edge has no room, and only in the corner");
+  equal([target(-0.01, 0.5, "left"), dockTargetAt({ ...rect, height: 0 }, 110, 50, () => true)], [undefined, undefined], "outside, or without a size");
 }
 
 try {

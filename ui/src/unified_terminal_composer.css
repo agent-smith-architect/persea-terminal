@@ -299,13 +299,13 @@
    the same selectors as before and keep applying. */
 .attachment-page__composer-actions { display: contents; }
 @media (max-width: 719px) {
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]) {
     grid-template-rows: auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-footer {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-footer {
     display: contents;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-status {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-status {
     grid-row: 4;
     grid-column: 1 / -1;
     min-width: 0;
@@ -315,10 +315,10 @@
     overflow-wrap: anywhere;
     padding: .1rem .15rem 0;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-header {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-header {
     grid-row: 5;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-actions {
     grid-row: 5;
     grid-column: 2;
     display: flex;
@@ -330,30 +330,30 @@
     overflow: hidden;
   }
   /* With the chip strip present the rows renumber once more. */
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]) {
     grid-template-rows: auto auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-status {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-status {
     grid-row: 5;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]) .attachment-page__composer-actions {
     grid-row: 6;
   }
   /* with no status to show, the chrome row moves up so the
      empty status track costs no gap. */
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) {
     grid-template-rows: auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
     grid-row: 4;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) {
     grid-template-rows: auto auto auto auto auto;
   }
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
-  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-header,
+  .persea-unified-composer-dock .attachment-page__composer[data-attachments]:not([data-content="sent"], [data-dictation], [data-tight]):has(.attachment-page__composer-status[hidden]) .attachment-page__composer-actions {
     grid-row: 5;
   }
 }
@@ -909,6 +909,89 @@
 }
 .attachment-page__composer[data-dictation][data-content="sent"]:not([data-sent-reopened]) .dictation-slot {
   width: 128px;
+}
+/* A pane too low for the rows above, as in a small split: the editor and its
+   buttons share one row, and none of them is cut off. The grip goes, as there is
+   nothing to drag for. Messages float over the terminal, and attachments and
+   the guard's button follow below, in reach by scrolling. */
+.persea-unified-composer-dock .attachment-page__composer[data-tight] {
+  --tight-row: 40px;
+  --tight-pad: 2px;
+  max-height: max(var(--persea-composer-inset-budget, 20rem), var(--tight-row) + 2 * var(--tight-pad) + var(--composer-safe-bottom, 0px));
+  padding-block: var(--tight-pad) calc(var(--tight-pad) + var(--composer-safe-bottom, 0px));
+}
+@media (pointer: coarse) {
+  .persea-unified-composer-dock .attachment-page__composer[data-tight] { --tight-row: 44px; }
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) {
+  grid-template: var(--tight-row) / auto minmax(0, 1fr) auto;
+  grid-auto-rows: auto;
+  gap: .25rem .35rem;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-grip { display: none; }
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-textarea {
+  grid-area: 1 / 2;
+  height: var(--tight-row) !important;
+  min-height: 0;
+  max-height: none;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-header {
+  grid-area: 1 / 1;
+  min-height: 0;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-dictation], [data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-footer { display: contents; }
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-dictation], [data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-actions {
+  grid-area: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 0;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-chips {
+  grid-area: 2 / 1 / auto / -1;
+  order: 1;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-guard-actions {
+  grid-area: 3 / 1 / auto / -1;
+  order: 1;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight] .attachment-page__composer-close {
+  min-height: 0;
+  height: var(--tight-row);
+}
+/* The dock places it: neither scrollport of the panel cuts it off. */
+.persea-unified-composer-dock .attachment-page__composer[data-tight]:not([data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-status:not([hidden], :empty) {
+  position: absolute;
+  z-index: 1;
+  bottom: 100%;
+  inset-inline-start: .5rem;
+  box-sizing: border-box;
+  max-width: calc(100% - 1rem);
+  padding: .1rem .4rem;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: .35rem;
+  background: var(--persea-chrome-bg, #1b1e25);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight][data-dictation]:not([data-content="sent"]:not([data-sent-reopened])) {
+  grid-template: var(--tight-row) / minmax(0, 1fr) min(20rem, 62%);
+  overflow: hidden;
+}
+/* The narrowest closes with the button that opened it. */
+.persea-unified-composer-dock .attachment-page__composer[data-tight="narrowest"]:not([data-dictation], [data-content="sent"]:not([data-sent-reopened])) .attachment-page__composer-header { display: none; }
+.persea-unified-composer-dock .attachment-page__composer[data-tight="narrowest"]:not([data-dictation], [data-content="sent"]:not([data-sent-reopened])) { grid-template-columns: 0 minmax(0, 1fr) auto; column-gap: .2rem; }
+.persea-unified-composer-dock .attachment-page__composer[data-tight^="narrow"][data-content="guard"]:not([data-dictation]) .attachment-page__composer-send {
+  width: 2.75rem;
+  padding: 0;
+  font-size: 0;
+}
+.persea-unified-composer-dock .attachment-page__composer[data-tight^="narrow"][data-content="guard"]:not([data-dictation]) .attachment-page__composer-send::before {
+  content: "\27a4";
+  font-size: 1rem;
 }
 @container dictation (width < 188px) {
   .persea-unified-composer-dock .attachment-page__composer[data-dictation] .dictation-normal,

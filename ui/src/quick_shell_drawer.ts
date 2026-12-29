@@ -134,12 +134,13 @@ import {
 import { QuickShellKeepForm } from "./quick_shell_keep_form";
 import { LONG_TOAST_MS, TOAST_MS } from "./unified_terminal_page";
 import { fetchInventory, UnifiedPaneController, type InventorySnapshot } from "./unified_pane_controller";
-import { PANE_DRAG_THRESHOLD_PX, dockZoneAt, legalDockZoneAt } from "./dock_zones";
+import { PANE_DRAG_THRESHOLD_PX, dockTargetAt } from "./dock_zones";
 import {
   QuickShellKeys,
   chooseFit,
   compileLayout,
   cssLength,
+  dockPane,
   dropPane,
   flipLayout,
   followDock,
@@ -148,6 +149,7 @@ import {
   layoutFits,
   layoutShape,
   legalDropZones,
+  refusalOf,
   lengthPx,
   movePane,
   neighbourOf,
@@ -160,6 +162,7 @@ import {
   withSeamShare,
   withoutPane,
   type CompiledLayout,
+  type DropRefusal,
   type DrawerSize,
   type LayoutBox,
   type LayoutFit,
@@ -202,6 +205,13 @@ const MOVES: ReadonlyArray<Readonly<{ toward: MoveDirection; word: string; key: 
 const EDGE_WORDS: Readonly<Record<MoveDirection, string>> = Object.freeze({
   left: "Left of", right: "Right of", top: "Above", bottom: "Below",
 });
+const REFUSALS: Readonly<Record<DropRefusal, string>> = Object.freeze({
+  full: "Four shells is the most",
+  narrow: "Too narrow \u2014 widen the drawer",
+  low: "Too low \u2014 make the drawer taller",
+});
+/** The parts of a pane's bar without a function of their own. */
+const PANE_BAR = ".persea-unified-toolbar, .persea-unified-identity, .persea-unified-toolbar__controls, .persea-unified-toolbar__group";
 const COUNT_WORDS = ["no", "one", "two", "three", "four"];
 
 export type QuickShellStateChange = Readonly<{
@@ -328,10 +338,13 @@ type QuickShellPaneDrag = {
   at: Readonly<{ x: number; y: number }>;
   /** Over the tab strip, so that a release sorts the tabs. */
   sorting: boolean;
+  /** A pane that is over the tab strip goes back into it. */
+  parking: boolean;
   /** The tab it goes in front of, or none for the last place. Unset where it is already. */
   gap?: Readonly<{ before?: string }>;
   scrollFrame?: number;
-  target?: Readonly<{ id: string; zone: DockZone }>;
+  /** The pane below the pointer, and the arrangement that a release gives. None where it is refused. */
+  target?: Readonly<{ id: string; zone: DockZone; shape?: string }>;
 };
 
 type QuickShellSeamDrag = Readonly<{
@@ -678,7 +691,8 @@ export class QuickShellDrawer {
   private readonly keepBtn: HTMLButtonElement;
   private readonly splitBtn: HTMLButtonElement;
   private readonly dropEl: HTMLDivElement;
-  private readonly dropLabelEl: HTMLSpanElement;
+  /** Follows the pointer with the name of what is dragged. */
+  private readonly ghostEl: HTMLDivElement;
   private readonly paneMenuEl: HTMLDivElement;
   private readonly layoutBtn: HTMLButtonElement;
   private readonly layoutMenuEl: HTMLDivElement;
@@ -1208,9 +1222,6 @@ export class QuickShellDrawer {
     }
     const dropPreview = doc.createElement("div");
     dropPreview.className = "persea-quick-shell__drop-preview";
-    const dropLabelEl = doc.createElement("span");
-    dropLabelEl.className = "persea-quick-shell__drop-label";
-    dropPreview.append(dropLabelEl);
     dropEl.append(dropPreview);
     terminalHost.append(dropEl);
     const emptyPanel = doc.createElement("div");
@@ -1230,7 +1241,14 @@ export class QuickShellDrawer {
     bodyEl.append(overlayBars, terminalHost, emptyPanel, toastEl);
 
     surface.append(header, bodyEl);
-    aside.append(resizeHandle, surface, realmMenuEl, layoutMenuEl, paneMenuEl);
+    // Outside of the surface, which cuts off what leaves it.
+    const ghostEl = doc.createElement("div");
+    ghostEl.className = "persea-quick-shell__ghost";
+    ghostEl.setAttribute("aria-hidden", "true");
+    ghostEl.hidden = true;
+    ghostEl.append(doc.createElement("span"), doc.createElement("span"));
+    this.ghostEl = ghostEl;
+    aside.append(resizeHandle, surface, realmMenuEl, layoutMenuEl, paneMenuEl, ghostEl);
     doc.body.append(aside);
 
     this.element = aside;
@@ -1246,7 +1264,6 @@ export class QuickShellDrawer {
     this.keepBtn = keepBtn;
     this.splitBtn = splitBtn;
     this.dropEl = dropEl;
-    this.dropLabelEl = dropLabelEl;
     this.paneMenuEl = paneMenuEl;
     this.layoutBtn = layoutBtn;
     this.layoutMenuEl = layoutMenuEl;
@@ -1407,6 +1424,9 @@ export class QuickShellDrawer {
       this.launchAbort?.abort();
     };
     this.win.addEventListener("resize", onViewportChange);
+    // A mouse at a tablet, or the hand at a laptop: panes for fingers are larger.
+    const coarsePointer = this.win.matchMedia?.("(pointer: coarse)");
+    coarsePointer?.addEventListener?.("change", onViewportChange);
     this.win.addEventListener("online", onForegroundDiscovery);
     this.win.addEventListener("pageshow", onPageShow);
     this.win.addEventListener("pagehide", onPageHide);
@@ -1575,6 +1595,7 @@ export class QuickShellDrawer {
       () => this.win.removeEventListener("storage", onStorage),
       () => this.win.removeEventListener("keydown", onEarlyKey, true),
       () => this.win.removeEventListener("resize", onViewportChange),
+      () => coarsePointer?.removeEventListener?.("change", onViewportChange),
       () => this.win.removeEventListener("online", onForegroundDiscovery),
       () => this.win.removeEventListener("pageshow", onPageShow),
       () => this.win.removeEventListener("pagehide", onPageHide),
@@ -2231,7 +2252,7 @@ export class QuickShellDrawer {
   private hostSize(): DrawerSize | undefined {
     if (!this.openState) return undefined;
     const { width, height } = this.terminalHost.getBoundingClientRect();
-    return width > 0 && height > 0 ? { width, height } : undefined;
+    return width > 0 && height > 0 ? { width, height, touch: this.isCoarsePointer() } : undefined;
   }
 
   private splitShown(): boolean {
@@ -2350,14 +2371,18 @@ export class QuickShellDrawer {
       this.presentArrangement();
       return;
     }
-    // An attached shell shows at once. A paused one offers Attach instead of
-    // taking its session over from another tab or device.
-    const from = this.entries.indexOf(active);
-    const others = [...this.entries.slice(from + 1), ...this.entries.slice(0, from)].filter((entry) => !entry.provisional);
-    const partner = others.find((entry) => this.isAttached(entry)) ?? others[0];
+    const partner = this.partnerOf(active);
     if (active.provisional || !partner) return;
     this.setTree(pairLayout(this.keys.keyOf(active.id), this.keys.keyOf(partner.id), this.dockDirection(), QUICK_SHELL_DEFAULT_SPLIT_PCT), false);
     this.showArrival(partner);
+  }
+
+  /** The shell that shows beside another one. An attached shell shows at once. A paused
+   * one offers Attach instead of taking its session over from another tab or device. */
+  private partnerOf(entry: QuickShellEntry): QuickShellEntry | undefined {
+    const from = this.entries.indexOf(entry);
+    const others = [...this.entries.slice(from + 1), ...this.entries.slice(0, from)].filter((other) => !other.provisional);
+    return others.find((other) => this.isAttached(other)) ?? others[0];
   }
 
   /** Makes a shell on screen the active one without attaching it: a paused shell waits for its button. */
@@ -2436,6 +2461,34 @@ export class QuickShellDrawer {
     this.presentArrangement();
   }
 
+  /**
+   * A click on the free part of a pane's bar makes the pane the active one, as a
+   * click in its terminal does. The keys follow, so that they never go to a pane
+   * without the mark. What is written or selected in the pane stays as it is.
+   */
+  private activatePane(entry: QuickShellEntry): void {
+    if (!this.visibleEntries().includes(entry)) return;
+    this.closePopovers();
+    this.designate(entry.id);
+    this.engage();
+    const doc = this.win.document;
+    if (entry.paneHost.contains(doc.activeElement) || !this.shouldAutoFocusTerminal()) return;
+    // The terminal's text field would end a selection on the page. The label takes
+    // the focus then, and WebKit gets the selection back that it ends even so.
+    // One in a text field counts as collapsed here.
+    const selection = doc.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      this.focusTerminal();
+      return;
+    }
+    const range = selection.getRangeAt(0).cloneRange();
+    entry.paneLabelBtn.focus({ preventScroll: true });
+    if (selection.isCollapsed) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }
+
   /** Back into the tab strip. The shell keeps running. */
   private takeOffScreen(entry: QuickShellEntry): void {
     if (!this.tree || !this.visibleEntries().includes(entry)) return;
@@ -2452,14 +2505,79 @@ export class QuickShellDrawer {
   private zonesFor(entry: QuickShellEntry, onto: QuickShellEntry): readonly DockZone[] {
     const size = this.hostSize();
     if (!size || this.phoneFullScreen) return [];
+    if (entry === onto) {
+      return DOCK_ZONES.filter((zone) => {
+        const next = this.besideRest(entry, zone);
+        return next !== undefined && refusalOf(next, size) === undefined;
+      });
+    }
     const to = this.keys.keyOf(onto.id);
     return legalDropZones(this.fittingTree() ?? paneLeaf(to), this.keys.keyOf(entry.id), to, size);
+  }
+
+  /** A shell alone on screen goes beside what else there is: the rest of its arrangement, or the shell that Split shows. */
+  private besideRest(entry: QuickShellEntry, zone: DockZone): WorkspaceNode | undefined {
+    if (zone === "center" || this.visibleEntries().length > 1) return undefined;
+    const key = this.keys.keyOf(entry.id);
+    const partner = this.partnerOf(entry);
+    const tree = this.fittingTree();
+    const rest = tree ? withoutPane(tree, key) : partner && paneLeaf(this.keys.keyOf(partner.id));
+    return rest && dockPane(rest, key, zone);
+  }
+
+  /** Why a zone takes nothing. */
+  private refusal(entry: QuickShellEntry, onto: QuickShellEntry, zone: DockZone): string {
+    if (entry === onto && !this.partnerOf(entry)) return "Open another shell to split";
+    if (zone === "center") return "Drop at an edge to split";
+    const size = this.hostSize();
+    return REFUSALS[(size && refusalOf(this.afterDrop(entry, onto, zone), size)) ?? "full"];
+  }
+
+  /** The arrangement that a drop gives. */
+  private afterDrop(entry: QuickShellEntry, onto: QuickShellEntry, zone: DockZone): WorkspaceNode | undefined {
+    if (entry === onto) return this.besideRest(entry, zone);
+    const to = this.keys.keyOf(onto.id);
+    return dropPane(this.fittingTree() ?? paneLeaf(to), this.keys.keyOf(entry.id), to, zone);
+  }
+
+  /** Whether the shells changed below a drag, so that its preview no longer holds. */
+  private dragOutdated({ id, target }: QuickShellPaneDrag): boolean {
+    const entry = this.entries.find((candidate) => candidate.id === id);
+    if (!entry) return true;
+    if (!target) return false;
+    const onto = this.visibleEntries().find((candidate) => candidate.id === target.id);
+    if (!onto || target.shape === undefined) return !onto;
+    const next = this.afterDrop(entry, onto, target.zone);
+    return !next || layoutShape(next) !== target.shape;
+  }
+
+  /** What a release on a zone does. */
+  private outcome(entry: QuickShellEntry, onto: QuickShellEntry, zone: DockZone): string {
+    const number = this.entryNumber(onto.id);
+    if (zone === "center") return `${this.visibleEntries().includes(entry) ? "Swap with" : "In place of"} ${number}`;
+    if (entry !== onto) return `${EDGE_WORDS[zone]} ${number}`;
+    const partner = this.tree ? undefined : this.partnerOf(entry);
+    return `${EDGE_WORDS[zone]} ${partner ? this.entryNumber(partner.id) : "the others"}`;
   }
 
   /** Puts a shell at an edge of a pane. In the center it swaps with that pane, or takes its place. */
   private dropShell(entry: QuickShellEntry, onto: QuickShellEntry, zone: DockZone): void {
     // The shells and the room can have changed since the zone was offered.
     if (!this.entries.includes(entry) || !this.visibleEntries().includes(onto) || !this.zonesFor(entry, onto).includes(zone)) return;
+    if (entry === onto) {
+      const next = this.besideRest(entry, zone);
+      const partner = this.tree ? undefined : this.partnerOf(entry);
+      if (!next) return;
+      this.solo = false;
+      this.setTree(next, true);
+      if (partner && !this.isAttached(partner)) {
+        this.previewedIds.add(partner.id);
+        this.ensureUnattachedPaneState(partner);
+      }
+      this.presentArrangement();
+      this.announce(`${this.paneLabel(entry)}: ${EDGE_WORDS[zone as MoveDirection].toLowerCase()} ${partner ? this.paneLabel(partner) : "the others"}`);
+      return;
+    }
     const visible = this.visibleEntries().includes(entry);
     const [from, to] = [this.keys.keyOf(entry.id), this.keys.keyOf(onto.id)];
     if (zone === "center") {
@@ -2535,6 +2653,12 @@ export class QuickShellDrawer {
     const kept = this.entries.find((entry) => entry.id === this.keepForm.openFor);
     if (kept) this.keepForm.retitle(this.keepTitle(kept));
     if (this.pendingScrapId) this.scrapConfirmMsg.textContent = this.scrapQuestion(this.pendingScrapId, this.pendingScrapCommand);
+    const drag = this.paneDrag;
+    const dragged = drag?.active && this.entries.find((entry) => entry.id === drag.id);
+    if (drag && dragged) {
+      if (this.dragOutdated(drag)) this.cancelPaneDrag();
+      else this.showDragTarget(drag, dragged);
+    }
     // A tab that moves in the document loses the focus.
     if (focused instanceof HTMLElement && this.tablistEl.contains(focused) && focused !== this.win.document.activeElement) focused.focus({ preventScroll: true });
   }
@@ -2550,12 +2674,14 @@ export class QuickShellDrawer {
     this.paneDrag = {
       pointerId: event.pointerId, id: entry.id, x: event.clientX, y: event.clientY,
       focused: this.win.document.activeElement, listeners, tab, active: false,
-      at: { x: event.clientX, y: event.clientY }, sorting: tab,
+      at: { x: event.clientX, y: event.clientY }, sorting: tab, parking: false,
     };
     this.win.addEventListener("pointermove", (move) => this.trackPaneDrag(move), options);
     this.win.addEventListener("pointerup", (up) => { if (up.pointerId === event.pointerId) this.finishPaneDrag(); }, options);
     this.win.addEventListener("pointercancel", (gone) => { if (gone.pointerId === event.pointerId) this.endPaneDrag(); }, options);
     this.whenBrokenOff(listeners, () => this.cancelPaneDrag());
+    // The panes move away from under the pointer and from what the drag showed.
+    this.win.addEventListener("resize", () => this.cancelPaneDrag(), { signal: listeners.signal });
   }
 
   /** Escape breaks a drag off, and so does leaving the page, where its release would be missed. */
@@ -2587,7 +2713,10 @@ export class QuickShellDrawer {
       this.closePopovers();
       this.element.dataset.paneDrag = "true";
       entry.tabItemEl.dataset.dragSource = "true";
-      entry.paneHost.dataset.dragSource = "true";
+      if (this.splitShown()) entry.paneHost.dataset.dragSource = "true";
+      for (const onto of this.visibleEntries()) onto.paneHost.toggleAttribute("data-drop-ok", this.zonesFor(entry, onto).length > 0);
+      this.ghostEl.firstElementChild!.textContent = this.paneLabel(entry);
+      this.ghostEl.hidden = false;
       try { this.terminalHost.setPointerCapture(drag.pointerId); } catch { /* synthetic events may omit capture */ }
       // The press on a tab took the focus. The text being written gets it back.
       if (drag.focused instanceof HTMLElement && drag.focused !== this.win.document.activeElement) drag.focused.focus({ preventScroll: true });
@@ -2600,7 +2729,10 @@ export class QuickShellDrawer {
   /** Over the strip a dragged tab gets a new place in it, and over the panes it gets a pane. */
   private showDragTarget(drag: QuickShellPaneDrag, entry: QuickShellEntry): void {
     const { x, y } = drag.at;
-    drag.sorting = drag.tab && sortsTabsAt(this.headerEl.getBoundingClientRect(), x, y, drag.sorting);
+    const overStrip = sortsTabsAt(this.headerEl.getBoundingClientRect(), x, y, drag.sorting || drag.parking);
+    drag.sorting = drag.tab && overStrip;
+    drag.parking = !drag.tab && overStrip;
+    this.headerEl.toggleAttribute("data-park", drag.parking);
     if (drag.sorting) {
       drag.target = undefined;
       this.dropEl.hidden = true;
@@ -2611,6 +2743,16 @@ export class QuickShellDrawer {
       this.tabGapEl.hidden = true;
       drag.target = this.showDropTarget(entry, x, y);
     }
+    if (drag.parking) this.sayDrop("Back to the tabs");
+    else if (this.dropEl.hidden) this.sayDrop("");
+    const { offsetWidth, offsetHeight } = this.ghostEl;
+    this.ghostEl.style.setProperty("--qs-ghost-x", `${Math.round(Math.max(6, Math.min(x + 12, this.win.innerWidth - offsetWidth - 6)))}px`);
+    this.ghostEl.style.setProperty("--qs-ghost-y", `${Math.round(Math.max(6, Math.min(y + 14, this.win.innerHeight - offsetHeight - 6)))}px`);
+  }
+
+  /** Beside the pointer, what a release does here, or why it does nothing. */
+  private sayDrop(outcome: string): void {
+    this.ghostEl.lastElementChild!.textContent = outcome;
   }
 
   private showTabGap(drag: QuickShellPaneDrag, entry: QuickShellEntry): void {
@@ -2653,21 +2795,21 @@ export class QuickShellDrawer {
   private showDropTarget(entry: QuickShellEntry, x: number, y: number): QuickShellPaneDrag["target"] {
     for (const onto of this.visibleEntries()) {
       const rect = onto.paneHost.getBoundingClientRect();
-      if (onto === entry || dockZoneAt(rect, x, y) === undefined) continue;
+      if (onto === entry && this.visibleEntries().length > 1) continue;
       const zones = this.zonesFor(entry, onto);
-      const zone = legalDockZoneAt(rect, x, y, (candidate) => zones.includes(candidate));
-      if (!zone) break;
+      const at = dockTargetAt(rect, x, y, (candidate) => zones.includes(candidate));
+      if (!at) continue;
+      const { zone } = at;
       const host = this.terminalHost.getBoundingClientRect();
       const px = (value: number) => ({ pct: 0, px: value });
       this.placeBox(this.dropEl, { left: px(rect.left - host.left), top: px(rect.top - host.top), width: px(rect.width), height: px(rect.height) });
-      const number = this.entryNumber(onto.id);
       this.dropEl.dataset.zone = zone;
       this.dropEl.dataset.legal = zones.join(" ");
-      this.dropLabelEl.textContent = zone === "center"
-        ? `${this.visibleEntries().includes(entry) ? "Swap with" : "In place of"} ${number}`
-        : `${EDGE_WORDS[zone]} ${number}`;
+      this.dropEl.toggleAttribute("data-refused", !at.legal);
+      this.sayDrop(at.legal ? this.outcome(entry, onto, zone) : this.refusal(entry, onto, zone));
       this.dropEl.hidden = false;
-      return { id: onto.id, zone };
+      const next = at.legal ? this.afterDrop(entry, onto, zone) : undefined;
+      return { id: onto.id, zone, ...(next ? { shape: layoutShape(next) } : {}) };
     }
     this.dropEl.hidden = true;
     return undefined;
@@ -2675,13 +2817,16 @@ export class QuickShellDrawer {
 
   private finishPaneDrag(): void {
     const drag = this.paneDrag;
+    const outdated = drag && this.dragOutdated(drag);
     this.endPaneDrag();
     if (!drag?.active) return;
     this.swallowClick();
+    if (outdated) return;
     const entry = this.entries.find((candidate) => candidate.id === drag.id);
     if (entry && drag.gap) this.moveTab(entry, this.entries.find((candidate) => candidate.id === drag.gap?.before));
+    if (entry && drag.parking) this.takeOffScreen(entry);
     const onto = this.visibleEntries().find((candidate) => candidate.id === drag.target?.id);
-    if (entry && onto && drag.target) this.dropShell(entry, onto, drag.target.zone);
+    if (entry && onto && drag.target?.shape !== undefined) this.dropShell(entry, onto, drag.target.zone);
   }
 
   private endPaneDrag(): void {
@@ -2692,8 +2837,11 @@ export class QuickShellDrawer {
     if (drag.scrollFrame !== undefined) this.win.cancelAnimationFrame(drag.scrollFrame);
     this.tabGapEl.hidden = true;
     this.dropEl.hidden = true;
+    this.ghostEl.hidden = true;
+    this.headerEl.removeAttribute("data-park");
     delete this.element.dataset.paneDrag;
     for (const entry of this.entries) {
+      entry.paneHost.removeAttribute("data-drop-ok");
       delete entry.tabItemEl.dataset.dragSource;
       delete entry.paneHost.dataset.dragSource;
     }
@@ -2948,9 +3096,7 @@ export class QuickShellDrawer {
     this.syncDividers(size);
     // The menu's items and the drag were for the arrangement of before.
     if (this.paneMenuFor && this.paneMenuShape !== this.arrangementNow()) this.closePaneMenu(true);
-    const drag = this.paneDrag;
-    const onto = drag?.target?.id;
-    if (drag?.active && (!this.entries.some(({ id }) => id === drag.id) || (onto && !visible.some(({ id }) => id === onto)))) this.cancelPaneDrag();
+    if (this.paneDrag?.active && this.dragOutdated(this.paneDrag)) this.cancelPaneDrag();
   }
 
   /** Shows the arrangement as the drawer has room for it: as it is, turned, or the active shell alone. */
@@ -3841,6 +3987,13 @@ export class QuickShellDrawer {
       this.moveShell(entry, toward);
     });
 
+    // The free part of a pane's bar drags it like the label, and a click makes it the active one.
+    const onBar = (event: Event): boolean => (
+      this.splitShown() && event.target instanceof Element && event.target.matches(PANE_BAR)
+    );
+    paneHost.addEventListener("mousedown", (event) => { if (onBar(event)) event.preventDefault(); });
+    paneHost.addEventListener("pointerdown", (event) => { if (onBar(event)) this.beginPaneDrag(entry, event); });
+    paneHost.addEventListener("click", (event) => { if (onBar(event)) this.activatePane(entry); });
     tabBtnEl.addEventListener("pointerdown", (event) => this.beginPaneDrag(entry, event, true));
     tabBtnEl.addEventListener("click", () => {
       this.closePopovers();

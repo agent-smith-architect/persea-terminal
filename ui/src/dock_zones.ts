@@ -24,6 +24,18 @@ export function dockZoneAt(rect: DockRect, x: number, y: number): DockZone | und
   return nearest.dist >= DOCK_EDGE_BAND ? "center" : nearest.zone;
 }
 
+/** Like legalDockZoneAt, but an edge without room says so. Another edge in reach takes the pane instead, never the center. */
+export function dockTargetAt(rect: DockRect, x: number, y: number, legal: (zone: DockZone) => boolean): Readonly<{ zone: DockZone; legal: boolean }> | undefined {
+  const zone = dockZoneAt(rect, x, y);
+  if (zone === undefined) return undefined;
+  if (zone === "center" || legal(zone)) return { zone, legal: legal(zone) };
+  const across = zone === "left" || zone === "right" ? (y - rect.top) / rect.height : (x - rect.left) / rect.width;
+  const other: DockZone | undefined = zone === "left" || zone === "right"
+    ? (across < DOCK_EDGE_BAND ? "top" : across > 1 - DOCK_EDGE_BAND ? "bottom" : undefined)
+    : (across < DOCK_EDGE_BAND ? "left" : across > 1 - DOCK_EDGE_BAND ? "right" : undefined);
+  return other && legal(other) ? { zone: other, legal: true } : { zone, legal: false };
+}
+
 /** An edge that cannot take the pane gives way to the center. */
 export function legalDockZoneAt(rect: DockRect, x: number, y: number, legal: (zone: DockZone) => boolean): DockZone | undefined {
   const zone = dockZoneAt(rect, x, y);

@@ -3,10 +3,11 @@
 // workspace header around it, and showing two shells never resizes tmux.
 
 const assert = require("node:assert/strict");
+const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
 const { agent, leaf, openPage, openQuickShell, openStandalone, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
 const {
-  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES,
-  arrange, centre, dockTo, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectView, installColours, openDrawer, reading, runCases,
+  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, ENGINE, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES, UI,
+  arrange, centre, dockTo, drop, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectView, installColours, openDrawer, paneOf, reading, runCases,
   scrap, seed, settle, shellName, shellState, slotLabel, slotPane, tab, until, view,
 } = require("./quick_shell_browser_helpers.cjs");
 
@@ -53,10 +54,410 @@ async function chromeMatchesWorkspace(browser, fixture, watched) {
     assert.ok(measured.count >= 10, `every header control is measured (${measured.count})`);
     for (const tool of measured.tools) assert.deepEqual(tool, measured.reference, "a drawer button looks like a workspace button");
     assert.deepEqual([measured.header, measured.gap, measured.clipped], [34, 0, 0], "the header keeps its height, so the terminal keeps its rows");
-    assert.ok(measured.folded.length >= 3 && measured.folded.every((height) => height === 28), `folded pane tools ${measured.folded}`);
+    assert.ok(measured.folded.length >= 3 && measured.folded.every((height) => height === 24), `folded pane tools ${measured.folded}`);
     assert.deepEqual(measured.glyphs, [], "icons are drawn, not typed");
     assert.deepEqual(measured.minimize, { last: true, colour: true, icon: 14 });
     await expectNoResize(origin, "opening");
+  } finally {
+    await context.close();
+  }
+}
+
+// The buttons of a pane's toolbar as painted, by what they do.
+const paneTools = (page, scope) => page.locator(scope).evaluateAll((roots) => roots.filter((root) => root.getClientRects().length > 0).map((root) => {
+  const controls = root.querySelector(".persea-unified-toolbar__controls");
+  const edge = controls.getBoundingClientRect();
+  // The tools of a folded header are in the header instead of the pane.
+  const own = root.closest(".persea-quick-shell__pane, .ws-cell").getBoundingClientRect();
+  const pane = edge.top < own.top ? root.closest(".persea-quick-shell").querySelector(".persea-quick-shell__header").getBoundingClientRect() : own;
+  return Object.fromEntries(["copy", "toolbar-paste", "view-disclosure", "quick-actions", "composer-toggle"].flatMap((name) => {
+    const button = controls.querySelector(`button.persea-unified-${name}`);
+    if (button.getClientRects().length === 0) return [];
+    const [box, css, icon] = [button.getBoundingClientRect(), getComputedStyle(button), button.querySelector("svg")];
+    return [[name, {
+      width: Math.round(box.width * 10) / 10, height: box.height, icon: icon && icon.getBoundingClientRect().width,
+      border: `${css.borderTopWidth} ${css.borderTopStyle} ${css.borderTopColor}`, radius: css.borderRadius, background: css.backgroundColor, color: css.color,
+      font: `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`, padding: `${css.paddingTop} ${css.paddingLeft}`, gap: getComputedStyle(controls).columnGap,
+      cut: box.left < edge.left - 0.6 || box.right > edge.right + 0.6 || button.scrollWidth > button.clientWidth + 1,
+      inPane: box.left >= pane.left && box.right <= pane.right && box.top >= pane.top && box.bottom <= pane.bottom,
+    }]];
+  }));
+}));
+const CELL = ".ws-cell .persea-unified-toolbar";
+const PANES = `${DRAWER} .persea-quick-shell__pane:not([hidden]) .persea-unified-toolbar`;
+const ALL_TOOLS = ["copy", "toolbar-paste", "view-disclosure", "quick-actions", "composer-toggle"];
+const CLEAR = /rgba\(0, 0, 0, 0\)|transparent/;
+
+// A pane's toolbar is the one of a workspace pane, wherever it is shown.
+async function toolbarMatchesWorkspace(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 2);
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: { dock: "bottom" } });
+  try {
+    const same = async (label, names = ALL_TOOLS) => {
+      await page.mouse.move(2, 2);
+      for (const theme of THEMES) {
+        await page.evaluate((name) => {
+          document.body.dataset.wsTheme = document.body.dataset.perseaTheme = name;
+          for (const pane of document.querySelectorAll(".persea-unified-terminal")) pane.dataset.theme = name;
+        }, theme);
+        const [[cell], panes] = [await paneTools(page, CELL), await paneTools(page, PANES)];
+        assert.deepEqual(Object.keys(cell), ALL_TOOLS);
+        assert.ok(panes.length > 0, label);
+        for (const pane of panes) {
+          assert.deepEqual(Object.keys(pane), names, `${label}: the buttons`);
+          for (const name of names) assert.deepEqual(pane[name], cell[name], `${label} in ${theme}: ${name} looks like the one of a workspace pane`);
+        }
+      }
+      return (await paneTools(page, PANES))[0];
+    };
+    // The controls inside the View popover, which the toolbar's sizes leave alone.
+    const popover = async (scope) => {
+      const at = page.locator(scope).first();
+      await at.locator("button.persea-unified-view-disclosure").click();
+      await at.locator(".persea-unified-view-popover").waitFor({ state: "visible" });
+      await page.mouse.move(2, 2);
+      const controls = await at.locator(".persea-unified-view-popover").evaluate((node) => [...node.querySelectorAll("button, label")].filter((part) => part.getClientRects().length > 0).map((part) => {
+        const css = getComputedStyle(part);
+        return { name: part.textContent.replace(/ ?[\d=\u2192].*/, ""), height: part.getBoundingClientRect().height, font: `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`, padding: css.padding, border: `${css.borderTopWidth} ${css.borderTopStyle}`, radius: css.borderRadius, cursor: getComputedStyle(node).cursor };
+      }));
+      await page.keyboard.press("Escape");
+      await at.locator(".persea-unified-view-popover").waitFor({ state: "hidden" });
+      return controls;
+    };
+    const inCell = await popover(CELL);
+    assert.ok(inCell.length >= 8, `the popover has its controls (${inCell.length})`);
+    assert.ok(inCell.every(({ height }) => height === 32), `popover controls ${JSON.stringify(inCell.map(({ height }) => height))}`);
+
+    const wide = await same("wide");
+    assert.deepEqual(await popover(PANES), inCell, "wide: the View popover");
+    assert.deepEqual(Object.values(wide).map(({ height, icon, cut }) => [height, icon, cut]), [[24, null, false], [24, 15, false], [24, null, false], [24, 15, false], [24, 15, false]]);
+    for (const name of ["view-disclosure", "quick-actions", "composer-toggle"]) assert.match(`${wide[name].border} ${wide[name].background}`, new RegExp(`(${CLEAR.source}).*(${CLEAR.source})`), `${name} has no box of its own`);
+    // Between the two, only Select is left out.
+    await page.setViewportSize({ width: 900, height: 900 });
+    await same("folded without Select", ALL_TOOLS.slice(1));
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await dockTo(page, "right");
+    await same("narrow");
+    await page.locator(SPLIT).click();
+    await expectView(page, [1, 2], 2, "split");
+    assert.deepEqual((await paneTools(page, PANES)).length, 2);
+    await same("split");
+    assert.deepEqual(await popover(PANES), inCell, "split: the View popover");
+    await expectNoResize(origin, "the toolbar");
+  } finally {
+    await context.close();
+  }
+}
+
+// No button moves or is cut off: not by a selection, nor by a wide tmux window.
+async function toolbarKeepsItsPlaces(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 2, { columns: 204, rows: 100 });
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: { dock: "bottom", rightPct: 50 } });
+  try {
+    const places = (pane) => pane.locator(".persea-unified-toolbar__controls > button:visible").evaluateAll((nodes) => nodes.map((node) => { const { left, width } = node.getBoundingClientRect(); return [node.getAttribute("class").split(" ")[0], Math.round(left * 10) / 10, Math.round(width * 10) / 10]; }));
+    const state = (pane) => pane.locator(".persea-unified-toolbar-paste").getAttribute("data-paste-state");
+    const select = async (label) => {
+      const pane = await paneOf(page, 1);
+      await until(async () => { const size = await pane.locator("button.persea-unified-view-disclosure").textContent(); return size === "204\u00d7100" || size; }, `${label}: a wide tmux window`);
+      for (const tools of await paneTools(page, PANES)) for (const [name, { cut }] of Object.entries(tools)) assert.equal(cut, false, `${label}: ${name} is whole beside 204\u00d7100`);
+      await pane.locator("button.persea-unified-copy").click();
+      await pane.locator(".persea-unified-select__row").first().waitFor();
+      const before = await places(pane);
+      assert.equal(await state(pane), "paste");
+      await pane.locator(".persea-unified-select__row").evaluateAll((rows) => {
+        const range = document.createRange();
+        range.selectNodeContents(rows.find((row) => row.textContent.trim() !== ""));
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      });
+      await until(async () => await state(pane) === "copy" || await state(pane), `${label}: Paste is Copy now`);
+      assert.deepEqual(await places(pane), before, `${label}: no button moves`);
+      await pane.locator("button.persea-unified-copy").click();
+      await until(async () => await state(pane) === "paste" || await state(pane), `${label}: and Paste again`);
+      assert.deepEqual(await places(pane), before, `${label}: nor back`);
+    };
+    await select("wide");
+    await dockTo(page, "right");
+    await select("narrow");
+    await page.locator(SPLIT).click();
+    await expectView(page, [1, 2], 2, "split");
+    await select("split");
+
+    // The smallest pane has no room for Select. View gives way to one that is on.
+    await page.setViewportSize({ width: 1100, height: 900 });
+    await arrange(page, 1, "Move left");
+    const slot = page.locator(slotPane(0));
+    const { width } = await slot.boundingBox();
+    assert.ok(width >= 260 && width < 340, `a narrow pane (${width})`);
+    const names = async () => Object.keys((await paneTools(page, `${slotPane(0)} .persea-unified-toolbar`))[0]);
+    assert.deepEqual(await names(), ALL_TOOLS.slice(1));
+    await arrange(page, 0, "Move up");
+    await slot.locator("button.persea-unified-copy").click();
+    await slot.locator(".persea-unified-select__row").first().waitFor();
+    await arrange(page, 0, "Move left");
+    assert.deepEqual(await names(), ["copy", "toolbar-paste", "quick-actions", "composer-toggle"]);
+    const last = await slot.locator("button.persea-unified-composer-toggle").boundingBox();
+    const pane = await slot.boundingBox();
+    assert.ok(last.x + last.width <= pane.x + pane.width, "Composer stays in the pane");
+    await expectNoResize(origin, "selecting");
+  } finally {
+    await context.close();
+  }
+}
+
+// Parts of a pane that a press reaches: whole inside of the pane, and on top at
+// the middle and near every corner.
+const outOfReach = (pane, selectors) => pane.evaluate((node, list) => {
+  const outer = node.getBoundingClientRect();
+  return list.flatMap((selector) => {
+    const part = [...node.querySelectorAll(selector)].find((found) => found.getClientRects().length > 0);
+    if (!part) return [`${selector} is not shown`];
+    const { left, top, right, bottom } = part.getBoundingClientRect();
+    if (left < outer.left || right > outer.right || top < outer.top - 0.1 || bottom > outer.bottom + 0.1) return [`${selector} leaves the pane: ${JSON.stringify({ left, top, right, bottom, outer })}`];
+    return [[0.5, 0.5], [0.15, 0.2], [0.85, 0.2], [0.15, 0.8], [0.85, 0.8]].flatMap(([x, y]) => {
+      const hit = document.elementFromPoint(left + (right - left) * x, top + (bottom - top) * y);
+      return hit && (part === hit || part.contains(hit)) ? [] : [`${selector} is covered at ${x}, ${y} by ${hit?.className}`];
+    });
+  });
+}, selectors);
+const EDITOR = ".attachment-page__composer-textarea";
+const INSERT = ".attachment-page__composer-send";
+const WIPE = ".attachment-page__composer-clear";
+const PANEL = ".attachment-page__composer";
+const SPEECH = { enabled: true, mode: "utterance", streaming: false, max_bytes: 8388608, max_duration_seconds: 300, remote: false, media_types: ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"] };
+
+// The Composer of the lowest pane that a drawer offers, with everything in reach.
+async function lowComposer(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 2);
+  const { context, page } = await openPage(browser, { viewport: { width: 1280, height: 680 }, reducedMotion: "reduce" }, watched);
+  try {
+    // The dock as it opens, without a size of the operator's own.
+    await page.addInitScript(([key, value]) => { if (localStorage.getItem(key) === null) localStorage.setItem(key, value); }, [PREFS, JSON.stringify({ dock: "bottom" })]);
+    await openWorkspace(page, origin, 1);
+    await openQuickShell(page, OPENER);
+    for (const n of [2, 1]) {
+      await tab(page, n).click();
+      await expectLive(page, origin, n);
+    }
+    await drop(page, tab(page, 1), 1, "bottom");
+    const pane = await paneOf(page, 1);
+    const { height } = await pane.boundingBox();
+    assert.ok(height >= 119.5 && height < 125, `the lowest pane (${height})`);
+    await pane.locator("button.persea-unified-composer-toggle").click();
+    const editor = pane.locator(EDITOR);
+    await editor.waitFor({ state: "visible" });
+    const typed = async () => (await readState(origin)).attachments.filter((item) => item.session === shellName(1)).flatMap((item) => item.inputs).join("");
+    await editor.fill("one\ntwo\nthree\nfour");
+    await settle(page);
+    assert.deepEqual(await outOfReach(pane, [EDITOR, WIPE, INSERT, ".attachment-page__composer-close"]), []);
+    assert.ok(await editor.evaluate((node) => node.clientHeight / parseFloat(getComputedStyle(node).lineHeight)) >= 2, "two lines of the draft show");
+    assert.ok(await pane.locator(".persea-unified-scroll").evaluate((node) => node.clientHeight) >= 36, "and the terminal keeps some rows");
+    await pane.locator(WIPE).click();
+    assert.equal(await editor.inputValue(), "", "Clear works");
+
+    // A question about line breaks shows above, and its other answer by scrolling.
+    await editor.fill("first\nsecond");
+    await pane.locator(INSERT).click();
+    const status = pane.locator(".attachment-page__composer-status");
+    await until(async () => await status.textContent() === "Line breaks may act as Enter here." || await status.textContent(), "the guard asks");
+    await settle(page);
+    const [outer, message, panel] = [await pane.boundingBox(), await status.boundingBox(), await pane.locator(PANEL).boundingBox()];
+    assert.ok(message.y >= outer.y && message.y + message.height <= panel.y + 1 && message.x >= outer.x && message.x + message.width <= outer.x + outer.width, `the message is in the pane ${JSON.stringify({ outer, message, panel })}`);
+    assert.deepEqual(await outOfReach(pane, [EDITOR, WIPE, INSERT]), [], "while it asks");
+    const join = ".attachment-page__composer-guard-actions button";
+    await pane.locator(join).scrollIntoViewIfNeeded();
+    assert.deepEqual(await outOfReach(pane, [join]), [], "its button can be scrolled to");
+    await pane.locator(PANEL).evaluate((node) => { node.scrollTop = 0; });
+    assert.equal(await typed(), "", "nothing is sent yet");
+    await editor.fill("single line");
+    await pane.locator(INSERT).click();
+    await until(async () => (await typed()).includes("single line") || await typed(), "Insert works");
+
+    // With more room the panel has its rows and its grip again.
+    if (!await editor.isVisible()) await pane.locator("button.persea-unified-composer-toggle").click();
+    await until(async () => await pane.locator(`${PANEL}[data-tight="wide"]`).isVisible(), "one row again");
+    await page.setViewportSize({ width: 1280, height: 1100 });
+    await until(async () => await pane.locator(`${PANEL}[data-tight]`).count() === 0, "rows of its own");
+    assert.equal(await pane.locator(".attachment-page__composer-grip").isVisible(), true);
+    const [upper, lower] = [await editor.boundingBox(), await pane.locator(INSERT).boundingBox()];
+    assert.ok(upper.y + upper.height <= lower.y, "the buttons are below the editor");
+
+    // As low and as narrow as a pane gets.
+    await dockTo(page, "right");
+    await page.setViewportSize({ width: 1100, height: 1100 });
+    await arrange(page, 1, "Move left");
+    await page.setViewportSize({ width: 1100, height: 205 });
+    await expectView(page, [1, 2], 1, "side by side");
+    await until(async () => await pane.locator(`${PANEL}[data-tight="narrowest"]`).count() === 1, "low and narrow");
+    await editor.fill("one\ntwo");
+    await settle(page);
+    assert.deepEqual(await outOfReach(pane, [EDITOR, WIPE, INSERT, "button.persea-unified-composer-toggle"]), [], "low and narrow");
+    // Also in panes a bit wider, and while it asks, which makes Insert longer.
+    for (const [width, tight] of [[1100, "narrowest"], [1200, "narrowest"], [1260, "narrow"], [1360, "narrow"], [1600, "narrow"], [1720, "wide"]]) {
+      await page.setViewportSize({ width, height: 205 });
+      await until(async () => await pane.locator(PANEL).getAttribute("data-tight") === tight || await pane.locator(PANEL).getAttribute("data-tight"), `${width}px: ${tight}`);
+      const close = tight === "narrowest" ? [] : [".attachment-page__composer-close"];
+      for (const content of ["draft", "guard"]) {
+        await editor.fill("first\nsecond");
+        if (content === "guard") await pane.locator(INSERT).click();
+        await settle(page);
+        const label = `${width}px, ${content}`;
+        assert.equal(await pane.locator(PANEL).getAttribute("data-content"), content, label);
+        assert.deepEqual(await outOfReach(pane, [EDITOR, WIPE, INSERT, ...close]), [], label);
+        const room = (await editor.boundingBox()).width;
+        assert.ok(room >= 96, `${label}: the editor has ${room}px`);
+      }
+    }
+    await expectNoResize(origin, "a low Composer");
+  } finally {
+    await context.close();
+  }
+
+  // Dictation gives the panel another structure.
+  const speaking = await startWorkspaceFixture(UI, { tls: ENGINE === "webkit", playwrightScreenshotStyle: true, speechToText: SPEECH });
+  try {
+    await seed(speaking, 2);
+    const second = await openDrawer(browser, watched, speaking.origin, { attach: [2, 1], prefs: { dock: "bottom", bottomPct: 44 }, context: { viewport: { width: 1280, height: 680 }, reducedMotion: "reduce" } });
+    try {
+      await drop(second.page, tab(second.page, 1), 1, "bottom");
+      const pane = await paneOf(second.page, 1);
+      await pane.locator("button.persea-unified-composer-toggle").click();
+      await pane.locator(EDITOR).fill("one\ntwo\nthree");
+      await settle(second.page);
+      assert.equal(await pane.locator(`${PANEL}[data-dictation][data-tight]`).count(), 1);
+      assert.deepEqual(await outOfReach(pane, [EDITOR, WIPE, INSERT, ".dictation-mic"]), [], "with dictation");
+      await pane.locator(WIPE).click();
+      await pane.locator(EDITOR).fill("spoken");
+      await pane.locator(INSERT).click();
+      await until(async () => (await readState(speaking.origin)).attachments.some((item) => item.session === shellName(1) && item.inputs.join("").includes("spoken")), "Insert works with dictation");
+    } finally {
+      await second.context.close();
+    }
+  } finally {
+    await speaking.close();
+  }
+}
+
+// The folded header keeps its tabs, at every width and also while something is
+// selected, when Select joins the tools.
+async function foldedTabs(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 3, { columns: 204, rows: 100 });
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: { dock: "bottom", bottomPct: 30 } });
+  try {
+    const pane = await paneOf(page, 1);
+    const check = async (width, selecting) => {
+      const label = `${width}px${selecting ? ", selecting" : ""}`;
+      await page.setViewportSize({ width, height: 700 });
+      await settle(page);
+      const { strip, active, header, tools } = await page.evaluate(() => {
+        const drawer = document.querySelector(".persea-quick-shell");
+        const of = (selector) => drawer.querySelector(selector).getBoundingClientRect();
+        const item = drawer.querySelector('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab');
+        const { left, top, height } = item.getBoundingClientRect();
+        return {
+          strip: of(".persea-quick-shell__tablist").width, header: of(".persea-quick-shell__header").height,
+          active: item.contains(document.elementFromPoint(left + 14, top + height / 2)),
+          tools: [...drawer.querySelectorAll(".persea-quick-shell__pane:not([hidden]) .persea-unified-toolbar__controls > button")].filter((button) => button.getClientRects().length > 0).map((button) => {
+            const box = button.getBoundingClientRect();
+            return `${button.className.match(/unified-(copy|toolbar-paste|view-disclosure|quick-actions|composer-toggle)/)[1]}${button.contains(document.elementFromPoint(box.left + 3, box.top + box.height / 2)) && button.contains(document.elementFromPoint(box.right - 3, box.top + box.height / 2)) ? "" : " is covered"}`;
+          }),
+        };
+      });
+      assert.ok(strip >= 84 && active, `${label}: the tabs have ${strip}px${active ? "" : ", and the active one is covered"}`);
+      assert.equal(header, 34, `${label}: one row`);
+      const shown = width >= 1000 && selecting ? ALL_TOOLS : width < 560 ? undefined : ALL_TOOLS.filter((name) => name !== (selecting ? "view-disclosure" : "copy"));
+      if (shown) assert.deepEqual(tools, shown, `${label}: the tools`);
+    };
+    const widths = [1280, 1000, 999, 900, 860, 780, 740, 640, 584, 560, 540];
+    for (const width of widths) await check(width, false);
+    // A drawer this low has no Select. It is on from before.
+    await page.setViewportSize({ width: 1280, height: 1200 });
+    await pane.locator("button.persea-unified-copy").click();
+    await pane.locator(".persea-unified-select__row").first().waitFor();
+    for (const width of widths) await check(width, true);
+    await expectNoResize(origin, "folding");
+  } finally {
+    await context.close();
+  }
+}
+
+// A tablet gets targets for fingers in every pane.
+async function tabletTargets(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 2, { columns: 204, rows: 100 });
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: { dock: "bottom" }, context: TABLET });
+  try {
+    const check = async (label, panes, names = () => ALL_TOOLS) => {
+      const all = await paneTools(page, PANES);
+      assert.equal(all.length, panes, label);
+      for (const [index, tools] of all.entries()) {
+        assert.deepEqual(Object.keys(tools), names(index), label);
+        for (const [name, { width, height, cut, inPane }] of Object.entries(tools)) assert.ok(width >= 44 && height >= 44 && !cut && inPane, `${label}: ${name} is ${width} x ${height}${cut ? ", cut off" : ""}${inPane ? "" : ", outside of its pane"}`);
+      }
+      for (const label of await page.locator(`${PANES} > .persea-quick-shell__pane-label:visible`).all()) {
+        const { width, height } = await label.boundingBox();
+        assert.ok(width >= 44 && height >= 44, `the name is ${width} x ${height}`);
+      }
+    };
+    await check("one shell", 1);
+    await page.locator(SPLIT).tap();
+    await expectView(page, [1, 2], 2, "split");
+    await check("split", 2);
+    await page.setViewportSize({ width: 820, height: 1180 });
+    await expectView(page, [1, 2], 2, "upright");
+    await check("split, upright", 2);
+
+    // The divider stops where every target still fits, with a wide tmux window too.
+    await page.setViewportSize(TABLET.viewport);
+    const small = page.locator(slotPane(0));
+    const first = await paneOf(page, 1);
+    await page.locator(DIVIDER).focus();
+    await page.keyboard.press("Home");
+    await settle(page);
+    const { width } = await small.boundingBox();
+    assert.ok(width >= 319.5 && width < 330, `the narrowest pane for fingers (${width})`);
+    const inOrder = await page.locator(PANES).evaluateAll((nodes) => nodes.map((node) => node.closest("[data-slot]").dataset.slot));
+    const narrow = (names) => (index) => (inOrder[index] === "0" ? names : ALL_TOOLS);
+    await check("narrowest", 2, narrow(ALL_TOOLS.slice(1)));
+    await page.locator(DIVIDER).focus();
+    for (const key of ["ArrowRight", "ArrowRight", "ArrowRight"]) {
+      await page.keyboard.press(key);
+      await settle(page);
+      const tools = await paneTools(page, `${slotPane(0)} .persea-unified-toolbar`);
+      for (const [name, { cut, inPane }] of Object.entries(tools[0])) assert.ok(!cut && inPane, `${(await small.boundingBox()).width}px: ${name} is in the pane`);
+    }
+    // Selecting comes from a wider pane, or from a long press.
+    await page.keyboard.press("End");
+    await first.locator("button.persea-unified-copy").tap();
+    await first.locator(".persea-unified-select__row").first().waitFor();
+    await page.locator(DIVIDER).focus();
+    await page.keyboard.press("Home");
+    await settle(page);
+    await check("narrowest, selecting", 2, narrow(["copy", "toolbar-paste", "quick-actions", "composer-toggle"]));
+    await first.locator("button.persea-unified-copy").tap();
+
+    // The lowest pane has room for the Composer.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await dockTo(page, "right");
+    await expectView(page, [1, 2], 2, "one above the other");
+    await page.locator(DIVIDER).focus();
+    await page.keyboard.press("Home");
+    await settle(page);
+    const { height } = await small.boundingBox();
+    assert.ok(height >= 179.5 && height < 190, `the lowest pane for fingers (${height})`);
+    await first.locator("button.persea-unified-composer-toggle").tap();
+    await first.locator(EDITOR).fill("one\ntwo\nthree");
+    await settle(page);
+    assert.deepEqual(await outOfReach(first, [EDITOR, WIPE, INSERT]), [], "the Composer of the lowest pane");
+    for (const part of [EDITOR, WIPE, INSERT]) {
+      const box = await first.locator(part).boundingBox();
+      assert.ok(box.width >= 44 && box.height >= 44, `${part} is ${box.width} x ${box.height}`);
+    }
+    await expectNoResize(origin, "a tablet");
   } finally {
     await context.close();
   }
@@ -452,11 +853,11 @@ async function divider(browser, fixture, watched) {
     for (const [key, name] of [["Home", "min"], ["End", "max"]]) {
       await page.keyboard.press(key);
       assert.equal(await page.locator(DIVIDER).getAttribute("aria-valuenow"), await page.locator(DIVIDER).getAttribute(`aria-value${name}`));
-      assert.ok(Math.min(await height(0), await height(1)) >= 179.5, `${key} leaves both slots usable`);
+      assert.ok(Math.min(await height(0), await height(1)) >= 119.5, `${key} leaves both slots usable`);
     }
     await drag(0, 400);
     await page.mouse.up();
-    assert.ok(await height(1) >= 179.5, "a drag stops at the smallest slot");
+    assert.ok(await height(1) >= 119.5, "a drag stops at the smallest slot");
     // The View popover fits even there.
     await expectPopoverInside(page, 1, "smallest slot");
 
@@ -856,7 +1257,7 @@ async function tooSmall(browser, fixture, watched) {
     await expectView(page, [1, 2], 2, "split");
     const chrome = 900 - (await page.locator(".persea-quick-shell__terminal-host").boundingBox()).height;
     const room = async (height) => { await page.setViewportSize({ width: 1280, height: Math.round(chrome + height) }); await settle(page); };
-    const need = 2 * 180 + 8;
+    const need = 2 * 120 + 8;
     const axis = () => page.locator(DRAWER).getAttribute("data-split");
     // Wide enough for the pair side by side: a drawer that gets too low turns it.
     await room(need + 6);
@@ -871,23 +1272,23 @@ async function tooSmall(browser, fixture, watched) {
     assert.equal(await axis(), "column", "enough again");
     // Too low and too narrow: the active shell alone.
     const width = async (px) => { const { height } = page.viewportSize(); await page.setViewportSize({ width: px, height }); await settle(page); };
-    await width(1000);
+    await width(840);
     await expectView(page, [1, 2], 2, "narrow, but high enough");
-    await page.setViewportSize({ width: 1000, height: Math.round(chrome + need - 6) });
+    await page.setViewportSize({ width: 840, height: Math.round(chrome + need - 6) });
     await expectView(page, [2], 2, "no room for two: the active shell stays");
     assert.equal(await page.locator(SPLIT).isDisabled(), true);
     assert.equal(await page.locator(SPLIT).getAttribute("title"), "Not enough room for two quick shells \u2014 make the drawer taller");
     assert.equal(await page.locator(DIVIDER).count(), 0);
-    await page.setViewportSize({ width: 1000, height: Math.round(chrome + need + 10) });
+    await page.setViewportSize({ width: 840, height: Math.round(chrome + need + 10) });
     await settle(page);
     await expectView(page, [2], 2, "a few pixels more do not bring it back");
-    await page.setViewportSize({ width: 1000, height: Math.round(chrome + need + 30) });
+    await page.setViewportSize({ width: 840, height: Math.round(chrome + need + 30) });
     await expectView(page, [1, 2], 2, "enough again");
-    await page.setViewportSize({ width: 600, height: 700 });
+    await page.setViewportSize({ width: 500, height: 700 });
     await dockTo(page, "bottom");
     await expectView(page, [1, 2], 2, "too narrow for side by side: stacked");
     assert.equal(await axis(), "column");
-    await page.setViewportSize({ width: 600, height: 560 });
+    await page.setViewportSize({ width: 500, height: 460 });
     await expectView(page, [2], 2, "neither");
     assert.equal(await page.locator(SPLIT).getAttribute("title"), "Not enough room for two quick shells \u2014 make the drawer wider");
     await page.setViewportSize(DESKTOP.viewport);
@@ -960,7 +1361,7 @@ async function pausedPartner(browser, fixture, watched) {
       if (alone === "unsplit") await single.locator(SPLIT).click();
       await single.locator(MINIMIZE).click();
       await single.locator(DRAWER).waitFor({ state: "hidden" });
-      if (alone === "too low") await single.setViewportSize({ width: 1000, height: 400 });
+      if (alone === "too low") await single.setViewportSize({ width: 840, height: 280 });
       await single.locator(OPENER).click();
       await paused("open again");
       await single.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
@@ -1090,6 +1491,11 @@ runCases("quick-shell split", {
   "short drawer": shortDrawer,
   "too small": tooSmall,
   "chrome matches the workspace": chromeMatchesWorkspace,
+  "toolbar matches the workspace": toolbarMatchesWorkspace,
+  "toolbar keeps its places": toolbarKeepsItsPlaces,
+  "tablet targets": tabletTargets,
+  "low composer": lowComposer,
+  "folded tabs": foldedTabs,
   "dawn without a pane": dawnWithoutPane,
   "phone": phone,
 }).catch((error) => {
