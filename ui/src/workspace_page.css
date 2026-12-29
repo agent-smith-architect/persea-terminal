@@ -1132,6 +1132,8 @@ body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
     border-color: Highlight;
   }
 }
+.ws-workspace-header button.ws-workspace-quick-shell[data-qs-agent-preview="true"],
+.ws-workspace-header button.ws-workspace-switcher__trigger[data-ws-agent-preview="true"],
 .ws-workspace-header a.ws-workspace-tab[data-ws-agent-preview="true"] {
   outline: 2px solid var(--ws-fg);
   outline-offset: -2px;

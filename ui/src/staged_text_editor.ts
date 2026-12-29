@@ -1,6 +1,8 @@
+import type { AgentRefInsertResult } from "./agent_row";
 import { boundedTransfer } from "./bounded_fetch";
 import { sha256HexBytes } from "./file_review_host";
 import { readStagedText, saveStagedText, StagedTextSaveError, type ImageStagingFetch, type StagedTextSaveFailure } from "./image_staging_client";
+import { insertDocumentId, insertReferenceAtCaret } from "./insert_editors";
 import { publishStagedFileChanged, publishStagedFileMissing } from "./staged_files";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 
@@ -68,6 +70,8 @@ export type StagedTextEditorOptions = Readonly<{
   focusHost(): void;
   /** Editing is over: show the preview again. */
   onFinish(): void;
+  /** `insertTarget` gives another answer than before. */
+  onInsertTargetChange?(): void;
   /** The file has new text and the operator stays on it. */
   reload(file: StagedTextFile): void;
 }>;
@@ -126,6 +130,7 @@ export class StagedTextEditor {
   private readonly status: HTMLSpanElement;
   private session?: EditSession;
   private promptKind?: Prompt;
+  private takesInsert = false;
 
   constructor(private readonly options: StagedTextEditorOptions) {
     const doc = options.win.document;
@@ -195,6 +200,19 @@ export class StagedTextEditor {
 
   focus(): void {
     this.textarea.focus({ preventScroll: true });
+  }
+
+  /** The edit that takes an agent reference. None during a save or behind a question. */
+  insertTarget(): Readonly<{ realm: string; path: string; id: number }> | undefined {
+    const session = this.session;
+    if (!session || session.save || this.promptKind) return undefined;
+    return { realm: session.file.realm, path: session.file.path, id: insertDocumentId(session) };
+  }
+
+  insertReference(text: string, beforeFocus?: () => void): AgentRefInsertResult {
+    const file = this.insertTarget() && this.session?.file;
+    if (!file) return "target_changed";
+    return insertReferenceAtCaret(this.textarea, text, (next) => encodeEditableText(next, file.content).byteLength <= file.maxBytes, beforeFocus);
   }
 
   /**
@@ -341,6 +359,14 @@ export class StagedTextEditor {
     // would keep the page out of the back/forward cache.
     if (saving || dirty) this.options.win.addEventListener("beforeunload", this.onBeforeUnload);
     else this.options.win.removeEventListener("beforeunload", this.onBeforeUnload);
+    this.reportInsertTarget();
+  }
+
+  private reportInsertTarget(): void {
+    const takes = this.insertTarget() !== undefined;
+    if (takes === this.takesInsert) return;
+    this.takesInsert = takes;
+    this.options.onInsertTargetChange?.();
   }
 
   // A paste far over the limit could never be saved and would freeze the tab
@@ -394,12 +420,14 @@ export class StagedTextEditor {
     // Asked for from the terminal, the question must not pull the keyboard
     // away from it.
     if (buttons.length > 0 && this.options.hostHasFocus()) buttons[0]!.focus({ preventScroll: true });
+    this.reportInsertTarget();
   }
 
   private hidePrompt(): void {
     this.promptKind = undefined;
     this.prompt.hidden = true;
     this.actions.removeAttribute("data-asking");
+    this.reportInsertTarget();
   }
 
   private copyText(): void {

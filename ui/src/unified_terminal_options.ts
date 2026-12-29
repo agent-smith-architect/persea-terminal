@@ -1,5 +1,6 @@
 // Public terminal page options, viewport integration, and insertion results.
 import type { AgentInsertTarget, AgentRefInsertResult } from "./agent_row";
+import type { InsertEditors } from "./insert_editors";
 import type { AttachmentPagePort } from "./attachment_port";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { SnippetServicePort } from "./snippet_client";
@@ -55,6 +56,8 @@ export type UnifiedQuickShellUIState = Readonly<{
   listedShell?: (draftScope: string) => Readonly<{ workspaceScope?: string }> | undefined;
   detachedTtlSeconds?: number;
   insert?: QuickShellInsertPort;
+  /** Marks a quick shell in the drawer. True when only the button of a closed drawer can show it. */
+  preview?: (draftScope: string | undefined) => boolean;
 }>;
 
 export type UnifiedTerminalPageOptions = Readonly<{
@@ -222,6 +225,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Optional toggle for opening the document host's Notes drawer on the active
   // realm (used by the Single Terminal toolbar button and mobile sheet).
   onOpenNotes?(realm: string): void;
+  /** The editors beside this terminal. While the operator works in one, an agent reference goes there. */
+  insertEditors?: InsertEditors;
   // Optional toggle for opening or resuming the document host's ephemeral Quick
   // Shell drawer on standalone /terminal. Never passed to workspace cells or
   // Quick Shell's own inner terminal, preventing nested Quick Shells. With a

@@ -35,6 +35,7 @@ import {
   type NoteDocument,
   type NoteSummary,
 } from "./notes_api";
+import { insertDocumentId, insertReferenceAtCaret, type InsertEditor, type InsertEditors } from "./insert_editors";
 import { convertClipboardToMarkdown, insertTextIntoTextarea, isSingleImageHtml, stripAnsiEscapes } from "./notes_paste";
 
 const DRAWER_PREFS_KEY = "persea-notes-drawer-prefs-v1";
@@ -134,6 +135,8 @@ export type NotesDrawerOptions = Readonly<{
   onSideChange?: (side: DrawerSide, explicitByUser: boolean) => void;
   onToast?: (message: string) => void;
   composerBridge?: ReviewComposerBridge;
+  /** Hears that the operator went into the note editor, so that an agent reference goes there. */
+  insertEditors?: InsertEditors;
   initialScope?: string;
   /** Optional hook run after Markdown preview DOM is rendered (used by Mermaid preview). */
   onPreviewRendered?: (container: HTMLElement) => void;
@@ -243,6 +246,7 @@ export class NotesDrawer {
   private readonly overflowPopover: HTMLDivElement;
 
   private readonly editorEl: HTMLTextAreaElement;
+  private readonly insertEditor: InsertEditor;
   private readonly previewEl: HTMLDivElement;
   private readonly emptyEl: HTMLDivElement;
   private readonly pathEl: HTMLElement;
@@ -350,6 +354,7 @@ export class NotesDrawer {
           this.closePopovers();
           this.cancelRename();
           this.clearPreviewEnhancements();
+          options.insertEditors?.release(this.insertEditor);
           void this.flushActiveSave();
         } else if (this.mode === "preview") {
           this.renderPreviewIfVisible();
@@ -625,6 +630,22 @@ export class NotesDrawer {
     editor.addEventListener("keydown", (event) => this.handleEditorKeyDown(event));
     editor.addEventListener("paste", (event) => this.handleEditorPaste(event));
     this.editorEl = editor;
+    this.insertEditor = Object.freeze({
+      isOpen: () => this.drawer.isOpen && !editor.hidden && Boolean(this.activeTab()),
+      target: () => {
+        const tab = this.activeTab();
+        if (!tab || tab.locked || editor.readOnly || editor.disabled) return undefined;
+        return Object.freeze({ realm: tab.realm, scope: `notes\0${tab.realm}\0${insertDocumentId(tab)}`, place: "the note" });
+      },
+      insert: (text: string, beforeFocus?: () => void) => {
+        const outcome = insertReferenceAtCaret(editor, text, (next) => utf8ByteLength(next) <= NOTE_MAX_BYTES, beforeFocus);
+        if (outcome === true) this.handleEditorInput();
+        return outcome;
+      },
+    });
+    const engage = (): void => { options.insertEditors?.engage(this.insertEditor); };
+    editor.addEventListener("focus", engage);
+    editor.addEventListener("pointerdown", engage);
 
     const preview = this.doc.createElement("div");
     preview.className = "persea-notes__preview persea-md";
@@ -2186,7 +2207,11 @@ export class NotesDrawer {
 
   private syncEditorReadOnly(): void {
     const tab = this.activeTab();
-    this.editorEl.readOnly = Boolean(tab?.locked);
+    const locked = Boolean(tab?.locked);
+    if (this.editorEl.readOnly !== locked) {
+      this.editorEl.readOnly = locked;
+      this.options.insertEditors?.notifyChanged();
+    }
     this.dictation?.syncAvailability();
   }
 
@@ -5192,6 +5217,11 @@ export class NotesDrawer {
   }
 
   private renderActiveTab(): void {
+    this.renderNoteSurface();
+    if (this.editorEl.hidden) this.options.insertEditors?.release(this.insertEditor);
+  }
+
+  private renderNoteSurface(): void {
     const tab = this.activeTab();
     const showLibrary = !this.hydrating && (this.viewMode === "library" || !tab);
     if (this.dictation) {

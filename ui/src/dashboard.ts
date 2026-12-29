@@ -8174,11 +8174,12 @@ export class Dashboard {
     return (this.host.kind === "overlay" ? this.host.insertDisabledTitle?.() : undefined) ?? "Select an active Control pane";
   }
 
-  /** Every Insert button is on while there is a Composer to take the text, and says why it is off. */
+  /** Every Insert button is on while there is a place for the text, and says which one, or why it is off. */
   private syncInsertButton(btn: HTMLButtonElement): void {
     btn.dataset.readyTitle ??= btn.title;
-    const ready = this.host.kind === "overlay" && this.host.getInsertTarget?.() !== undefined;
-    btn.title = ready ? btn.dataset.readyTitle : this.insertDisabledMessage();
+    const target = this.host.kind === "overlay" ? this.host.getInsertTarget?.() : undefined;
+    const ready = target !== undefined;
+    btn.title = !ready ? this.insertDisabledMessage() : target.place ? `Insert reference into ${target.place}` : btn.dataset.readyTitle;
     if (ready && btn.dataset.busy !== "true") btn.removeAttribute("aria-disabled");
     else btn.setAttribute("aria-disabled", "true");
   }

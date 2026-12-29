@@ -556,6 +556,11 @@ button[data-copy-state="failed"] {
   border-color: var(--persea-accent, #8fc7ff);
   background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
 }
+/* The agent that the Agents menu points at runs in a shell of the closed drawer. */
+.persea-unified-toolbar button.persea-unified-quick-shell[data-qs-agent-preview="true"] {
+  outline: 2px solid var(--persea-chrome-fg, #e6edf3);
+  outline-offset: -2px;
+}
 .persea-unified-quick-shell__dot {
   width: 6px;
   height: 6px;

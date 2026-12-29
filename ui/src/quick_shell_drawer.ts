@@ -765,6 +765,9 @@ export class QuickShellDrawer {
   private readonly tabOrders: QuickShellTabOrders;
   private nextDomSeq = 1;
   private pendingScrapId?: string;
+  /** The shell marked for the Agents menu, and where the tab strip was before. */
+  private previewId?: string;
+  private previewScrollLeft?: number;
   private pendingScrapOther?: EphemeralShellSummary;
   private pendingScrapForce = false;
   private pendingScrapCommand?: string;
@@ -1625,6 +1628,44 @@ export class QuickShellDrawer {
   listedShell(draftScope: string): EphemeralShellSummary | undefined {
     return this.lastServerResult?.shells.find((shell) => shell.draftScope === draftScope);
   }
+  /**
+   * Marks the shell whose agent the operator points at in the Agents menu: its
+   * tab, and its pane while that is on screen. True when the shell is here but
+   * the drawer is not on screen, so that only the host can show where it is.
+   */
+  setPreviewTarget(draftScope?: string): boolean {
+    if (this.disposed) return false;
+    if (this.previewId !== draftScope) {
+      this.previewId = draftScope;
+      this.syncPreviewMarks();
+      this.scrollToPreviewedTab();
+    }
+    return !this.openState && draftScope !== undefined && this.hasLocalEntry(draftScope);
+  }
+
+  private syncPreviewMarks(): void {
+    const visible = this.visibleEntries();
+    for (const entry of this.entries) {
+      const marked = this.openState && entry.id === this.previewId;
+      if (marked) entry.tabItemEl.dataset.qsAgentPreview = "true";
+      else delete entry.tabItemEl.dataset.qsAgentPreview;
+      if (marked && visible.includes(entry)) entry.paneHost.dataset.qsAgentPreview = "true";
+      else delete entry.paneHost.dataset.qsAgentPreview;
+    }
+  }
+
+  /** Brings a tab beyond the edge of the strip into view. The strip goes back afterwards. */
+  private scrollToPreviewedTab(): void {
+    const tab = this.openState ? this.entries.find((entry) => entry.id === this.previewId)?.tabItemEl : undefined;
+    if (tab) {
+      this.previewScrollLeft ??= this.tablistEl.scrollLeft;
+      tab.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    } else if (this.previewScrollLeft !== undefined) {
+      this.tablistEl.scrollLeft = this.previewScrollLeft;
+      this.previewScrollLeft = undefined;
+    }
+  }
+
   /** Asks the server for a fresh list started after this lookup began. */
   async findShell(draftScope: string): Promise<EphemeralShellSummary | undefined> {
     await this.refreshDiscoveryFresh();
@@ -3092,6 +3133,7 @@ export class QuickShellDrawer {
         entry.paneHost.style.removeProperty("--qs-pane-h");
       }
     }
+    this.syncPreviewMarks();
     if (this.seamDrag && (!this.tree || !tree || this.seamDrag.shape !== layoutShape(this.tree))) this.endSeamDrag();
     this.syncDividers(size);
     // The menu's items and the drag were for the arrangement of before.
@@ -3384,6 +3426,7 @@ export class QuickShellDrawer {
   setWorkspaceScope(nextScope: string | undefined): void {
     if (this.disposed || this.workspaceScope === nextScope) return;
     const prevScope = this.workspaceScope;
+    this.setPreviewTarget(undefined);
 
     // Cancel any pending connect or create started in the departing scope.
     this.attachAbort?.abort();
@@ -5929,6 +5972,8 @@ export class QuickShellDrawer {
       }
     }
 
+    this.syncPreviewMarks();
+
     // The tabs under a drag can have changed.
     const drag = this.paneDrag;
     const dragged = drag?.active && drag.sorting ? this.entries.find((entry) => entry.id === drag.id) : undefined;
@@ -6314,6 +6359,7 @@ export class QuickShellDrawer {
     this.applyViewportInsets();
     this.openState = true;
     this.element.dataset.open = "true";
+    this.syncPreviewMarks();
     if (this.nativePopover) {
       try {
         if (!this.element.matches(":popover-open")) {
@@ -6339,6 +6385,7 @@ export class QuickShellDrawer {
   private hideSurface(): void {
     const wasOpen = this.openState;
     this.openState = false;
+    this.syncPreviewMarks();
     this.syncSurfaceResizeObserver(false);
     this.pendingInitialFocus = false;
     this.endPaneDrag();

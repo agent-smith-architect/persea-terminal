@@ -586,6 +586,7 @@ const cell = (page, name) => page.locator(`.ws-cell[data-ws-session="${name}"]`)
 async function seedInsert(fixture) {
   const id = await seed(fixture);
   await postControl(fixture.origin, { ephemeralScopes: { [BETA]: `ws:${id.Alpha}` } });
+  return id;
 }
 
 // Answers the requests for a reference. `hold` keeps the next answer back until
@@ -756,9 +757,9 @@ async function insertInWorkspace(browser, fixture, watched) {
   }
 }
 
-// The handles of a connection that a case dropped are refused, as they should be.
-function expectRefusedHandles(watched) {
-  assert.deepEqual(watched.splice(0).filter((line) => line !== "410 /api/attachment-handles" && !/status of 410/.test(line)), []);
+// Only what a case had refused on purpose, such as the handles of a connection that it dropped.
+function expectRefused(watched, status, ...paths) {
+  assert.deepEqual(watched.splice(0).filter((line) => !paths.some((path) => line === `${status} ${path}`) && !line.includes(`status of ${status}`)), []);
 }
 
 // A quick shell that takes no text gives no target. The pane behind it is none either.
@@ -819,7 +820,7 @@ async function insertWithoutTarget(browser, fixture, watched) {
     await context.close();
     // Drain 410 handle refusals after close so a sibling tab's late reconnect
     // after dropEphemeralSocket does not land after the check.
-    expectRefusedHandles(watched);
+    expectRefused(watched, 410, "/api/attachment-handles");
   }
 }
 
@@ -1058,7 +1059,7 @@ async function insertAvailability(browser, fixture, watched) {
     await release();
     await page.waitForFunction(() => !document.querySelector('.agent-card [data-ref-action="insert"]').hasAttribute("aria-disabled"));
     assert.deepEqual([await state(details), await state(agentCard(page))], [session0, [null, "Insert reference into active Composer"]], "live again");
-    expectRefusedHandles(watched);
+    expectRefused(watched, 410, "/api/attachment-handles");
   } finally {
     await workspace.context.close();
   }
@@ -1145,6 +1146,647 @@ async function insertInTerminal(browser, fixture, watched) {
   }
 }
 
+// --- Insert also goes to a note or a file that is being edited beside the terminals.
+
+const VIEWS = {
+  workspace: { open: openWorkspace, button: (name) => `button.ws-workspace-${name}`, pane: (page) => cell(page, "s1"), composer: "s1" },
+  terminal: { open: openStandalone, button: (name) => `button.persea-unified-${name}`, pane: (page) => page.locator("#app"), composer: "terminal" },
+};
+const EDITOR_BUSY = "Finish saving or answer the question in the editor to insert";
+const NOTE = ".persea-notes__editor";
+const STAGED = ".persea-fb__edit-text";
+const FILE = "/srv/repo/guide.txt";
+const FILE_TEXT = "first line\nsecond line\n";
+const FILE_STAT = { root_label: "repo", root_path: "/srv/repo", mod_time: "2026-01-01T00:00:00Z" };
+const FILES = { local: {
+  roots: [{ label: "repo", path: "/srv/repo" }],
+  entries: {
+    "/srv/repo": {
+      stat: { ...FILE_STAT, path: "/srv/repo", rel_path: ".", name: "repo", kind: "dir", size: 0 },
+      list: { ...FILE_STAT, path: "/srv/repo", truncated: false, entries: [{ name: "guide.txt", path: FILE, kind: "file", size: FILE_TEXT.length, mod_time: FILE_STAT.mod_time }] },
+    },
+    [FILE]: { stat: { ...FILE_STAT, path: FILE, rel_path: "guide.txt", name: "guide.txt", kind: "file", size: FILE_TEXT.length, sniffed_mime: "text/plain; charset=utf-8", is_binary: false }, content: FILE_TEXT },
+  },
+} };
+
+async function openView(browser, fixture, watched, view, control) {
+  const id = await seedInsert(fixture);
+  await postControl(fixture.origin, typeof control === "function" ? control(id) : control);
+  const { context, page } = await openPage(browser, { viewport: { width: 1500, height: 900 } }, watched);
+  const refs = await answerRefs(page);
+  await view.open(page, fixture.origin);
+  return { context, page, refs };
+}
+const select = (area, from, to = from) => area.evaluate((node, [start, end]) => { node.focus(); node.setSelectionRange(start, end); }, [from, to]);
+// Clicks a terminal where no drawer covers it.
+async function clickTerminal(screen) {
+  const position = await screen.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    for (let x = 30; x < box.width; x += 60) if (node.contains(document.elementFromPoint(box.left + x, box.top + 30))) return { x, y: 30 };
+    return undefined;
+  });
+  await screen.click({ position });
+}
+// Presses a button of a drawer that the open menu can cover, and leaves the menu open.
+const press = (button) => button.evaluate((node) => node.click());
+const clickPane = (view, page) => clickTerminal(view.pane(page).locator(".xterm-screen").first());
+
+// The reference is in that editor only, which has the focus again with the cursor after it.
+async function expectInEditor(page, selector, text, label) {
+  await page.waitForFunction(([target, ref]) => document.querySelector(target)?.value.includes(ref), [selector, REF]).catch(() => {});
+  await page.locator(".persea-agents-menu").waitFor({ state: "hidden" });
+  assert.deepEqual(await page.locator(selector).evaluate((node, ref) => ({
+    text: node.value, focus: document.activeElement === node, cursor: node.value.slice(0, node.selectionStart).endsWith(ref) && node.selectionStart === node.selectionEnd,
+  }), REF), { text, focus: true, cursor: true }, label);
+  assert.deepEqual(await drafts(page), {}, `${label}: no Composer gets it`);
+}
+async function expectInComposer(view, page, label) {
+  await insertFromMenu(page, view.button("agents"));
+  await expectInserted(page, view.composer, REF, label);
+  await clearDrafts(page);
+}
+// Lines that have room for the reference by their length in characters, but not in bytes.
+const fillBytes = (area, lines, rest) => area.evaluate((node, [count, more]) => {
+  node.value = `${"\u00e9".repeat(63)}\n`.repeat(count) + "x".repeat(more);
+  node.focus();
+  node.setSelectionRange(0, 0);
+}, [lines, rest]);
+async function expectTooLong(page, agents, area, label) {
+  const before = await area.inputValue();
+  await insertFromMenu(page, agents);
+  await page.locator(".persea-agents-menu").getByText("Not inserted: too long for this editor").first().waitFor({ state: "attached" });
+  assert.equal(await area.inputValue() === before, true, `${label}: the text stays as it is`);
+  await page.keyboard.press("Escape");
+}
+async function expectBusy(page, agents, label) {
+  await openAgentsMenu(page, agents);
+  await row(page, "Agent 1").hover();
+  assert.deepEqual(await state(insertButton(page)), ["true", EDITOR_BUSY], label);
+}
+// The open menu shows at once where Insert goes now, before its next refresh.
+async function expectMenuTurns(page, place, label) {
+  await page.waitForFunction((want) => {
+    const button = document.querySelector('.persea-agents-menu .persea-agent-row [data-ref-action="insert"]');
+    return !button.hasAttribute("aria-disabled") && button.title.includes(`into ${want} `);
+  }, place, { timeout: 1500 }).catch(() => assert.fail(`${label}: Insert goes into ${place}`));
+  assert.equal(await page.locator(".persea-agents-menu").isVisible(), true, `${label}: the menu is still open`);
+  await page.keyboard.press("Escape");
+}
+// Holds the next such request, and then answers it with `status`, or lets it through without one.
+async function holdNext(page, method, path, status) {
+  let open; let sent;
+  const gate = new Promise((done) => { open = done; });
+  const asked = new Promise((done) => { sent = done; });
+  const match = (url) => url.pathname === path;
+  const answer = async (route) => {
+    if (route.request().method() !== method) { await route.fallback(); return; }
+    sent();
+    await gate;
+    await page.unroute(match, answer);
+    await (status ? route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code: "io", error: "refused" }) }) : route.continue());
+  };
+  await page.route(match, answer);
+  return { asked, release: open };
+}
+
+const insertInNote = (view) => async (browser, fixture, watched) => {
+  const { context, page, refs } = await openView(browser, fixture, watched, view, {
+    clearNotes: true, noteRealms: ["local"], seedNote: { realm: "local", name: "plan.md", title: "Plan", content: "before  after" },
+  });
+  const agents = view.button("agents");
+  const note = page.locator(NOTE);
+  const preview = page.locator(".persea-notes__preview-toggle");
+  const saved = (text) => page.waitForFunction(async (want) => (await (await fetch("/api/notes/doc?realm=local&name=plan.md")).json()).content === want, text);
+  try {
+    // An open note that the operator only looks at does not take the reference.
+    await clickPane(view, page);
+    await page.locator(view.button("notes")).click();
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).waitFor();
+    await expectInComposer(view, page, "a list of notes");
+
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).click();
+    await note.click();
+    await select(note, 7);
+    await openAgentsMenu(page, agents);
+    await row(page, "Agent 1").hover();
+    assert.deepEqual(await state(insertButton(page)), [null, "Insert reference to Agent 1 into the note (Shift+Enter)"]);
+    await insertButton(page).click();
+    await expectInEditor(page, NOTE, `before ${REF} after`, "at the cursor");
+    await saved(`before ${REF} after`);
+    await page.keyboard.press("ControlOrMeta+z");
+    assert.equal(await note.inputValue(), "before  after", "one Undo takes it back");
+    await select(note, 0, 6);
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, NOTE, `${REF}  after`, "over the selection");
+
+    await preview.click();
+    await page.locator(".persea-notes__preview").click();
+    await expectInComposer(view, page, "the note as a preview");
+    await preview.click();
+    await note.click();
+
+    // The operator leaves the note while the reference is on its way.
+    for (const [label, leave] of [
+      ["a preview", () => press(preview)],
+      ["the terminal", () => clickPane(view, page)],
+      ["another note", () => press(page.locator(".persea-notes__new"))],
+      ["closed", () => press(page.locator(".persea-notes__close"))],
+    ]) {
+      if (!await note.isVisible()) await preview.click();
+      await note.fill("mine");
+      const held = refs.hold();
+      await insertFromMenu(page, agents);
+      await held.sent;
+      await leave();
+      await held.release();
+      assert.equal(await note.inputValue(), label === "another note" ? "" : "mine", `${label}: the reference goes nowhere`);
+      assert.deepEqual(await drafts(page), {}, `${label}: nor to a Composer`);
+      if (await page.locator(".persea-agents-menu").isVisible()) await page.keyboard.press("Escape");
+    }
+    await saved("mine");
+    await expectInComposer(view, page, "after the notes closed");
+
+    // A new note gets its name with the first save, and stays the same note.
+    await page.locator(view.button("notes")).click();
+    await page.locator(".persea-notes__new").click();
+    await note.fill("fresh ");
+    const held = refs.hold();
+    await insertFromMenu(page, agents);
+    await held.sent;
+    await page.locator(".persea-notes__status", { hasText: "Saved" }).waitFor();
+    await held.release();
+    await expectInEditor(page, NOTE, `fresh ${REF}`, "saved on the way");
+
+    // A note holds 1 MiB. This text and the reference are twelve bytes more.
+    await fillBytes(note, 8256, 20);
+    await expectTooLong(page, agents, note, "a full note");
+  } finally {
+    await context.close();
+  }
+};
+
+const insertInFile = (view) => async (browser, fixture, watched) => {
+  const { context, page, refs } = await openView(browser, fixture, watched, view, {
+    imageStaging: true, fileBrowserRealms: ["local"], reviewRealms: ["local"], clearReviews: true, fileBrowserData: FILES, stagedSaveHoldMs: 0,
+  });
+  const agents = view.button("agents");
+  const drawer = page.locator(".persea-file-drawer");
+  const comment = ".persea-fb__inline-comment-input";
+  const reply = ".persea-fb__inline-thread .persea-fb__reply-input";
+  try {
+    await clickPane(view, page);
+    await page.locator(view.button("files")).click();
+    await drawer.getByText("guide.txt").first().click();
+    await drawer.locator(".persea-fb__code", { hasText: "second line" }).click();
+    await expectInComposer(view, page, "a file that is only read");
+
+    // A comment on a word, and the reply to it.
+    await drawer.locator('.persea-fb__line[data-line="2"] .persea-fb__code-text').dblclick({ position: { x: 15, y: 8 } });
+    await drawer.locator('.persea-fb__note-add-btn[data-selection="ready"]').click();
+    await drawer.locator(comment).fill("see  first");
+    await select(drawer.locator(comment), 4);
+    await openAgentsMenu(page, agents);
+    await row(page, "Agent 1").hover();
+    assert.deepEqual(await state(insertButton(page)), [null, "Insert reference to Agent 1 into the file review (Shift+Enter)"]);
+    await insertButton(page).click();
+    await expectInEditor(page, comment, `see ${REF} first`, "a comment");
+    // A comment holds 8,000 characters. The reference goes in whole or not at all.
+    await drawer.locator(comment).fill("x".repeat(7990));
+    await expectTooLong(page, agents, drawer.locator(comment), "a full comment");
+    await drawer.locator(comment).fill(`see ${REF} first`);
+    await drawer.locator(".persea-fb__inline-save").click();
+    await expectInComposer(view, page, "the comment is saved");
+    await drawer.locator(".persea-fb__inline-marker").first().click();
+    await drawer.locator(".persea-fb__inline-thread", { hasText: REF }).waitFor();
+    await drawer.locator(reply).fill("as  says");
+    await select(drawer.locator(reply), 3);
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, reply, `as ${REF} says`, "a reply");
+    await drawer.locator(".persea-fb__inline-thread button", { hasText: "Reply" }).click();
+    await drawer.locator(".persea-fb__inline-thread .persea-fb__reply-body", { hasText: `as ${REF} says` }).waitFor();
+    await expectInComposer(view, page, "the reply is sent");
+    await drawer.locator(".persea-fb__note-add-btn").click();
+    await drawer.locator(comment).click();
+    let held = refs.hold();
+    await insertFromMenu(page, agents);
+    await held.sent;
+    await drawer.locator(".persea-fb__inline-cancel").evaluate((node) => node.click());
+    await held.release();
+    assert.deepEqual([await drawer.getByText(REF).count() > 2, await drafts(page)], [false, {}], "a comment given up: the reference goes nowhere");
+    if (await page.locator(".persea-agents-menu").isVisible()) await page.keyboard.press("Escape");
+
+    // A file attached to the Composer can be edited.
+    const pane = view.pane(page);
+    await write(pane, "", 0);
+    await pane.locator('.attachment-page__composer input[type="file"]').first().setInputFiles({ name: "log.txt", mimeType: "text/plain", buffer: Buffer.from("one\ntwo\n") });
+    const chip = pane.locator('.attachment-page__composer-chip[data-status="staged"]');
+    await chip.waitFor();
+    await chip.locator(".attachment-page__composer-chip-open").click();
+    await drawer.locator(".persea-fb__code", { hasText: "two" }).click();
+    await expectInComposer(view, page, "an attached file that is only read");
+    const editStaged = async () => {
+      await drawer.locator(".persea-fb__edit-btn").click();
+      await drawer.locator(STAGED).click();
+      await select(drawer.locator(STAGED), 4, 7);
+    };
+    const save = drawer.locator(".persea-fb__edit-save");
+    await editStaged();
+    assert.equal(await save.isEnabled(), false, "nothing to save yet");
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, STAGED, `one\n${REF}\n`, "an attached file");
+    assert.equal(await save.isEnabled(), true, "Save is on");
+    await drawer.locator(".persea-fb__edit-status", { hasText: "Unsaved changes" }).waitFor();
+
+    // While it saves the text cannot change. If that fails it can again, and else the editor closes.
+    for (const [status, place] of [[503, "the file"], [undefined, "Composer"]]) {
+      const saving = await holdNext(page, "PUT", "/api/session-files", status);
+      await save.click();
+      await saving.asked;
+      await expectBusy(page, agents, "during a save");
+      saving.release();
+      await expectMenuTurns(page, place, `answered with ${status ?? "a new version"}`);
+    }
+    expectRefused(watched, 503, "/api/session-files");
+    await expectInComposer(view, page, "the file is saved");
+
+    await editStaged();
+    held = refs.hold();
+    await insertFromMenu(page, agents);
+    await held.sent;
+    await drawer.locator(".persea-fb__edit-cancel").evaluate((node) => node.click());
+    await held.release();
+    if (await page.locator(".persea-agents-menu").isVisible()) await page.keyboard.press("Escape");
+    await editStaged();
+    assert.deepEqual([await drawer.locator(STAGED).inputValue(), await drafts(page)], [`one\n${REF}\n`, {}], "an edit given up: the reference goes nowhere");
+    await drawer.locator(STAGED).press("End");
+    await page.keyboard.type("!");
+    await drawer.locator(".persea-fb__edit-cancel").click();
+    await drawer.locator(".persea-fb__edit-prompt").waitFor();
+    await expectBusy(page, agents, "a question about unsaved changes");
+  } finally {
+    await context.close();
+  }
+};
+
+// A save takes the text of its start. The boxes of a review take nothing until it
+// answers, and the menu that is open follows.
+const insertAroundSave = (view) => async (browser, fixture, watched) => {
+  const { context, page } = await openView(browser, fixture, watched, view, {
+    imageStaging: true, fileBrowserRealms: ["local"], reviewRealms: ["local"], clearReviews: true, fileBrowserData: FILES, stagedSaveHoldMs: 0,
+  });
+  const agents = view.button("agents");
+  const drawer = page.locator(".persea-file-drawer");
+  const comment = ".persea-fb__inline-comment-input";
+  const reply = ".persea-fb__inline-thread .persea-fb__reply-input";
+  const saves = async (box, button, status, place) => {
+    const saving = await holdNext(page, "POST", "/api/files/reviews/mutate", status);
+    await button.click();
+    await saving.asked;
+    assert.equal(await box.isEditable(), false, "nothing that would be lost can be typed");
+    await expectBusy(page, agents, "while a review is saved");
+    saving.release();
+    await expectMenuTurns(page, place, `answered with ${status ?? "a new version"}`);
+  };
+  try {
+    await clickPane(view, page);
+    await page.locator(view.button("files")).click();
+    await drawer.getByText("guide.txt").first().click();
+    await drawer.locator('.persea-fb__line[data-line="2"] .persea-fb__code-text').dblclick({ position: { x: 15, y: 8 } });
+    await drawer.locator('.persea-fb__note-add-btn[data-selection="ready"]').click();
+    const text = drawer.locator(comment);
+    await text.fill("look  here");
+    await saves(text, drawer.locator(".persea-fb__inline-save"), 503, "the file review");
+    await select(text, 5);
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, comment, `look ${REF} here`, "after a save that failed");
+    await saves(text, drawer.locator(".persea-fb__inline-save"), undefined, "Composer");
+
+    await drawer.locator(".persea-fb__inline-marker").first().click();
+    await drawer.locator(".persea-fb__inline-thread", { hasText: REF }).waitFor();
+    const answer = drawer.locator(reply);
+    await answer.fill("x".repeat(3990));
+    await expectTooLong(page, agents, answer, "a full reply");
+    await answer.fill("seen");
+    const send = drawer.locator(".persea-fb__inline-thread button", { hasText: "Reply" });
+    await saves(answer, send, 503, "the file review");
+    await saves(answer, send, undefined, "Composer");
+    expectRefused(watched, 503, "/api/files/reviews/mutate");
+
+    // An attached file holds 2 MiB, and its two bytes for each line end count.
+    const pane = view.pane(page);
+    await write(pane, "", 0);
+    await pane.locator('.attachment-page__composer input[type="file"]').first().setInputFiles({ name: "log.txt", mimeType: "text/plain", buffer: Buffer.from("one\r\ntwo\r\n") });
+    await pane.locator('.attachment-page__composer-chip[data-status="staged"] .attachment-page__composer-chip-open').click();
+    await drawer.locator(".persea-fb__edit-btn").click();
+    await fillBytes(drawer.locator(STAGED), 16383, 100);
+    await expectTooLong(page, agents, drawer.locator(STAGED), "a full attached file");
+  } finally {
+    await context.close();
+  }
+};
+
+// Whatever the operator does while the reference is on its way ends the request,
+// also when they come back to the same text: the cursor is another one by then.
+const insertSuperseded = (view) => async (browser, fixture, watched) => {
+  const { context, page, refs } = await openView(browser, fixture, watched, view, {
+    clearNotes: true, noteRealms: ["local"], seedNote: { realm: "local", name: "plan.md", title: "Plan", content: "mine to keep" },
+  });
+  const agents = view.button("agents");
+  const note = page.locator(NOTE);
+  const menu = page.locator(".persea-agents-menu");
+  const again = async () => { await note.click(); await select(note, 0, 4); };
+  const during = async (label, leave, ask = () => insertFromMenu(page, agents)) => {
+    const held = refs.hold();
+    await ask();
+    await held.sent;
+    await leave();
+    await held.release();
+    assert.equal(await note.inputValue(), "mine to keep", `${label}: the note stays as it is`);
+    assert.deepEqual(await drafts(page), {}, `${label}: nor does a Composer get it`);
+  };
+  try {
+    await clickPane(view, page);
+    await page.locator(view.button("notes")).click();
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).click();
+    await again();
+    await during("closed and opened again", async () => {
+      await press(page.locator(".persea-notes__close"));
+      await page.locator(view.button("notes")).click();
+      await again();
+    });
+    await during("back in the note", async () => {
+      await page.keyboard.press("Escape");
+      await again();
+    });
+    await during("the menu opened again", async () => {
+      await page.keyboard.press("Escape");
+      await openAgentsMenu(page, agents);
+      await page.keyboard.type("find");
+    });
+    assert.equal(await page.locator(".persea-agents-menu__search").inputValue(), "find", "the search keeps the keyboard");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    await again();
+
+    if (view === VIEWS.terminal) {
+      // The list behind the name of the terminal is another way to ask.
+      const ask = async () => {
+        await page.locator("#app .persea-unified-tag").click();
+        await page.locator(".persea-session-switcher:visible").getByRole("tab", { name: /^Agents/ }).click();
+        await page.locator(".persea-session-switcher:visible .persea-agent-row", { hasText: "Agent 1" }).locator('[data-ref-action="insert"]').click();
+      };
+      await during("back from the switcher", again, ask);
+      await during("the switcher closed", () => page.keyboard.press("Escape"), ask);
+      await again();
+      await ask();
+      await expectInEditor(page, NOTE, `${REF} to keep`, "from the switcher, undisturbed");
+      return;
+    }
+
+    const go = async (name) => {
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__item", { hasText: name }).click();
+      await page.waitForFunction((want) => new URLSearchParams(location.hash.slice(1)).get("name") === want, name);
+      await page.locator('.ws-cell[data-ws-state="live"] .xterm-screen').first().waitFor();
+    };
+    await during("another workspace and back", async () => {
+      await go("Beta");
+      await go("Alpha");
+      await note.waitFor();
+      await again();
+    });
+
+    // The Dashboard covers the note, or the pane, and has the keyboard.
+    const overlay = page.locator(".ws-dashboard-overlay");
+    const search = overlay.locator('.dashboard-agent-toolbar input[type="search"]');
+    const openDashboard = async () => {
+      await page.locator("button.persea-agents-menu__all-link:visible").click();
+      await agentCard(page).waitFor();
+    };
+    const closeDashboard = async () => {
+      await page.keyboard.press("Escape");
+      await overlay.locator(".agent-card").first().waitFor({ state: "hidden" });
+    };
+    const intoSearch = async () => {
+      await openDashboard();
+      await search.click();
+    };
+    for (const [label, engage] of [["from the note", again], ["from a pane", () => clickPane(view, page)]]) {
+      await engage();
+      await during(`the Dashboard, ${label}`, intoSearch);
+      await page.keyboard.type("Agent");
+      assert.deepEqual([await search.inputValue(), await note.inputValue()], ["Agent", "mine to keep"], `${label}: the keys go to the search`);
+      await search.fill("");
+      await closeDashboard();
+    }
+    await again();
+    await openAgentsMenu(page);
+    await openDashboard();
+    await during("the Dashboard closed", closeDashboard, () => agentCard(page).click());
+    assert.equal(await note.evaluate((node) => document.activeElement === node), false, "the keyboard stays where Escape took it");
+    // A dialog over the Dashboard keeps it open.
+    await openAgentsMenu(page);
+    await openDashboard();
+    await during("a dialog", async () => {
+      await page.locator(".agent-card", { hasText: "Agent 1" }).locator(".agent-card__edit").click();
+      await page.locator("dialog:modal").waitFor();
+    }, () => agentCard(page).click());
+    assert.equal(await page.locator("dialog:modal").isVisible(), true, "the dialog stays open");
+  } finally {
+    await context.close();
+  }
+};
+
+// The quick shell, a note and a pane at the same time: the one worked in last, then the one before.
+const insertBetween = (view) => async (browser, fixture, watched) => {
+  const { context, page } = await openView(browser, fixture, watched, view, {
+    clearNotes: true, noteRealms: ["local"], seedNote: { realm: "local", name: "plan.md", title: "Plan", content: "" },
+  });
+  const agents = view.button("agents");
+  const note = page.locator(NOTE);
+  const intoShell = async (label) => {
+    await insertFromMenu(page, agents);
+    await expectInserted(page, "tab 1", REF, label);
+    await clearDrafts(page);
+  };
+  try {
+    await openDrawerFrom(page, view.button("quick-shell"));
+    const shell = page.locator(`${SHELL_PANES} .xterm-screen`);
+    await clickTerminal(shell);
+    await page.locator(view.button("notes")).click();
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).waitFor();
+    await intoShell("the notes are open");
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).click();
+    await note.click();
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, NOTE, REF, "in the note");
+    await note.fill("");
+    await clickTerminal(shell);
+    await intoShell("back in the quick shell");
+    await note.click();
+    await page.locator(".persea-notes__close").click();
+    await intoShell("the notes closed");
+    // To minimize the quick shell takes the focus to the terminal, and Insert with it.
+    await page.locator(view.button("notes")).click();
+    await note.click();
+    await page.locator(view.button("quick-shell")).click();
+    await page.locator(DRAWER).waitFor({ state: "hidden" });
+    await expectInComposer(view, page, "minimized from the note");
+    await note.click();
+    await insertFromMenu(page, agents);
+    await expectInEditor(page, NOTE, REF, "in the note again");
+    await note.fill("");
+    await page.locator(".persea-notes__close").click();
+    await expectInComposer(view, page, "both closed");
+  } finally {
+    await context.close();
+  }
+};
+
+// A note takes a reference in a workspace that has no live pane, also from the Dashboard.
+async function insertWithoutPane(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seedInsert(fixture);
+  await postControl(origin, {
+    clearNotes: true, noteRealms: ["local"], seedNote: { realm: "local", name: "plan.md", title: "Plan", content: "" },
+    workspace: { name: "Gone", tree: leaf("ended") },
+  });
+  const { context, page } = await openPage(browser, { viewport: { width: 1400, height: 900 } }, watched);
+  try {
+    await answerRefs(page);
+    await page.goto(`${origin}/workspace?engine=unified-dev#name=Gone`);
+    await page.locator(".ws-landing__open, button.ws-workspace-agents").first().waitFor();
+    if (await page.locator(".ws-landing__open").isVisible()) await page.locator(".ws-landing__open").click();
+    await openAgentsMenu(page);
+    await row(page, "Agent 1").hover();
+    assert.deepEqual(await state(insertButton(page)), ["true", "Focus a live control pane to insert"]);
+    await page.keyboard.press("Escape");
+    await page.locator("button.ws-workspace-notes").click();
+    await page.locator(".persea-notes__list-item", { hasText: "Plan" }).click();
+    await page.locator(NOTE).click();
+    await insertFromMenu(page);
+    await expectInEditor(page, NOTE, REF, "from the menu");
+    await page.locator(NOTE).fill("");
+    await openAgentsMenu(page);
+    await page.locator("button.persea-agents-menu__all-link:visible").click();
+    await agentCard(page).waitFor();
+    assert.deepEqual(await state(agentCard(page)), [null, "Insert reference into the note"]);
+    await agentCard(page).click();
+    await expectInEditor(page, NOTE, REF, "from the Dashboard");
+    assert.equal(await page.locator(".agent-card").first().isVisible(), false, "the Dashboard closes");
+  } finally {
+    await context.close();
+  }
+}
+
+// --- The Agents menu shows where the quick shell of an agent is.
+
+const marks = (page) => page.evaluate(() => {
+  const on = (selector) => [...document.querySelectorAll(selector)];
+  const tabs = on(".persea-quick-shell__tab-item");
+  const ids = tabs.map((tab) => tab.querySelector('[role="tab"]').getAttribute("aria-controls"));
+  return {
+    tabs: tabs.flatMap((tab, index) => (tab.dataset.qsAgentPreview === "true" ? [index + 1] : [])),
+    panes: on('.persea-quick-shell__pane[data-qs-agent-preview="true"]').map((pane) => ids.indexOf(pane.id) + 1),
+    button: on('button[data-qs-agent-preview="true"]').length,
+    workspaces: on('.ws-workspace-header [data-ws-agent-preview="true"]').map((node) => (node.matches(".ws-workspace-tab") ? node.textContent.trim() : "switcher")),
+    unseen: on("[data-qs-agent-preview], [data-ws-agent-preview]").filter((node) => { const { width, height } = node.getBoundingClientRect(); return !(width > 0 && height > 0); }).length,
+  };
+});
+async function expectMarks(page, expected, label) {
+  const all = { tabs: [], panes: [], button: 0, workspaces: [], unseen: 0, ...expected };
+  for (let tries = 0; tries < 100 && JSON.stringify(await marks(page)) !== JSON.stringify(all); tries += 1) await page.waitForTimeout(50);
+  assert.deepEqual(await marks(page), all, label);
+}
+
+const hoverMarks = (view) => async (browser, fixture, watched) => {
+  const workspace = view === VIEWS.workspace;
+  const { context, page } = await openView(browser, fixture, watched, view, (id) => ({ holdEphemeralDiscoverMs: 2500, quickShells: [
+    { name: "persea-ephem-dddddddddddddddd", workspaceScope: "standalone", agent: agent(4, "idle") },
+    { name: "persea-ephem-eeeeeeeeeeeeeeee", workspaceScope: `ws:${id.Beta}`, agent: agent(3, "idle") },
+  ] }));
+  const agents = view.button("agents");
+  // The agents in the first and the second quick shell of this page.
+  const [first, second] = workspace ? ["Agent 5", "Agent 6"] : ["Agent 7", "Agent 4"];
+  const point = async (name, expected, label) => {
+    await row(page, name).hover();
+    await expectMarks(page, expected, label);
+  };
+  const boxes = () => page.evaluate(() => [...document.querySelectorAll(".persea-quick-shell__tab-item, .persea-quick-shell__pane, .persea-quick-shell__pane .xterm-screen, .ws-workspace-header button, .persea-unified-toolbar button")]
+    .map((node) => { const { x, y, width, height } = node.getBoundingClientRect(); return [x, y, width, height].join(); }));
+  try {
+    // No drawer on screen: its button stands for it, once the page has the list of quick shells.
+    await openAgentsMenu(page, agents);
+    await point(first, { button: 1 }, "not opened yet");
+    await postControl(fixture.origin, { holdEphemeralDiscoverMs: 0 });
+    const marked = await boxes();
+    await point("Agent 1", {}, "an agent in a pane");
+    assert.deepEqual(await boxes(), marked, "the mark on the button moves nothing");
+    await page.keyboard.press("Escape");
+
+    await openDrawerFrom(page, view.button("quick-shell"));
+    await openAgentsMenu(page, agents);
+    await point(first, { tabs: [1], panes: [1] }, "the shell on screen");
+    await point(second, { tabs: [2] }, "a shell behind it");
+    await point("Agent 3", workspace ? { workspaces: ["Beta"] } : {}, "a shell of another workspace");
+    await point("Agent 1", {}, "an agent in a pane again");
+    await page.keyboard.press("Escape");
+
+    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
+    await tabs.nth(1).click();
+    await page.locator(`${SHELL_PANES} .xterm-rows`, { hasText: "persea-ephem" }).waitFor();
+    await page.locator(`${DRAWER} .persea-quick-shell__btn--split`).click();
+    await page.waitForFunction((selector) => document.querySelectorAll(selector).length === 2, `${SHELL_PANES} .xterm-screen`);
+    await openAgentsMenu(page, agents);
+    const still = await boxes();
+    await point(second, { tabs: [2], panes: [2] }, "the second of two side by side");
+    assert.deepEqual(await boxes(), still, "the marks in the drawer move nothing");
+    await point(first, { tabs: [1], panes: [1] }, "the first of two side by side");
+    await page.mouse.move(5, 890);
+    await page.waitForFunction(() => !document.querySelector("[data-qs-agent-preview]"));
+
+    // The arrow keys show the same, and closing the menu ends it.
+    const search = page.locator(".persea-agents-menu__search");
+    await search.fill(second);
+    await search.press("ArrowDown");
+    await expectMarks(page, { tabs: [2], panes: [2] }, "by the keyboard");
+    await page.keyboard.press("Escape");
+    if (await page.locator(".persea-agents-menu").isVisible()) await page.keyboard.press("Escape");
+    await page.locator(".persea-agents-menu").waitFor({ state: "hidden" });
+    await expectMarks(page, {}, "the menu closed");
+
+    if (workspace) {
+      // Beside a drawer at the right the header has no room for the tab, which goes and comes back while it is marked.
+      await openAgentsMenu(page);
+      await search.fill("Agent 3");
+      await search.press("ArrowDown");
+      await expectMarks(page, { workspaces: ["Beta"] }, "with room for the tab");
+      const dock = (side) => page.locator(`${DRAWER} .persea-quick-shell__btn--dock[data-dock-target="${side}"]`).first().evaluate((node) => node.click());
+      await dock("right");
+      await expectMarks(page, { workspaces: ["switcher"] }, "without room for the tab");
+      await dock("bottom");
+      await expectMarks(page, { workspaces: ["Beta"] }, "with room again");
+      await page.setViewportSize({ width: 520, height: 900 });
+      await expectMarks(page, { workspaces: ["switcher"] }, "in a narrower window");
+      await page.keyboard.press("Escape");
+      if (await page.locator(".persea-agents-menu").isVisible()) await page.keyboard.press("Escape");
+      await expectMarks(page, {}, "the menu closed over the switcher");
+      await page.setViewportSize({ width: 1500, height: 900 });
+    }
+
+    await page.locator(`${DRAWER} .persea-quick-shell__btn--minimize`).click();
+    await openAgentsMenu(page, agents);
+    await point(second, { button: 1 }, "minimized");
+    // The shell ends while it is marked.
+    await postControl(fixture.origin, { killEphemeral: workspace ? BETA : "persea-ephem-dddddddddddddddd" });
+    await page.waitForFunction(() => !document.querySelector("[data-qs-agent-preview]"), undefined, { timeout: 15000 });
+    assert.equal(await page.locator(".persea-quick-shell__tab-item").count(), 1);
+  } finally {
+    await context.close();
+  }
+};
+
 (async () => {
   const browser = await launchBrowser(ENGINE);
   const only = process.env.PERSEA_ONLY_CASE;
@@ -1167,6 +1809,19 @@ async function insertInTerminal(browser, fixture, watched) {
     "insert after a late move": lateShells(LATE_MOVES),
     "insert across workspaces": insertAcrossWorkspaces,
     "insert availability": insertAvailability,
+    "insert in a note, workspace": insertInNote(VIEWS.workspace),
+    "insert in a note, terminal": insertInNote(VIEWS.terminal),
+    "insert in a file, workspace": insertInFile(VIEWS.workspace),
+    "insert in a file, terminal": insertInFile(VIEWS.terminal),
+    "insert around a save, workspace": insertAroundSave(VIEWS.workspace),
+    "insert around a save, terminal": insertAroundSave(VIEWS.terminal),
+    "insert superseded, workspace": insertSuperseded(VIEWS.workspace),
+    "insert superseded, terminal": insertSuperseded(VIEWS.terminal),
+    "insert between them, workspace": insertBetween(VIEWS.workspace),
+    "insert between them, terminal": insertBetween(VIEWS.terminal),
+    "insert without a live pane": insertWithoutPane,
+    "point at a quick shell, workspace": hoverMarks(VIEWS.workspace),
+    "point at a quick shell, terminal": hoverMarks(VIEWS.terminal),
   }).filter(([name]) => !only || name.includes(only));
   // Each lane has a fixture of its own and takes the next case when it is free.
   const lane = async () => {

@@ -32,6 +32,7 @@ import {
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import { validateLaunchCommandWord, type PaneAgentBadge } from "./agent_catalog";
+import { behindDialog, EDITOR_INSERT_DISABLED_TITLE, InsertEditors } from "./insert_editors";
 import { QUICK_SHELL_INSERT_DISABLED_TITLE, type AgentInsertTarget, type AgentRefInsertResult } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
@@ -462,6 +463,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private sessionInventoryFetchedAtMs = 0;
   private standaloneAgentsPrimed = false;
   private agentGroupOrderCb?: () => AgentGroupOrderSource | undefined;
+  private readonly insertEditors: InsertEditors;
+  /** The quick shell of the agent that the Agents menu points at, by its draft scope. */
+  private previewedQuickShell?: string;
   private quickShellState: UnifiedQuickShellUIState = Object.freeze({
     available: false,
     open: false,
@@ -1019,6 +1023,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private sessionSwitchHostCallbacks: SessionSwitcherHostCallbacks;
 
   constructor(private readonly options: UnifiedTerminalPageOptions) {
+    this.insertEditors = options.insertEditors ?? new InsertEditors();
     this.workspaceCellMode = Boolean(options.workspaceCell);
     this.claimFocusPolicy = options.claimFocusOnCommit;
     this.onScrollbackChangedCb = options.onScrollbackChanged;
@@ -1657,8 +1662,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           onAgentPatched: (record: AgentRegistryRecord) => {
             this.applyAgentPatchedToInventory(record);
           },
+          onPreviewTarget: (target) => {
+            this.previewedQuickShell = target?.quickShell ? target.scope : undefined;
+            this.syncQuickShellPreview();
+          },
           onOpenAllAgents: (query) => this.openAllAgentsPage(query),
           onOpenAgentSettings: () => this.openAgentSettings(),
+          onOpenChange: () => this.insertEditors.moveOn(),
           onBeforeOpen: () => {
             this.claimPopover("none");
             if (!this.agentsWorkspacesLoaded && switchOpts.loadWorkspaces) {
@@ -7788,12 +7798,27 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const previous = this.quickShellState;
     this.quickShellState = Object.freeze({ ...state });
     this.syncQuickShellControls();
+    this.syncQuickShellPreview();
     if ((state.available !== previous.available || state.shownScope !== previous.shownScope) && this.sessionInventory?.ephemeralAgents?.length) {
       this.syncStandaloneAgentsState(this.sessionInventory);
       this.agentsMenu?.sync();
     } else if (this.agentsMenu?.isOpen()) {
       this.agentsMenu.sync();
     }
+    if (!this.identityDetails.hidden) this.identitySessionSwitcher?.render();
+  }
+
+  /** Shows which quick shell the agent under the pointer runs in: the drawer marks it, or its button does. */
+  private syncQuickShellPreview(): void {
+    const behindButton = this.quickShellState.preview?.(this.previewedQuickShell);
+    if (behindButton) this.quickShellToolbarBtn?.setAttribute("data-qs-agent-preview", "true");
+    else this.quickShellToolbarBtn?.removeAttribute("data-qs-agent-preview");
+  }
+
+  /** An editor beside this terminal closed, or takes text again or no longer, which the open agent lists show. */
+  syncAgentLists(): void {
+    if (this.closed) return;
+    if (this.agentsMenu?.isOpen()) this.agentsMenu.sync();
     if (!this.identityDetails.hidden) this.identitySessionSwitcher?.render();
   }
 
@@ -7914,9 +7939,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.activateResolvedLink(resolved, fromKeyboard ? undefined : event.clientX, undefined, fromKeyboard);
   }
 
-  /** The Composer the operator worked in last: this terminal's, or that of the quick shell beside it. */
-  private currentInsertTarget(): AgentInsertTarget | undefined {
-    if (this.closed || !this.composer) return undefined;
+  /** Where the operator worked last: in an editor beside this terminal, in its Composer, or in that of the quick shell. */
+  private insertDestination(): AgentInsertTarget | undefined {
+    if (this.closed) return undefined;
+    const editor = this.insertEditors.current();
+    if (editor) return editor.target();
+    if (!this.composer) return undefined;
     const quickShell = this.quickShellState.insert;
     if (quickShell?.engaged()) return quickShell.target();
     const realm = this.currentPaneRealm();
@@ -7928,14 +7956,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return Object.freeze({ realm, ...(source ? { source } : {}), scope });
   }
 
+  private currentInsertTarget(): AgentInsertTarget | undefined {
+    return this.insertEditors.stamp(this.insertDestination());
+  }
+
   private insertDisabledTitle(): string | undefined {
+    if (this.insertEditors.current()) return EDITOR_INSERT_DISABLED_TITLE;
     return this.quickShellState.insert?.engaged() ? QUICK_SHELL_INSERT_DISABLED_TITLE : undefined;
   }
 
   private insertAgentRef(text: string, expectedScope: string | undefined, beforeFocus: () => void): AgentRefInsertResult {
-    if (!expectedScope || this.currentInsertTarget()?.scope !== expectedScope) return "target_changed";
+    const target = this.insertDestination();
+    if (!target || this.insertEditors.stamp(target)?.scope !== expectedScope || behindDialog(document)) return "target_changed";
+    const editor = this.insertEditors.current();
+    if (editor) return editor.insert(text, beforeFocus);
     const quickShell = this.quickShellState.insert;
-    if (quickShell?.engaged()) return quickShell.insert(text, expectedScope, { placement: "inline", beforeFocus });
+    if (quickShell?.engaged()) return quickShell.insert(text, target.scope, { placement: "inline", beforeFocus });
     return this.stageComposerText(text, { focus: true, placement: "inline", beforeFocus });
   }
 
@@ -8197,6 +8233,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // opening it changes no box the ResizeObserver watches.
   private setIdentityDetails(open: boolean, coordinated = false): void {
     if (this.closed || this.identityDetails.hidden === !open) return;
+    this.insertEditors.moveOn();
     // A press on a row of its session list belongs to the panel as shown.
     this.keyInteractionGeneration++;
     if (open && !coordinated) this.claimPopover("tag");

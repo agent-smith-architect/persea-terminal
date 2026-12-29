@@ -1100,6 +1100,28 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   box-shadow: inset 0 0 0 2px var(--qs-ephem-accent);
 }
 
+/* The shell whose agent the Agents menu points at: the ring and outline that panes and
+ * workspace tabs get. Alone, a pane fills the terminal host, which the ring is placed
+ * against: with a position of its own the pane would clip its tools in the header. */
+.persea-quick-shell[data-open] .persea-quick-shell__pane[data-qs-agent-preview="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 14;
+  pointer-events: none;
+  border: 3px solid var(--qs-fg);
+  box-shadow: inset 0 0 0 1px var(--qs-bg);
+}
+.persea-quick-shell__tab-item[data-qs-agent-preview="true"] {
+  outline: 2px solid var(--qs-fg);
+  outline-offset: -2px;
+}
+@media (forced-colors: active) {
+  .persea-quick-shell[data-open] .persea-quick-shell__pane[data-qs-agent-preview="true"]::after {
+    border-color: Highlight;
+  }
+}
+
 /* The pane's name leads its toolbar, where it gives way to the controls. A paused
  * shell has no toolbar, so its panel shows the name in the same corner. */
 .persea-quick-shell:not([data-split]) .persea-quick-shell__pane button.persea-quick-shell__pane-label {
