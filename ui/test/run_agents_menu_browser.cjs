@@ -575,7 +575,7 @@ async function runWorkspaceAgentsGate(browser) {
 
     // 6y. Finding #4 regression: Clearing a composer draft (and restoring a cleared
     //     draft) MUST NOT block subsequent agent reference insertions or falsely
-    //     report "Target pane changed".
+    //     report "Target changed".
     {
       const cell = page.locator('.ws-cell[data-ws-designated="true"]');
       const composerTa = cell.locator(".attachment-page__composer-textarea");

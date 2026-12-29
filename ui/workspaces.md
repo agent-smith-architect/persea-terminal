@@ -184,7 +184,7 @@ trusted **Open workspace** click.
   to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
   to undo the last layout change, `R` to toggle **Reader split** on the focused
   pane, `Z` to toggle maximize on the focused pill, `W` to open the workspace
-  switcher, `A` to toggle the workspace-grouped **Agents** header dropdown (with live workspace groups, a collapsible **Recently ended** section, **All agents & history →** jump into the Dashboard overlay's **Agents** section, `Enter` to focus or switch workspace, `Shift+Enter` to insert a materialized file/handle reference into the active pane's Composer, `Ctrl/Cmd+C` to copy ref, and `Ctrl/Cmd+Shift+C` to copy JSON), `F` to toggle the **Files** drawer (when enabled on a realm), `N` to
+  switcher, `A` to toggle the workspace-grouped **Agents** header dropdown (with live workspace groups, a collapsible **Recently ended** section, **All agents & history →** jump into the Dashboard overlay's **Agents** section, `Enter` to focus or switch workspace, `Shift+Enter` to insert a materialized file/handle reference where the operator worked last, `Ctrl/Cmd+C` to copy ref, and `Ctrl/Cmd+Shift+C` to copy JSON), `F` to toggle the **Files** drawer (when enabled on a realm), `N` to
   toggle the **Notes** drawer (when enabled on a realm), `T` to toggle **Quick
   Shell**, and `Escape` to return focus to the designated pane.
 - **Side-panel auto-shift & coordination:** when a single side-docked panel
@@ -287,8 +287,23 @@ trusted **Open workspace** click.
   again. A quick shell that is paused or connecting takes none and Insert is off;
   the pane behind it is never used instead. If the operator goes elsewhere before
   the reference is ready, also to another workspace with the same session or quick shell,
-  it is not inserted. A quick shell that takes a while to start or to move here does
+  or closes the list they asked from, it is not inserted, even if they are back by
+  then. A quick shell that takes a while to start or to move here does
   not pull the focus back from where the operator went.
+  - A note, an attached file being edited and the text boxes of a file review take
+    the reference too, at the cursor, once the focus has been in them
+    (`insert_editors.ts`). To open or scroll one is not enough. When the editor
+    closes or turns into a preview, Insert goes back to the Composer from before.
+    While a file or a review is being saved, or a file asks a question, Insert is
+    off. A reference that would make the text too large to save is refused.
+  - On a touch screen or a narrow page a review is written in a modal sheet over
+    the whole page, so the Agents menu cannot be reached from there. Copy the
+    reference first and paste it.
+- **The Agents menu shows where a quick shell is.** Pointing at its agent, or going
+  there with the arrow keys, outlines its tab and, on screen, its pane. While the
+  drawer is closed its header button is outlined, and for a shell of another saved
+  workspace the tab of that workspace, or the workspace switcher while the header
+  has no room for the tab. Nothing opens, moves or takes the focus.
 - **Quick Shell split view:** the drawer shows up to four shells in nested rows
   and columns. The active shell has the ring. Focus in a pane makes it active, and
   so does a click on the free part of its bar, which takes the keys along but leaves

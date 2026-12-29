@@ -12,6 +12,7 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { pruneComposerHistory } from "./composer_history";
+import { InsertEditors } from "./insert_editors";
 import type { QuickShellInsertPort } from "./unified_terminal_options";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
 import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolvablePanePath, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
@@ -352,9 +353,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     target: () => quickShellDrawer?.activeInsertTarget(),
     insert: (text, expectedScope, opts) => quickShellDrawer?.insertIntoActiveComposer(text, expectedScope, opts) ?? "target_changed",
   });
+  const insertEditors = new InsertEditors(() => mountedController?.syncAgentLists());
+  const engageComposer = (inQuickShell: boolean): void => {
+    quickShellEngaged = inQuickShell;
+    insertEditors.clear();
+  };
   // The toolbar and its menus belong to neither side.
   const onTerminalFocusIn = (event: FocusEvent): void => {
-    if (event.target instanceof Element && event.target.closest(".persea-unified-stage, .persea-unified-composer-dock")) quickShellEngaged = false;
+    if (event.target instanceof Element && event.target.closest(".persea-unified-stage, .persea-unified-composer-dock")) engageComposer(false);
   };
 
   const pushQuickShellUIState = (): void => {
@@ -367,6 +373,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       ...(quickShellDrawer?.shownScope ? { shownScope: quickShellDrawer.shownScope } : {}),
       listedShell: (draftScope: string) => quickShellDrawer?.listedShell(draftScope),
       insert: quickShellInsert,
+      preview: (draftScope: string | undefined) => quickShellDrawer?.setPreviewTarget(draftScope) ?? false,
       ...(quickShellState.detachedTtlSeconds !== undefined ? { detachedTtlSeconds: quickShellState.detachedTtlSeconds } : {}),
     }));
   };
@@ -512,6 +519,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         }
       },
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => fileDrawer) } : {}),
+      insertEditors,
     })
     : undefined;
 
@@ -534,6 +542,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       },
       onToast: showStandaloneToast,
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => notesDrawer) } : {}),
+      insertEditors,
     })
     : undefined;
   let modeSwitchAbort: AbortController | undefined;
@@ -645,7 +654,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
             pushQuickShellUIState();
           }
         },
-        onEngaged: () => { quickShellEngaged = true; },
+        onEngaged: () => engageComposer(true),
         onPresentationChange: (open) => {
           if (!open) quickShellEngaged = false;
           if (open) {
@@ -849,6 +858,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       window.history.replaceState(window.history.state, "", current);
     },
     incarnationKey: draftScopeFragment,
+    insertEditors,
     snippets,
     ...(initialIdentity ? { initialIdentity } : {}),
     preferences,

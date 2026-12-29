@@ -45,6 +45,9 @@ with CLI agents by file path.
 - [`ui/src/notes_paste.ts`](src/notes_paste.ts): Safe `parse5.parseFragment`
   HTML-to-Markdown paste converter (bounded input size, depth, and node count;
   ANSI escape stripping; dynamic code fences; strict HTTP(S) URL validation).
+- [`ui/src/insert_editors.ts`](src/insert_editors.ts): Insert in the Agents menu
+  puts its reference into the note being edited, at the cursor
+  ([where Insert goes](workspaces.md)). A preview takes none.
 - [`ui/src/markdown_render.ts`](src/markdown_render.ts) and
   [`ui/src/math_preview.ts`](src/math_preview.ts): Markdown preview shared with
   the file browser. Display math (`\[ … \]`, `$$ … $$`) and inline math (`$…$`,

@@ -34,6 +34,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
   Drag a divider, use its arrow keys, or double-click it for equal sizes. The ringed shell is the active one: a tab, `+` and **Keep** act there. Click a pane or its bar to make it active; the tabs of all shells on screen are underlined. Arranging never resizes tmux and never attaches a paused shell by itself. In a small drawer the layout turns or shows the active shell alone until there is room again. It is not offered on phones.
 - **Quick Shell tabs can be sorted.** Drag a tab along the strip, or press `Shift`+Left or Right on it. Each workspace keeps its order on this device, and new shells go last.
 
+- **Insert puts an agent reference into the note or file you are editing**: at the cursor in Notes, in an attached file, or in a comment, suggestion or reply of a file review. Undo takes it back. Once you stop editing, it goes to the Composer again. Reading a note or file changes nothing.
+- **Pointing at an agent of a quick shell in the Agents menu shows where it runs**, also with the arrow keys: its tab and pane are outlined, or **Shell** in the header while Quick Shell is closed. If it belongs to another workspace, that workspace's tab is, or the workspace switcher when the tab has no room.
+
 ### Changed
 
 - **Keep** in Quick Shell needs only Enter: the suggested name is filled in. **Add to** puts the session in this workspace, in another saved workspace, beside a standalone terminal, or nowhere, and replaces **Keep & Split**. **Details** can set an alias and the agent's name and note.

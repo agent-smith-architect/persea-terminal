@@ -26,7 +26,7 @@ import type { AgentTerminal, QuickShellPlace } from "./ephemeral_agents";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { checkIcon, continuationIcon, copyIcon, editIcon, forkIcon, insertIcon, keepIcon, moonIcon, moreDotsIcon, shellIcon, spawnIcon, workspaceFolderIcon } from "./workspace_icons";
 
-export type AgentRefInsertResult = boolean | ReviewComposerStageResult | "target_changed";
+export type AgentRefInsertResult = boolean | ReviewComposerStageResult | "target_changed" | "editor_full";
 
 export function isAgentRefInsertOk(result: AgentRefInsertResult | undefined): boolean {
   return result === true || result === "staged_durable" || result === "staged_ephemeral";
@@ -34,11 +34,12 @@ export function isAgentRefInsertOk(result: AgentRefInsertResult | undefined): bo
 
 export function describeAgentRefInsertFailure(
   result: AgentRefInsertResult | undefined,
-  fallback = "Target pane changed — insertion cancelled",
+  fallback = "Target changed — insertion cancelled",
 ): string {
   if (result === "recovery_pending") return "Finish composer draft recovery in the terminal first";
   if (result === "too_large") return "Composer text limit reached";
-  if (result === "target_changed") return "Target pane changed — insertion cancelled";
+  if (result === "editor_full") return "Not inserted: too long for this editor";
+  if (result === "target_changed") return "Target changed — insertion cancelled";
   if (result === "unavailable") return "Target terminal is unavailable";
   return fallback;
 }
@@ -75,6 +76,8 @@ export type AgentInsertTarget = Readonly<{
   realm: string;
   source?: string;
   scope: string;
+  /** What the operator calls it. A Composer without one. */
+  place?: string;
 }>;
 
 /** Why Insert is off while the operator is in a quick shell that is paused or still connecting. */
@@ -414,7 +417,7 @@ export function createAgentRow<T extends AgentTerminal = DashboardSession>(
         insertBtn,
         "insert",
         ok ? "ok" : "err",
-        ok ? "Inserted reference into Composer" : describeAgentRefInsertFailure(outcome, model.insertDisabledTitle ?? "Could not insert reference"),
+        ok ? `Inserted reference into ${capturedTarget.place ?? "Composer"}` : describeAgentRefInsertFailure(outcome, model.insertDisabledTitle ?? "Could not insert reference"),
       );
       return;
     }
@@ -459,7 +462,7 @@ export function createAgentRow<T extends AgentTerminal = DashboardSession>(
           insertBtn,
           "insert",
           res.fileStaged ? "ok" : "degraded",
-          res.fileStaged ? `Inserted ref ${handle} into Composer` : "Ref file unavailable — inserted handle only",
+          res.fileStaged ? `Inserted ref ${handle} into ${capturedTarget.place ?? "Composer"}` : "Ref file unavailable — inserted handle only",
         );
         return;
       }
@@ -691,14 +694,15 @@ export function createAgentRow<T extends AgentTerminal = DashboardSession>(
     // Fixed action slot: Insert ref + Copy ref + Edit (when callback provided).
     insertBtn.hidden = !callbacks.onInsertRef;
     if (callbacks.onInsertRef) {
+      const place = callbacks.getInsertTarget?.()?.place ?? "Composer";
       if (next.canInsertRef) {
         insertBtn.removeAttribute("aria-disabled");
-        insertBtn.title = `Insert reference to ${primaryName} into Composer (Shift+Enter)`;
+        insertBtn.title = `Insert reference to ${primaryName} into ${place} (Shift+Enter)`;
       } else {
         insertBtn.setAttribute("aria-disabled", "true");
         insertBtn.title = next.insertDisabledTitle ?? "Focus a live pane to insert";
       }
-      insertBtn.setAttribute("aria-label", `Insert reference to ${primaryName} into Composer`);
+      insertBtn.setAttribute("aria-label", `Insert reference to ${primaryName} into ${place}`);
     }
     copyBtn.title = `Copy reference to ${primaryName}`;
     copyBtn.setAttribute("aria-label", `Copy reference to ${primaryName}`);
@@ -1037,7 +1041,7 @@ export function createPastAgentRow(
           insertBtn,
           "insert",
           res.fileStaged ? "ok" : "degraded",
-          res.fileStaged ? `Inserted ref ${record.handle} into Composer` : "Ref file unavailable — inserted handle only",
+          res.fileStaged ? `Inserted ref ${record.handle} into ${capturedTarget.place ?? "Composer"}` : "Ref file unavailable — inserted handle only",
         );
         return;
       }
@@ -1246,14 +1250,15 @@ export function createPastAgentRow(
 
     insertBtn.hidden = !callbacks.onInsertRef;
     if (callbacks.onInsertRef) {
+      const place = callbacks.getInsertTarget?.()?.place ?? "Composer";
       if (next.canInsertRef) {
         insertBtn.removeAttribute("aria-disabled");
-        insertBtn.title = `Insert ref ${record.handle} into Composer (Shift+Enter)`;
+        insertBtn.title = `Insert ref ${record.handle} into ${place} (Shift+Enter)`;
       } else {
         insertBtn.setAttribute("aria-disabled", "true");
         insertBtn.title = next.insertDisabledTitle ?? "Focus a live pane to insert";
       }
-      insertBtn.setAttribute("aria-label", `Insert ref ${record.handle} into Composer`);
+      insertBtn.setAttribute("aria-label", `Insert ref ${record.handle} into ${place}`);
     }
     copyBtn.title = `Copy ref ${record.handle}`;
     copyBtn.setAttribute("aria-label", `Copy ref ${record.handle}`);

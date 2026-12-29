@@ -10,6 +10,7 @@ import {
   formatReviewNotesMarkdown,
   MAX_REVIEW_COMMENT_CHARS,
   MAX_REVIEW_EXACT_CHARS,
+  MAX_REVIEW_REPLY_CHARS,
   MAX_REVIEW_SUGGESTION_CHARS,
   resolveAnchorOnSurface,
   REVIEW_STORAGE_KEY,
@@ -59,6 +60,7 @@ import {
 import { formatStagedAttachmentTTL } from "./composer_attachments";
 import { browserClockExpiry, isStagedAttachmentPath } from "./image_staging_client";
 import { publishStagedFileMissing, stagedFileName } from "./staged_files";
+import { insertDocumentId, insertReferenceAtCaret, type InsertEditor, type InsertEditors } from "./insert_editors";
 import { decodeEditableText, StagedTextEditor, type EditableText } from "./staged_text_editor";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import { chevronIcon, fileDocIcon, workspaceFolderIcon } from "./workspace_icons";
@@ -133,6 +135,7 @@ export type FileBrowserViewOptions = Readonly<{
   onLocationChanged?: (loc: FileLocation) => void;
   onToast?: (message: string) => void;
   composerBridge?: ReviewComposerBridge;
+  insertEditors?: InsertEditors;
 }>;
 
 let viewerStyleSerial = 0;
@@ -605,6 +608,33 @@ export class FileBrowserView {
   private readonly stagedBadge: HTMLSpanElement;
   private readonly editBtn: HTMLButtonElement;
   private readonly textEditor: StagedTextEditor;
+  /** The text box the operator went into last: that of the file editor, or one of a review. */
+  private engagedInput?: HTMLTextAreaElement;
+  readonly insertEditor: InsertEditor = Object.freeze({
+    isOpen: () => Boolean(this.engagedInput && this.engagedInput.getClientRects().length > 0),
+    target: () => {
+      const input = this.engagedInput;
+      if (!input) return undefined;
+      if (this.textEditor.element.contains(input)) {
+        const edit = this.textEditor.insertTarget();
+        return edit && Object.freeze({ realm: edit.realm, scope: `file\0${edit.realm}\0${edit.path}\0${edit.id}`, place: "the file" });
+      }
+      if (input.disabled || input.readOnly) return undefined;
+      return Object.freeze({
+        realm: this.activeRealm,
+        scope: `file-review\0${this.activeRealm}\0${this.activePath}\0${insertDocumentId(input)}`,
+        place: "the file review",
+      });
+    },
+    insert: (text: string, beforeFocus?: () => void) => {
+      const input = this.engagedInput;
+      if (!input) return "target_changed";
+      if (this.textEditor.element.contains(input)) return this.textEditor.insertReference(text, beforeFocus);
+      // The other boxes say how much they take, but a reply can be typed longer than a save accepts.
+      const isReply = input.classList.contains("persea-fb__reply-input");
+      return insertReferenceAtCaret(input, text, (next) => !isReply || next.length <= MAX_REVIEW_REPLY_CHARS, beforeFocus);
+    },
+  });
   private readonly viewToggleBtn: HTMLButtonElement;
   private readonly findBtn: HTMLButtonElement;
   private readonly addNoteBtn: HTMLButtonElement;
@@ -941,7 +971,9 @@ export class FileBrowserView {
       onFinish: () => {
         delete rootEl.dataset.editing;
         this.body.hidden = false;
+        options.insertEditors?.release(this.insertEditor);
       },
+      onInsertTargetChange: () => options.insertEditors?.notifyChanged(),
       reload: (file) => { void this.open({ realm: file.realm, path: file.path }, { historyMode: "none" }); },
     });
 
@@ -1496,6 +1528,12 @@ export class FileBrowserView {
       if (this.disposed) return;
       this.syncVisualViewport();
     };
+    // Every text area here takes free text. The path, filter and find fields are inputs.
+    const engageInput = (event: Event) => {
+      if (this.disposed || !(event.target instanceof HTMLTextAreaElement)) return;
+      this.engagedInput = event.target;
+      options.insertEditors?.engage(this.insertEditor);
+    };
     const onFocusIn = (event: FocusEvent) => {
       if (this.disposed) return;
       const target = event.target;
@@ -1503,6 +1541,7 @@ export class FileBrowserView {
       if (this.pendingTreeFocusRestore && target !== this.rootsBtn && target !== this.body) {
         this.pendingTreeFocusRestore = false;
       }
+      engageInput(event);
       if (target.tagName !== "TEXTAREA" && target.tagName !== "INPUT") return;
       this.syncVisualViewport();
       if (this.vvFocusTimer !== undefined) clearTimeout(this.vvFocusTimer);
@@ -1526,6 +1565,7 @@ export class FileBrowserView {
     this.win.visualViewport?.addEventListener("resize", onVisualViewportChange);
     this.win.visualViewport?.addEventListener("scroll", onVisualViewportChange);
     rootEl.addEventListener("focusin", onFocusIn);
+    rootEl.addEventListener("pointerdown", engageInput);
     rootEl.addEventListener("focusout", onFocusOut);
     this.doc.addEventListener("selectionchange", onSelectionChange);
     if (typeof ResizeObserver === "function") {
@@ -1545,6 +1585,7 @@ export class FileBrowserView {
       () => this.win.visualViewport?.removeEventListener("resize", onVisualViewportChange),
       () => this.win.visualViewport?.removeEventListener("scroll", onVisualViewportChange),
       () => rootEl.removeEventListener("focusin", onFocusIn),
+      () => rootEl.removeEventListener("pointerdown", engageInput),
       () => rootEl.removeEventListener("focusout", onFocusOut),
       () => this.doc.removeEventListener("selectionchange", onSelectionChange),
       () => this.win.removeEventListener("storage", onStorageChange),
@@ -4099,6 +4140,7 @@ export class FileBrowserView {
     this.inlineDock.replaceChildren();
     this.closeSheetModal();
     this.syncDynamicOverlayCSS();
+    this.options.insertEditors?.notifyChanged();
   }
 
   private resetReviewState(): void {
@@ -4834,7 +4876,7 @@ export class FileBrowserView {
         inlineOpFp = fp;
       }
       saveBtn.disabled = true;
-      const ok = await this.persistNewOrUpdatedNote({
+      const ok = await this.saveReviewText([commentInput, suggestInput], () => this.persistNewOrUpdatedNote({
         ...(editing ? { editingId: editing.id } : {}),
         anchor: saveAnchor,
         ...(span ? { sourceSpan: span } : {}),
@@ -4843,7 +4885,7 @@ export class FileBrowserView {
         ...(clearSuggestion ? { clearSuggestion: true } : {}),
         expectedRevision: inlineBaseRev,
         opId: inlineOpId,
-      });
+      }));
       saveBtn.disabled = false;
       if (ok && this.activeRealm === targetRealm && this.activePath === targetPath && this.requestSeq === targetSeq && this.inlineDockToken === myDockToken) {
         this.closeInlineDock();
@@ -5117,7 +5159,7 @@ export class FileBrowserView {
         const body = replyInput.value.trim();
         if (!body) return;
         replySendBtn.disabled = true;
-        const res = await this.mutateHostAction("reply", { thread_id: hostTh.id, body }, { opId: replyOpId });
+        const res = await this.saveReviewText([replyInput], () => this.mutateHostAction("reply", { thread_id: hostTh.id, body }, { opId: replyOpId }));
         replySendBtn.disabled = false;
         if (res.ok) {
           replyInput.value = "";
@@ -5152,6 +5194,8 @@ export class FileBrowserView {
       this.inlineDock.hidden = false;
       this.syncDynamicOverlayCSS();
     }
+    // The reply box of before is gone, and Insert with it.
+    this.options.insertEditors?.notifyChanged();
   }
 
   private captureLiveBodySelection(): SelectionCaptureResult | undefined {
@@ -5248,6 +5292,23 @@ export class FileBrowserView {
       return `Comment exceeds character limit (comment max ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()}, replacement max ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()}).`;
     }
     return "Could not save comment.";
+  }
+
+  /**
+   * The boxes take nothing until the save answers: it closes them with the text
+   * that was sent, and what came in meanwhile would be lost.
+   */
+  private async saveReviewText<T>(boxes: readonly HTMLTextAreaElement[], save: () => Promise<T>): Promise<T> {
+    const lock = (locked: boolean): void => {
+      for (const box of boxes) box.readOnly = locked;
+      this.options.insertEditors?.notifyChanged();
+    };
+    lock(true);
+    try {
+      return await save();
+    } finally {
+      lock(false);
+    }
   }
 
   private async mutateHostAction(

@@ -12,6 +12,7 @@ import {
 } from "./docked_drawer";
 import { buildFileViewerUrl, FileBrowserView, type FileLocation } from "./file_browser_view";
 import type { ReviewComposerBridge } from "./file_review_notes";
+import type { InsertEditors } from "./insert_editors";
 
 export {
   clampDrawerWidthPct,
@@ -36,6 +37,8 @@ export type FilePreviewDrawerOptions = Readonly<{
   onSideChange?: (side: DrawerSide, explicitByUser: boolean) => void;
   onToast?: (message: string) => void;
   composerBridge?: ReviewComposerBridge;
+  /** Hears that the operator went into a text box of the file view, so that an agent reference goes there. */
+  insertEditors?: InsertEditors;
 }>;
 
 export type DrawerOpenOptions = Readonly<{
@@ -85,6 +88,7 @@ export class FilePreviewDrawer {
       },
       ...(options.onToast ? { onToast: options.onToast } : {}),
       ...(options.composerBridge ? { composerBridge: options.composerBridge } : {}),
+      ...(options.insertEditors ? { insertEditors: options.insertEditors } : {}),
     });
 
     const presetGroup = doc.createElement("div");
@@ -136,7 +140,10 @@ export class FilePreviewDrawer {
       resizeExtraClass: "persea-file-drawer__resize",
       win: this.win,
       ...(options.topAnchor ? { topAnchor: options.topAnchor } : {}),
-      ...(options.onOpenChange ? { onOpenChange: options.onOpenChange } : {}),
+      onOpenChange: (open) => {
+        if (!open) options.insertEditors?.release(view.insertEditor);
+        options.onOpenChange?.(open);
+      },
       ...(options.onSideChange ? { onSideChange: options.onSideChange } : {}),
       onGeometryChange: (prefs) => this.syncControls(prefs),
       onEscape: () => {

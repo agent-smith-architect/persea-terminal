@@ -66,6 +66,7 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuPreviewTarget } from "./agents_menu";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
+import { behindDialog, EDITOR_INSERT_DISABLED_TITLE, InsertEditors } from "./insert_editors";
 import { QUICK_SHELL_INSERT_DISABLED_TITLE, type AgentInsertTarget, type AgentPaneState, type AgentRefInsertResult } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { presentAgentState } from "./agent_catalog";
@@ -1159,6 +1160,8 @@ export class WorkspacePage {
    * The header menu and the Dashboard take the focus before they ask.
    */
   private insertSurface: "workspace" | "quick_shell" = "workspace";
+  /** The note or file the operator works in, which comes before the Composer of `insertSurface`. */
+  private readonly insertEditors = new InsertEditors(() => this.syncOpenAgentLists());
   private quickShellButton?: HTMLButtonElement;
   private quickShellDot?: HTMLSpanElement;
   private quickShellCount?: HTMLSpanElement;
@@ -2055,9 +2058,7 @@ export class WorkspacePage {
           this.insertAgentRef(text, expectedScope, () => { this.agentsMenu?.close(false); })
         ),
         canInsertRef: () => Boolean(this.focusedInsertTarget()),
-        insertDisabledTitle: () => (
-          this.insertSurface === "quick_shell" ? QUICK_SHELL_INSERT_DISABLED_TITLE : "Focus a live control pane to insert"
-        ),
+        insertDisabledTitle: () => this.insertDisabledTitle() ?? "Focus a live control pane to insert",
         getDestinationRealm: () => this.focusedPaneRealm(),
         getInsertTarget: () => this.focusedInsertTarget(),
         onActivatePastTerminal: (record: AgentRegistryRecord) => {
@@ -2073,6 +2074,7 @@ export class WorkspacePage {
           this.ensureDashboardOverlay()?.open({ section: "agents", view: "lineage", agent: handle });
         },
         onOpenAgentSettings: () => this.openAgentSettings(),
+        onOpenChange: () => this.insertEditors.moveOn(),
         onBeforeOpen: () => {
           this.closeDashboardOverlay(false);
           this.closeUsagePopover();
@@ -3068,7 +3070,7 @@ export class WorkspacePage {
   private activatePaneFromHeader(key: string, beforeFocus?: () => void): void {
     if (!this.panes.has(key)) return;
     this.designated = key;
-    this.insertSurface = "workspace";
+    this.engageComposer("workspace");
     this.pickerOverlayOpen = false;
     if (this.view?.zoomedKey() !== undefined) {
       this.setWorkspaceZoom(key);
@@ -3565,7 +3567,6 @@ export class WorkspacePage {
         this.workspaceTabNodes.delete(id);
       }
     }
-    this.applyAgentPreviewMark();
 
     // Reconcile DOM order in-place so focused/hovered tabs are never destroyed
     // on periodic inventory refreshes.
@@ -3597,6 +3598,12 @@ export class WorkspacePage {
   }
 
   private updateWorkspaceStripOverflow(): void {
+    this.fitWorkspaceStrip();
+    // Which tabs have room decides where the mark goes.
+    if (this.agentPreviewTarget) this.applyAgentPreviewMark();
+  }
+
+  private fitWorkspaceStrip(): void {
     const strip = this.workspaceStrip;
     const header = this.headerEl;
     const overflowBadge = this.switcherOverflowBadge;
@@ -5369,7 +5376,7 @@ export class WorkspacePage {
     pane.wakeToken = wakeToken;
     pane.wakeExpectedIncarnation = expectedIncarnationKey;
     this.designated = key;
-    this.insertSurface = "workspace";
+    this.engageComposer("workspace");
     pane.initialClaimIntent = false;
     pane.cell.setRetainedSleepSurface(prevFrame !== undefined);
     pane.cell.setState(Object.freeze({
@@ -6178,7 +6185,7 @@ export class WorkspacePage {
     this.setWorkspaceZoom(undefined);
     this.applyLiveTree(result.value, true);
     this.designated = targetKey;
-    this.insertSurface = "workspace";
+    this.engageComposer("workspace");
     this.applyFocusMarks();
     this.renderPanePicker();
     if (this.editing) {
@@ -6309,7 +6316,7 @@ export class WorkspacePage {
         paneKey = pane.cell.key;
         changed = this.designated !== pane.cell.key;
         this.designated = pane.cell.key;
-        this.insertSurface = "workspace";
+        this.engageComposer("workspace");
         break;
       }
     }
@@ -6350,7 +6357,12 @@ export class WorkspacePage {
     for (const tab of this.workspaceTabNodes.values()) {
       delete tab.dataset.wsAgentPreview;
     }
+    if (this.switcherTrigger) delete this.switcherTrigger.dataset.wsAgentPreview;
     const target = this.agentPreviewTarget;
+    // The drawer marks the shell itself. Its button stands for a drawer that is not on screen.
+    const behindButton = this.quickShellDrawer?.setPreviewTarget(target?.quickShell && !target.workspaceId ? target.scope : undefined);
+    if (behindButton) this.quickShellButton?.setAttribute("data-qs-agent-preview", "true");
+    else this.quickShellButton?.removeAttribute("data-qs-agent-preview");
     if (!target || this.torndown) return;
     const snap = this.inventory.latest();
     for (const pane of this.panes.values()) {
@@ -6362,7 +6374,9 @@ export class WorkspacePage {
     if (target.workspaceId) {
       const tab = this.workspaceTabNodes.get(target.workspaceId);
       if (tab && tab.dataset.wsCurrent !== "true") {
-        tab.dataset.wsAgentPreview = "true";
+        // A strip without room hides some tabs. The switcher beside it stands for them.
+        const shown = tab.getBoundingClientRect().width > 0 ? tab : this.switcherTrigger;
+        if (shown) shown.dataset.wsAgentPreview = "true";
       }
     }
   }
@@ -8638,7 +8652,7 @@ export class WorkspacePage {
           }
           this.syncPanelHeaderPills();
         },
-        onEngaged: () => { this.insertSurface = "quick_shell"; },
+        onEngaged: () => this.engageComposer("quick_shell"),
         onPresentationChange: (open, takesFocus) => {
           if (open) this.yieldHeaderMenusToDrawer(takesFocus);
           else this.insertSurface = "workspace";
@@ -8650,8 +8664,8 @@ export class WorkspacePage {
         },
         onStateChange: (state) => {
           this.syncQuickShellButton(state);
-          if (this.agentsMenu?.isOpen()) this.agentsMenu.sync();
-          if (this.dashboardOverlay?.isOpen) this.dashboardOverlay.syncContext();
+          if (this.agentPreviewTarget) this.applyAgentPreviewMark();
+          this.syncOpenAgentLists();
         },
         // An agent whose shell closed must not stay in the list, or keep counting
         // as waiting, until the next poll. The drawer knows already; reloading it
@@ -9015,6 +9029,7 @@ export class WorkspacePage {
           }
         },
         composerBridge: this.buildWorkspaceComposerBridge(() => this.fileDrawer),
+        insertEditors: this.insertEditors,
       });
     }
     return this.fileDrawer;
@@ -9042,6 +9057,7 @@ export class WorkspacePage {
         },
         onToast: (message) => this.showQuickShellToast(message),
         composerBridge: this.buildWorkspaceComposerBridge(() => this.notesDrawer),
+        insertEditors: this.insertEditors,
       });
       this.notesDrawer.setWorkspaceContextLabel(this.isScratch() ? undefined : this.workspaceName);
     }
@@ -9054,20 +9070,36 @@ export class WorkspacePage {
   }
 
   private focusedPaneRealm(): string | undefined {
-    if (this.insertSurface === "quick_shell") {
-      const target = this.quickShellDrawer?.activeInsertTarget();
-      if (target) return target.realm;
-    }
+    const target = this.focusedInsertTarget();
+    if (target) return target.realm;
     const pane = (this.designated ? this.panes.get(this.designated) : undefined)
       ?? this.activePaneForSplit();
     return pane?.identity?.selector.realm ?? pane?.leaf.session.realm;
   }
 
+  /** The operator went to a pane or a quick shell, so an agent reference goes to its Composer. */
+  private engageComposer(surface: "workspace" | "quick_shell"): void {
+    this.insertSurface = surface;
+    this.insertEditors.clear();
+  }
+
+  private syncOpenAgentLists(): void {
+    if (this.agentsMenu?.isOpen()) this.agentsMenu.sync();
+    if (this.dashboardOverlay?.isOpen) this.dashboardOverlay.syncContext();
+  }
+
+  private insertDisabledTitle(): string | undefined {
+    if (this.insertEditors.current()) return EDITOR_INSERT_DISABLED_TITLE;
+    return this.insertSurface === "quick_shell" ? QUICK_SHELL_INSERT_DISABLED_TITLE : undefined;
+  }
+
   /**
-   * The Composer the operator worked in last. A quick shell that takes no text
-   * gives none: the pane behind the drawer is not what they mean.
+   * The note, file or Composer the operator worked in last. A quick shell or an
+   * editor that takes no text gives none: what is behind it is not what they mean.
    */
-  private focusedInsertTarget(): AgentInsertTarget | undefined {
+  private insertDestination(): AgentInsertTarget | undefined {
+    const editor = this.insertEditors.current();
+    if (editor) return editor.target();
     if (this.insertSurface === "quick_shell") return this.quickShellDrawer?.activeInsertTarget();
     const bridge = this.buildWorkspaceComposerBridge(() => undefined);
     const scope = bridge.getDefaultTargetId?.();
@@ -9079,18 +9111,29 @@ export class WorkspacePage {
     const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
     if (!realm) return undefined;
     const source = pane.controller.activeSource();
-    // Two workspaces can show the same session in the same pane.
-    return Object.freeze({ realm, ...(source ? { source } : {}), scope: `${this.currentQuickShellScope() ?? ""}\0${scope}` });
+    return Object.freeze({ realm, ...(source ? { source } : {}), scope });
+  }
+
+  /** Two workspaces can show the same session in the same pane, and the same note beside it. */
+  private focusedInsertTarget(): AgentInsertTarget | undefined {
+    return this.stampInsertTarget(this.insertDestination());
+  }
+
+  private stampInsertTarget(target: AgentInsertTarget | undefined): AgentInsertTarget | undefined {
+    return this.insertEditors.stamp(target, this.currentQuickShellScope());
   }
 
   /**
-   * Puts an agent reference into the Composer it was meant for. Staging its file
+   * Puts an agent reference into the text it was meant for. Staging its file
    * takes a while, and the operator can have gone elsewhere: then it goes nowhere.
    */
   private insertAgentRef(text: string, expectedScope: string | undefined, beforeFocus?: () => void): AgentRefInsertResult {
-    if (!expectedScope || this.focusedInsertTarget()?.scope !== expectedScope) return "target_changed";
+    const target = this.insertDestination();
+    if (!target || this.stampInsertTarget(target)?.scope !== expectedScope || behindDialog(this.win.document)) return "target_changed";
+    const editor = this.insertEditors.current();
+    if (editor) return editor.insert(text, beforeFocus);
     const opts = { placement: "inline" as const, ...(beforeFocus ? { beforeFocus } : {}) };
-    if (this.insertSurface === "quick_shell" && this.quickShellDrawer) return this.quickShellDrawer.insertIntoActiveComposer(text, expectedScope, opts);
+    if (this.insertSurface === "quick_shell" && this.quickShellDrawer) return this.quickShellDrawer.insertIntoActiveComposer(text, target.scope, opts);
     const bridge = this.buildWorkspaceComposerBridge(() => undefined);
     return bridge.insertIntoComposer(text, bridge.getDefaultTargetId?.(), opts);
   }
@@ -9499,9 +9542,7 @@ export class WorkspacePage {
         },
         activeRealm: () => this.focusedPaneRealm(),
         getInsertTarget: () => this.focusedInsertTarget(),
-        insertDisabledTitle: () => (
-          this.insertSurface === "quick_shell" && !this.focusedInsertTarget() ? QUICK_SHELL_INSERT_DISABLED_TITLE : undefined
-        ),
+        insertDisabledTitle: () => this.focusedInsertTarget() ? undefined : this.insertDisabledTitle(),
         activeSessionScopes: () => {
           const scopes = new Set<string>();
           const snap = this.inventory.latest();
@@ -9561,6 +9602,7 @@ export class WorkspacePage {
           if (this.switcherOpen) this.renderWorkspaceSwitcherList();
         },
         onStateChange: (open: boolean) => {
+          this.insertEditors.moveOn();
           this.dashboardButton?.setAttribute("aria-expanded", String(open));
           if (!open) {
             this.syncAgentAttentionAndBadges();

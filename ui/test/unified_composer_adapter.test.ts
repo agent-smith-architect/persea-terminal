@@ -279,7 +279,7 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   assert.equal(
     describeAgentRefInsertFailure("recovery_pending"),
     "Finish composer draft recovery in the terminal first",
-    "recovery_pending must not misreport Target pane changed",
+    "recovery_pending must not misreport Target changed",
   );
   assert.equal(
     describeAgentRefInsertFailure("too_large"),
@@ -288,7 +288,7 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   );
   assert.equal(
     describeAgentRefInsertFailure("target_changed"),
-    "Target pane changed — insertion cancelled",
+    "Target changed — insertion cancelled",
     "target_changed keeps exact mismatch message",
   );
   assert.equal(

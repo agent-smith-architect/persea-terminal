@@ -368,6 +368,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   onOpenNotes?: UnifiedTerminalPageOptions["onOpenNotes"];
+  insertEditors?: UnifiedTerminalPageOptions["insertEditors"];
   onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   observer?: UnifiedPaneObserver;
@@ -652,6 +653,7 @@ export class UnifiedPaneController {
       ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
       ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
       ...(options.onOpenNotes ? { onOpenNotes: options.onOpenNotes } : {}),
+      ...(options.insertEditors ? { insertEditors: options.insertEditors } : {}),
       ...(options.onQuickShell ? { onQuickShell: options.onQuickShell } : {}),
       ...(options.onSleepPane ? { onSleepPane: options.onSleepPane } : {}),
       ...(options.onOpenAgent ? { onOpenAgent: options.onOpenAgent } : {}),
@@ -1039,6 +1041,10 @@ export class UnifiedPaneController {
   setQuickShellState(state: UnifiedQuickShellUIState): void {
     if (this.disposed) return;
     this.page.setQuickShellState(state);
+  }
+
+  syncAgentLists(): void {
+    if (!this.disposed) this.page.syncAgentLists();
   }
 
   quickShellsChanged(): void {

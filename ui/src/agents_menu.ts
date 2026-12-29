@@ -77,7 +77,10 @@ export type AgentsMenuSummary = Readonly<{
 
 export type AgentsMenuPreviewTarget = Readonly<{
   scope: string;
+  /** Set when it is in another saved workspace. */
   workspaceId?: string;
+  /** It runs in a quick shell, not in a pane. */
+  quickShell?: true;
 }>;
 
 /** The quick shells that run an agent, and how this page opens one. */
@@ -805,7 +808,7 @@ export class AgentsMenu {
   }
 
   private emitPreviewTarget(target?: AgentsMenuPreviewTarget): void {
-    const key = target ? `${target.scope}|${target.workspaceId ?? ""}` : "";
+    const key = target ? `${target.scope}|${target.workspaceId ?? ""}|${target.quickShell ?? ""}` : "";
     if (key === this.lastEmittedPreviewKey) return;
     this.lastEmittedPreviewKey = key;
     this.options.onPreviewTarget?.(target);
@@ -1857,12 +1860,16 @@ export class AgentsMenu {
         seenScopes.add(scope);
         nextOrderedScopes.push(scope);
         this.rowGroupByScope.set(scope, group);
-        if (group.kind === "current") {
+        if (place) {
+          // One without a label is in the Quick Shell of this page. A shell of a
+          // page that cannot be opened from here is nowhere on screen.
+          if (!place.label || place.workspaceId) {
+            this.previewTargetByNavKey.set(scope, Object.freeze({ scope, quickShell: true, ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}) }));
+          }
+        } else if (group.kind === "current") {
           this.previewTargetByNavKey.set(scope, Object.freeze({ scope }));
         } else if (group.kind === "saved" && group.workspaceId) {
           this.previewTargetByNavKey.set(scope, Object.freeze({ scope, workspaceId: group.workspaceId }));
-        } else if (place?.workspaceId) {
-          this.previewTargetByNavKey.set(scope, Object.freeze({ scope, workspaceId: place.workspaceId }));
         }
 
         const isWorkspaceHost = this.options.host === "workspace";
