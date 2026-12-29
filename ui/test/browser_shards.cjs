@@ -76,9 +76,13 @@ const shards = {
   ],
   "workspace:shells": [
     run("workspace_ux", "chromium"),
+    // Each Quick Shell suite runs 4 internal browser lanes by default; cap each
+    // overlapped side to 2 lanes so 2-vCPU CI runners stay at 4 total browsers
+    // instead of thrashing 8 concurrent WebKit/Chromium contexts.
     parallel(
-      [...both("quick_shell_split")],
-      [...both("quick_shell_arrange"), ...both("quick_shell_keep")],
+      both("quick_shell_split").map(t => ({ ...t, env: { ...t.env, PERSEA_QUICK_SHELL_LANES: "2" } })),
+      [...both("quick_shell_arrange"), ...both("quick_shell_keep")]
+        .map(t => ({ ...t, env: { ...t.env, PERSEA_QUICK_SHELL_LANES: "2" } })),
     ),
   ],
   "workspace:runtime": [

@@ -1053,8 +1053,9 @@ async function contrast(browser, fixture, watched) {
       await fixture.close();
     }
   };
+  const laneCount = Math.max(1, Math.min(4, Number(process.env.PERSEA_QUICK_SHELL_LANES) || 4));
   try {
-    await Promise.all([lane(), lane(), lane(), lane()]);
+    await Promise.all(Array.from({ length: laneCount }, () => lane()));
   } finally {
     await browser.close();
   }
