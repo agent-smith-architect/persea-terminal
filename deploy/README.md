@@ -559,7 +559,7 @@ itself.
 ```
 
 The front stores them in `composer-state.json` beside `preferences.json`, owner-only
-and in plain text, at most 512 KiB. No other store may use that path. A text
+and in plain text, at most 8 MiB. No other store may use that path. A text
 expires that many days after it was last saved or inserted, also when no browser
 is open. Text written before this was turned on stays in the browser that has it.
 
@@ -572,7 +572,9 @@ fills that with what the old one held.
 
 **Rollback.** `deploy/rollback.sh` restores the earlier release with its own front
 configuration. A release from before this feature neither reads nor expires
-`composer-state.json`, so the file stays as it is. If you do not intend to return to
+`composer-state.json`, so the file stays as it is; an earlier release with the
+smaller store limits (512 KiB / 200 prompts) treats a larger file as unavailable
+while keeping browser-local copies intact. If you do not intend to return to
 the newer release, remove it, or turn the feature off and install before you roll back:
 
 ```sh

@@ -113,7 +113,7 @@ func (f composerFile) apply(op composerOp, now, cutoff int64, session composerSe
 	if op.SeenRev < f.FloorRev || op.Kind == composerOpInsert && op.At < cutoff {
 		return answer(composerTooOld, true), nil
 	}
-	if composerEncodedLen(op.Text) > composerTextMaxBytes {
+	if composerTextLen(op.Text) > composerTextMaxBytes {
 		return answer(composerTooLarge, true), nil
 	}
 
@@ -201,14 +201,20 @@ func (f *composerFile) addEntry(id, recordID, text, state string, at int64) {
 // that adds one of them may still be on its way. It reports whether an ID was
 // not known here, so that the page reads the list again.
 func (f *composerFile) deleteEntries(ids []string) (unknown bool) {
+	wanted := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if i := f.entry(id); i >= 0 {
-			f.History = slices.Delete(f.History, i, i+1)
-		} else {
-			unknown = true
-		}
-		if !f.deleted(id) {
+		wanted[id] = true
+	}
+	before := len(f.History)
+	f.History = slices.DeleteFunc(f.History, func(e composerEntry) bool { return wanted[e.HistoryID] })
+	unknown = before-len(f.History) < len(wanted)
+	for _, m := range f.Deleted {
+		delete(wanted, m.ID)
+	}
+	for _, id := range ids {
+		if wanted[id] {
 			f.Deleted = append(f.Deleted, composerMark{ID: id, Rev: f.Rev})
+			delete(wanted, id)
 		}
 	}
 	return unknown

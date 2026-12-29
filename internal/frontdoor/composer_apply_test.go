@@ -51,23 +51,30 @@ func TestComposerRepeatedSaveNeverReplacesANewerDraft(t *testing.T) {
 // size. A repeat from before then must neither replace the newer draft nor hide
 // it, and a save that an Insert superseded must not come back.
 func TestComposerRepeatAfterTheMarksWereEvicted(t *testing.T) {
-	big := escapeHeavy(120 << 10)
+	t.Parallel()
 	for name, fill := range map[string]func(f *composerFixture){
 		"by count": func(f *composerFixture) {
-			for i := 0; i < composerMaxApplied; i++ {
-				f.send(deleteOp(fmt.Sprintf("x%d", i), "none"))
-			}
+			f.fill(composerMaxApplied, func(i int) composerOp { return deleteOp(fmt.Sprintf("x%d", i), "none") })
 		},
 		"by size": func(f *composerFixture) {
-			for i := 0; i < 4; i++ {
-				if got := f.one(draftOp(fmt.Sprintf("big%d", i), 10+i, f.state.Rev, 0, big)); got.Status != composerApplied {
-					f.t.Fatalf("filling: %+v", got)
+			session := 10
+			for _, bytes := range []int{500 << 10, 50 << 10, 5 << 10} {
+				ops := []composerOp{}
+				for ; len(ops) < 20; session++ {
+					ops = append(ops, draftOp(fmt.Sprintf("big%d", session), session, f.state.Rev, 0, escapeHeavy(bytes)))
+				}
+				if results := f.send(ops...).Results; results[0].Status != composerApplied || results[19].Status != composerFull {
+					f.t.Fatalf("filling with %d bytes: %+v", bytes, results)
 				}
 			}
-			for i := 0; f.one(draftOp(fmt.Sprintf("more%d", i), 20+i, f.state.Rev, 0, escapeHeavy(1<<10))).Status == composerApplied; i++ {
+			mark := composerMark{ID: strings.Repeat("p", 64), Rev: f.state.Rev + 1}
+			pad := make([]string, max(1, (composerFileMaxBytes-f.state.size())/(mark.size()+1)-1))
+			for i := range pad {
+				pad[i] = fmt.Sprintf("p%063d", i)
 			}
+			f.send(deleteOp("pad", pad...))
 			// A deletion always has room, and its marks need some.
-			for i := 0; i < 100 && f.state.applied("late"); i++ {
+			for i := 0; i < 20 && f.state.applied("late"); i++ {
 				f.send(deleteOp(fmt.Sprintf("x%d", i), fmt.Sprintf("none%d", i)))
 			}
 			if len(f.state.Applied) < 10 {
@@ -378,7 +385,7 @@ func TestComposerForgottenDeletionsStillHold(t *testing.T) {
 	seen := f.state.Rev
 	f.send(deleteOp("x", "h1"))
 	for i := 0; len(f.state.Deleted) < composerMaxDeleted || f.state.deleted("h1"); i++ {
-		ids := make([]string, 100)
+		ids := make([]string, composerMaxHistory)
 		for j := range ids {
 			ids[j] = fmt.Sprintf("other-%d-%d", i, j)
 		}

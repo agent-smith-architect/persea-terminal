@@ -18,18 +18,27 @@ export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
 // A fetch that settles within deadlineMs. The caller's own signal still
 // cancels it. The body is read to the end inside the deadline; the returned
 // response keeps its copy (Response.clone tees the stream), so callers read it
-// as usual and that read can no longer stall.
-export function boundedFetchWithin(deadlineMs: number, fetcher: Fetch = (input, init) => globalThis.fetch(input, init)): Fetch {
+// as usual and that read can no longer stall. A reply that can be large gets a
+// bodyDeadlineMs of its own: a dead link still shows within deadlineMs, because
+// no reply begins.
+export function boundedFetchWithin(
+  deadlineMs: number, fetcher: Fetch = (input, init) => globalThis.fetch(input, init), bodyDeadlineMs?: number,
+): Fetch {
   return async (input, init = {}) => {
     const controller = new AbortController();
     // As in fetch, a signal given in init (even null) replaces the Request's.
     const parent = init.signal !== undefined ? init.signal ?? undefined : input instanceof Request ? input.signal : undefined;
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, deadlineMs);
+    const expire = () => { timedOut = true; controller.abort(); };
+    let timer = setTimeout(expire, deadlineMs);
     const relay = () => controller.abort(parent?.reason);
     if (parent?.aborted) relay(); else parent?.addEventListener("abort", relay, { once: true });
     try {
       const response = await fetcher(input, { ...init, signal: controller.signal });
+      if (bodyDeadlineMs !== undefined) {
+        clearTimeout(timer);
+        timer = setTimeout(expire, bodyDeadlineMs);
+      }
       await response.clone().arrayBuffer();
       return response;
     } catch (error) {

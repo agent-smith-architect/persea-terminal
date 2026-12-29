@@ -622,6 +622,24 @@
   background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 4%, var(--persea-chrome-bg, #1b1e25));
   overflow: hidden;
 }
+.attachment-page__composer-history-more {
+  flex: none;
+}
+.attachment-page__composer-history-more > button {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: 0.3rem 0.5rem;
+  border: 1px dashed color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 24%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.45rem;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font: 600 0.75rem/1.2 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .attachment-page__composer-history-load {
   flex: 1 1 auto;
   min-width: 0;
@@ -705,6 +723,7 @@
 @media (hover: hover) {
   .attachment-page__composer-history-tab:hover,
   .attachment-page__composer-history-clear:hover,
+  .attachment-page__composer-history-more > button:hover,
   .attachment-page__composer-history-close:hover {
     background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, var(--persea-chrome-bg, #1b1e25));
     color: var(--persea-chrome-fg, #f3f4f6);
@@ -746,6 +765,7 @@
 .attachment-page__composer-history-clear:focus-visible,
 .attachment-page__composer-history-close:focus-visible,
 .attachment-page__composer-history-load:focus-visible,
+.attachment-page__composer-history-more > button:focus-visible,
 .attachment-page__composer-history-action:focus-visible {
   outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: -2px;

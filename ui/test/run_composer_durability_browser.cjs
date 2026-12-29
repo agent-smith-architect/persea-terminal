@@ -727,6 +727,51 @@ async function productReload(browser, fixture, watched, contextOptions, name, op
   }
 }
 
+// More prompts than a phone draws at once.
+async function longList(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(origin);
+  const { context, page } = await openPage(browser, PHONE, watched);
+  try {
+    await context.addInitScript((prefix) => {
+      for (let i = 0; i < 150; i += 1) {
+        const entry = { id: `p${i}`, scope: "another session", text: `prompt ${i}`, insertedAt: Date.now() - i * 1_000, state: "sent" };
+        localStorage.setItem(prefix + entry.id, JSON.stringify(entry));
+      }
+    }, HISTORY);
+    await openStandalone(page, origin);
+    await page.getByRole("button", { name: "Open composer" }).first().click();
+    await page.locator(BOX).waitFor({ state: "visible" });
+    if (!await page.locator(RECENT).isVisible()) await page.locator(".composer-more").click();
+    await page.locator(RECENT).click();
+    const more = page.locator(".attachment-page__composer-history-more > button");
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await more.scrollIntoViewIfNeeded();
+      const shape = await more.evaluate((button) => {
+        const list = button.closest("ul");
+        const [own, around, clear, close] = [button, list, ...list.parentElement.querySelectorAll(".attachment-page__composer-history-header-actions > button")].map((node) => node.getBoundingClientRect());
+        return {
+          text: button.textContent, tall: own.height >= 44, wide: own.width > around.width - 24, inside: own.left >= around.left && own.right <= around.right && own.bottom <= around.bottom,
+          fits: button.scrollWidth <= button.clientWidth && list.scrollWidth <= list.clientWidth, header: clear.top === close.top && close.right <= around.right,
+          lines: list.parentElement.querySelector(".attachment-page__composer-history-tabs").getBoundingClientRect().top === close.top ? 1 : 2,
+        };
+      });
+      assert.deepEqual(shape, { text: "Show more (50 older)", tall: true, wide: true, inside: true, fits: true, header: true, lines: width === 390 ? 1 : 2 }, `${width} px wide`);
+      if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `more-${width}-${ENGINE}.png`) });
+    }
+    const list = page.locator(".attachment-page__composer-history-list");
+    const beforeScroll = await list.evaluate((el) => el.scrollTop);
+    assert.ok(beforeScroll > 0, `styled list must be scrolled before Show more (got ${beforeScroll})`);
+    await more.click();
+    const afterScroll = await list.evaluate((el) => el.scrollTop);
+    assert.ok(Math.abs(afterScroll - beforeScroll) < 60, `scroll offset must stay near ${beforeScroll} (got ${afterScroll})`);
+    assert.deepEqual([await page.locator(ROWS).count(), await more.count()], [150, 0], "the rest is shown");
+  } finally {
+    await context.close();
+  }
+}
+
 async function keepWithDraft(browser, fixture, watched) {
   const { origin } = fixture;
   await seed(origin);
@@ -763,7 +808,7 @@ const alone = {
 const product = {
   productReload: (...args) => productReload(...args, DESKTOP, "workspace", (page, origin) => openWorkspace(page, origin, 1)),
   productReloadPhone: (...args) => productReload(...args, PHONE, "phone", openStandalone),
-  keepWithDraft,
+  keepWithDraft, longList,
 };
 
 (async () => {

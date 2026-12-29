@@ -1,8 +1,12 @@
 package frontdoor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +16,7 @@ import (
 	"time"
 
 	"persea-terminal/internal/config"
+	"persea-terminal/internal/terminal"
 )
 
 const composerRoute = "http://localhost/api/composer-state"
@@ -28,7 +33,7 @@ func composerGet(t *testing.T, s *Server, etag string) *httptest.ResponseRecorde
 func TestComposerStateRoutes(t *testing.T) {
 	s := composerServer(t, nil)
 	first := composerGet(t, s, "")
-	if first.Code != 200 || first.Header().Get("Cache-Control") != "no-store" || first.Header().Get("ETag") != `"`+s.composer.etag()+`"` {
+	if first.Code != 200 || first.Header().Get("Cache-Control") != "no-store" || first.Header().Get("ETag") != `W/"`+s.composer.etag()+`"` {
 		t.Fatalf("get=%d %v %s", first.Code, first.Header(), first.Body.String())
 	}
 	if want := `{"store_gen":"` + s.composer.state.StoreGen + `","rev":0,"records":[],"history":[]}`; first.Body.String() != want {
@@ -50,6 +55,118 @@ func TestComposerStateRoutes(t *testing.T) {
 	}
 	if _, internal := view.Records[0]["draft_op"]; internal || len(view.Records[0]) != 6 || len(view.History[0]) != 5 || view.History[0]["state"] != composerUncertain {
 		t.Fatalf("view %s", changed.Body.String())
+	}
+}
+
+func TestComposerStateIsCompressed(t *testing.T) {
+	s := composerServer(t, nil)
+	get := func(encoding, etag string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := ergoRequest(t, s, "GET", composerRoute, "", nil, func(r *http.Request) {
+			if encoding != "" {
+				r.Header.Set("Accept-Encoding", encoding)
+			}
+			if etag != "" {
+				r.Header.Set("If-None-Match", etag)
+			}
+		})
+		if w.Header().Get("Vary") != "Accept-Encoding" || w.Header().Get("ETag") != `W/"`+s.composer.etag()+`"` || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%q: headers %v", encoding, w.Header())
+		}
+		return w
+	}
+	if w := get("gzip", ""); w.Code != 200 || w.Header().Get("Content-Encoding") != "" || !json.Valid(w.Body.Bytes()) {
+		t.Fatalf("a short state: %d %v", w.Code, w.Header())
+	}
+	// The longest Insert, of quotes only: twice as long as JSON.
+	longest := strings.Repeat(`"`, terminal.MaxInputBytes)
+	posted := composerPost(t, s, composerOp{OpID: "o1", Kind: composerOpInsert, Scope: composerScope(1), HistoryID: "h1", Text: longest, State: composerSent, At: time.Now().UnixMilli()})
+	if posted.Results[0].Status != composerApplied {
+		t.Fatalf("%+v", posted)
+	}
+	plain := get("", "")
+	var view composerStateView
+	if plain.Code != 200 || plain.Header().Get("Content-Encoding") != "" || json.Unmarshal(plain.Body.Bytes(), &view) != nil || len(view.History) != 1 || view.History[0].Text != longest {
+		t.Fatalf("uncompressed: %d %v", plain.Code, plain.Header())
+	}
+	for encoding, compressed := range map[string]bool{
+		"gzip": true, "br, gzip;q=0.5": true, "GZIP": true, "*": true, "gzip, deflate, br, zstd": true,
+		"gzip;q=0": false, "*, gzip;q=0": false, "br": false, "identity": false, "gzip;q=x": false,
+	} {
+		w := get(encoding, `"other.1"`)
+		body := w.Body.Bytes()
+		if compressed {
+			if w.Header().Get("Content-Encoding") != "gzip" || len(body) > plain.Body.Len()/2 || !gzipDecodesTo(body, plain.Body.Bytes()) {
+				t.Fatalf("%q: %d bytes, %v", encoding, len(body), w.Header())
+			}
+		} else if w.Header().Get("Content-Encoding") != "" || !bytes.Equal(body, plain.Body.Bytes()) {
+			t.Fatalf("%q: %d bytes, %v", encoding, len(body), w.Header())
+		}
+		if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("%q: %d %v", encoding, w.Code, w.Header())
+		}
+		for _, tag := range []string{w.Header().Get("ETag"), `"` + s.composer.etag() + `"`} {
+			if same := get(encoding, tag); same.Code != http.StatusNotModified || same.Body.Len() != 0 || same.Header().Get("Content-Encoding") != "" {
+				t.Fatalf("%q (%s): revalidation %d, %d bytes, %v", encoding, tag, same.Code, same.Body.Len(), same.Header())
+			}
+		}
+	}
+}
+
+// A phone on a slow link takes longer for a full state, and for a long request,
+// than the server allows for anything else.
+func TestComposerStateOutlastsTheServerTimeouts(t *testing.T) {
+	s := composerServer(t, nil)
+	next := s.composer.next()
+	text := strings.Repeat("t", composerTextMaxBytes)
+	for i := 0; next.size() < composerFileMaxBytes-composerTextMaxBytes-1024; i++ {
+		next.addEntry(fmt.Sprintf("h%d", i), "", text, composerSent, time.Now().UnixMilli())
+	}
+	if err := s.composer.commit(next); err != nil {
+		t.Fatal(err)
+	}
+	const timeout = 100 * time.Millisecond
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: s.handler(), ReadHeaderTimeout: time.Second, ReadTimeout: timeout, WriteTimeout: timeout, ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+		_ = conn.(*net.TCPConn).SetWriteBuffer(64 << 10)
+		return context.WithValue(ctx, ingressKey{}, ingressIdentity{uid: s.cfg.Ingress.PeerUID})
+	}}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableCompression: true}}
+	exchange := func(method string, body io.Reader) []byte {
+		t.Helper()
+		r, _ := http.NewRequest(method, "http://"+listener.Addr().String()+"/api/composer-state", body)
+		r.Host = "localhost"
+		for name, value := range map[string]string{
+			"X-Forwarded-Host": s.cfg.Ingress.CanonicalHost, "X-Forwarded-Proto": "http", "Tailscale-User-Login": s.cfg.Ingress.OperatorLogin,
+			"Origin": externalOrigin(s.cfg.Ingress), "Sec-Fetch-Site": "same-origin", "Cookie": csrfCookie + "=" + ergoCSRF, "X-Persea-CSRF": ergoCSRF, "Content-Type": "application/json",
+		} {
+			r.Header.Set(name, value)
+		}
+		w, err := client.Do(r)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		defer w.Body.Close()
+		time.Sleep(3 * timeout)
+		read, err := io.ReadAll(w.Body)
+		if err != nil || w.StatusCode != 200 {
+			t.Fatalf("%s: %d after %d bytes: %v", method, w.StatusCode, len(read), err)
+		}
+		return read
+	}
+	var view composerStateView
+	if err := json.Unmarshal(exchange("GET", nil), &view); err != nil || len(view.History) != len(next.History) {
+		t.Fatalf("%d of %d prompts: %v", len(view.History), len(next.History), err)
+	}
+	body, _ := json.Marshal(composerRequest{StoreGen: view.StoreGen, KnownRev: view.Rev, Ops: []composerOp{{OpID: "o1", Kind: composerOpDraft, Scope: composerScope(1), Text: "slow"}}})
+	exchange("POST", &slowChunkReader{data: body, chunk: len(body)/4 + 1, delay: timeout})
+	if len(s.composer.state.Records) != 1 {
+		t.Fatal("the slow request changed nothing")
 	}
 }
 
@@ -91,6 +208,7 @@ func TestComposerStateRouteRefusals(t *testing.T) {
 		"malformed ID":        body(strings.Replace(op, `"o1"`, `"a b"`, 1)),
 		"insert, no state":    body(`{"op_id":"o1","kind":"insert","scope":` + jsonString(composerScope(1)) + `,"text":"x","history_id":"h","at":1}`),
 		"insert, blank text":  body(`{"op_id":"o1","kind":"insert","scope":` + jsonString(composerScope(1)) + `,"text":" ","history_id":"h","at":1,"state":"sent"}`),
+		"delete, 1001 IDs":    body(`{"op_id":"o1","kind":"delete","history_ids":["` + strings.Repeat(`h","`, composerMaxHistory) + `h"]}`),
 		"delete, no IDs":      body(`{"op_id":"o1","kind":"delete","history_ids":[]}`),
 		"one bad, one good":   body(op + `,{"op_id":"o2","kind":"nope"}`),
 		"no generation":       `{"known_rev":0,"ops":[` + op + `]}`,

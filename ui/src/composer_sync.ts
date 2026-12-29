@@ -1,7 +1,7 @@
-import { boundedFetch, type Fetch } from "./bounded_fetch";
+import { REQUEST_DEADLINE_MS, boundedFetch, boundedFetchWithin, type Fetch } from "./bounded_fetch";
 import {
-  MAX_COMPOSER_SHARED_TEXT_BYTES as MAX_TEXT_BYTES,
   NOT_SYNCED,
+  fitsServerCopy,
   forgetServerDrafts,
   holdDraftRemoval,
   jsonBytes,
@@ -63,12 +63,32 @@ const ACTIVE_MS = 10_000;
 
 // The server's limits: operations and bytes in one request.
 const MAX_OPS = 32;
-const MAX_BODY_BYTES = 500 * 1024;
-const MAX_DELETIONS = 200;
+const MAX_BODY_BYTES = 1000 * 1024;
+const MAX_DELETIONS = 1000;
 const MAX_SUPERSEDED = 16;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 // Beside a Notes save of up to 60 KiB, browsers accept little more.
 const LEAVE_MAX_BYTES = 16 * 1024;
+// So that a long Clear goes at least in part.
+const LEAVE_MAX_DELETIONS = 200;
+
+// A phone link of 50 KiB/s carries even an incompressible 8 MiB state (~164 s)
+// and the largest 1 MiB request (~20 s). The server waits as long (composerTransferTimeout).
+const LARGE_BODY = 256 * 1024;
+const bodyEncoder = new TextEncoder();
+const readState = boundedFetchWithin(REQUEST_DEADLINE_MS, undefined, 180_000);
+const sendLarge = boundedFetchWithin(30_000);
+
+/** Whether a serialized POST body exceeds the small-request timeout budget in UTF-8 bytes. */
+export function isLargeComposerBody(body: string): boolean {
+  if (body.length > LARGE_BODY) return true;
+  return body.length * 3 > LARGE_BODY && bodyEncoder.encode(body).byteLength > LARGE_BODY;
+}
+
+const composerFetch: Fetch = (input, init) => {
+  if (init?.method !== "POST") return readState(input, init);
+  return (typeof init.body === "string" && isLargeComposerBody(init.body) ? sendLarge : boundedFetch)(input, init);
+};
 
 type ServerRecord = Readonly<{ record_id: string; scope: string; name: string; draft: string; draft_rev: number; touched_at: number }>;
 type ServerPrompt = Readonly<{ history_id: string; record_id: string; text: string; state: ComposerHistoryState; at: number }>;
@@ -172,7 +192,7 @@ class ComposerSync implements ComposerSyncPort {
   private timer: number | undefined;
   waiting = false;
 
-  constructor({ days, fetcher = boundedFetch, delays }: ComposerSyncOptions, known: ComposerTextStamp) {
+  constructor({ days, fetcher = composerFetch, delays }: ComposerSyncOptions, known: ComposerTextStamp) {
     this.days = days;
     this.fetcher = fetcher;
     this.delays = { ...DELAYS, ...delays };
@@ -355,7 +375,7 @@ class ComposerSync implements ComposerSyncPort {
     this.heard = Math.max(this.known.seenRev, newestSeenRevision(this.known.storeGen));
     const response = await this.fetcher(STATE_URL, {
       cache: "no-store", credentials: "same-origin", redirect: "error",
-      ...(snapshot ? { headers: { "If-None-Match": `"${snapshot.store_gen}.${snapshot.rev}"` } } : {}),
+      ...(snapshot ? { headers: { "If-None-Match": `W/"${snapshot.store_gen}.${snapshot.rev}"` } } : {}),
     });
     if (response.status !== 304 && !response.ok) throw new Error(`composer state is unavailable (${response.status})`);
     const next = response.status === 304 ? snapshot! : parseSnapshot(await response.json());
@@ -497,7 +517,7 @@ class ComposerSync implements ComposerSyncPort {
       const key = promptKey(prompt);
       if (this.refused.has(key) || this.confirmed.has(key)) continue;
       const opId = insertOpId(id, state);
-      if (!ID.test(opId) || jsonBytes(text) > MAX_TEXT_BYTES) {
+      if (!ID.test(opId) || !fitsServerCopy(text)) {
         this.refusePrompt(prompt);
         continue;
       }
@@ -518,8 +538,9 @@ class ComposerSync implements ComposerSyncPort {
     for (const id of ids) this.sentPending.delete(id);
     const returned = [...this.sentPending].filter((id) => !ids.has(id) && !pending.some((insert) => insert.id === id));
     const deletions = [...new Set([...deleted, ...returned])].filter((id) => ID.test(id) && !this.confirmed.has(deletionKey(id)));
-    for (let from = 0; from < deletions.length; from += MAX_DELETIONS) {
-      add({ op_id: newComposerHistoryId(), kind: "delete", seen_rev: seenRev, history_ids: deletions.slice(from, from + MAX_DELETIONS) });
+    const atOnce = leaving ? LEAVE_MAX_DELETIONS : MAX_DELETIONS;
+    for (let from = 0; from < deletions.length; from += atOnce) {
+      add({ op_id: newComposerHistoryId(), kind: "delete", seen_rev: seenRev, history_ids: deletions.slice(from, from + atOnce) });
     }
 
     for (const [recordId, { scope, rev, opId }] of this.removals) {
@@ -541,7 +562,7 @@ class ComposerSync implements ComposerSyncPort {
         this.drafts.delete(scope);
         continue;
       }
-      if (jsonBytes(draft.text) > MAX_TEXT_BYTES) {
+      if (!fitsServerCopy(draft.text)) {
         this.refuseDraft(scope);
         this.drafts.delete(scope);
         continue;

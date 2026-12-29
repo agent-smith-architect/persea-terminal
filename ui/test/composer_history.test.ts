@@ -139,10 +139,10 @@ const BASE_TIME = 1_750_000_000_000;
   assert(all[0]?.text === `prompt-${COMPOSER_HISTORY_MAX_ENTRIES + 4}`, "newest entry must be retained");
   assert(all[all.length - 1]?.text === "prompt-5", "oldest entries beyond cap must be evicted");
 
-  // The most that a server copy takes: 128 KiB as JSON, quotes and escapes included.
+  // The most that a server copy takes: 512 KiB as JSON. That is every Insert of 256 KiB.
   for (const [text, listed] of [
-    ["x".repeat(65_537), true], ["x".repeat(131_070), true], ["x".repeat(131_071), false],
-    ["\"".repeat(65_535), true], ["\"".repeat(65_536), false], ["\u6f22".repeat(43_690), true], ["\u6f22".repeat(43_691), false],
+    ["x".repeat(262_144), true], ["\"".repeat(262_144), true], ["\"".repeat(262_145), false],
+    ["\n".repeat(262_143) + "x", true], ["\u6f22".repeat(87_381), true], ["x".repeat(524_288), true], ["x".repeat(524_289), false],
   ] as const) {
     const own = createComposerHistoryCache();
     const entry = recordComposerHistory(text, "s1", { nowMs: BASE_TIME + 300_000, storage: new MemoryStorage(), cache: own });
@@ -159,6 +159,15 @@ const BASE_TIME = 1_750_000_000_000;
   assert(raw.length * 2 <= COMPOSER_HISTORY_MAX_STORAGE_BYTES, "persisted JSON must stay within total byte budget");
   const bigEntries = listComposerHistory({ scope: "s1", filter: "all", nowMs: BASE_TIME + 12_000, storage: bigStorage, cache: bigCache });
   assert(bigEntries.length === 9 && bigEntries[0]?.text.startsWith("11-") && bigEntries[8]?.text.startsWith("3-"), "newest large entries must survive byte-budget eviction");
+
+  // What a server copy has can be listed from there: it goes before older ones that only this browser has.
+  const mixed = new MemoryStorage();
+  const half = COMPOSER_HISTORY_MAX_ENTRIES / 2;
+  for (let i = 0; i < COMPOSER_HISTORY_MAX_ENTRIES + half; i += 1) {
+    mixed.put({ id: `m${i}`, scope: "s1", text: `m${i}`, insertedAt: BASE_TIME + i, state: "sent", ...(i < half ? {} : { storeGen: "g1", seenRev: 1, synced: true }) });
+  }
+  const left = listComposerHistory({ scope: "s1", nowMs: BASE_TIME + 1_000, storage: mixed, cache: createComposerHistoryCache() }).map(({ text }) => text);
+  assert(left.length === COMPOSER_HISTORY_MAX_ENTRIES && left.includes("m0") && left.includes(`m${half + half}`) && !left.includes(`m${half + half - 1}`), `the only copies stay: ${left.slice(-3).join()}`);
 }
 
 // 5. Single-entry removal and scoped vs full clear.
@@ -282,6 +291,11 @@ const BASE_TIME = 1_750_000_000_000;
   const longText = "a".repeat(COMPOSER_HISTORY_PREVIEW_MAX_CHARS + 50);
   const preview = formatComposerHistoryPreview(longText);
   assert(preview.length === COMPOSER_HISTORY_PREVIEW_MAX_CHARS && preview.endsWith("\u2026"), "preview must truncate long entries with ellipsis");
+  // Characters of two UTF-16 units, at, one over and far over the limit.
+  const rockets = (count: number): string => "\ud83d\ude80".repeat(count);
+  assert(formatComposerHistoryPreview(rockets(8), 8) === rockets(8), "a text of the limit is whole");
+  for (const count of [9, 10, 5_000]) assert(formatComposerHistoryPreview(rockets(count), 8) === `${rockets(7)}\u2026`, `${count} characters are cut between two of them`);
+  assert(formatComposerHistoryMeta({ text: `${rockets(3)}\n\ud83d\ud83dx\n`, insertedAt: BASE_TIME }, BASE_TIME) === "just now \u00b7 3 lines \u00b7 8 ch", "half a pair counts as one");
 }
 
 // 12. A delete that finds no room still takes the text out of storage.
@@ -374,8 +388,13 @@ const insert = (id: string, text: string, startedAt: number, scope = "s1") => ({
     assert(entry?.text === text && entry.state === "uncertain", "an Insert that was accepted must be recovered whatever its text is");
     assert(listComposerInserts({ primary: crashed, fallback: null, now: () => BASE_TIME + 3_000 }).length === 0, "and is then settled");
   }
-  assert(recordComposerHistory("l".repeat(262_144), "s1", options(3_000)) === undefined, "a sent prompt keeps the shorter limit");
-  assert(states(options(4_000)).split(":").length === 2, "but must not stay listed as unsent");
+  assert(recordComposerHistory("l".repeat(262_144), "s1", options(3_000))?.state === "sent", "a sent one can be kept too");
+  assert(listComposerHistory({ scope: "s1", ...options(3_001) }).filter(({ text }) => text.startsWith("l")).length === 1, "once");
+  // No Insert is this long. A text that no server copy takes is listed only while the terminal may not have it.
+  const tooLong = "\u0001".repeat(90_000);
+  assert(recordUnsentComposerPrompt(tooLong, "s1", options(4_000)), "unsent, it is kept");
+  assert(recordComposerHistory(tooLong, "s1", options(4_001)) === undefined, "sent, it is not");
+  assert(!listComposerHistory({ scope: "s1", ...options(4_002) }).some(({ text }) => text === tooLong), "and must not stay listed as unsent");
 }
 
 // 16. The caller hears when a prompt could not be stored, and when there is nothing to store.
@@ -447,8 +466,13 @@ const insert = (id: string, text: string, startedAt: number, scope = "s1") => ({
   for (let i = 0; i < COMPOSER_HISTORY_MAX_DELETED + 5; i += 1) storage.data.set(`${COMPOSER_HISTORY_PREFIX}d${i}`, JSON.stringify({ deletedAt: BASE_TIME + i }));
   listComposerHistory({ scope: "s1", ...options(2_000) });
   assert(storage.data.size === COMPOSER_HISTORY_MAX_DELETED && !storage.data.has(`${COMPOSER_HISTORY_PREFIX}d4`), "the oldest go first");
-  listComposerHistory({ scope: "s1", ...options(COMPOSER_HISTORY_MAX_AGE_MS + 5_000) });
+  listComposerHistory({ scope: "s1", ...options(COMPOSER_HISTORY_MAX_AGE_MS + 9_000) });
   assert(storage.data.size === 0, "all of them expire with the text they mark");
+  // One that a server copy still has to hear of outlives newer ones that it knows.
+  storage.data.set(`${COMPOSER_HISTORY_PREFIX}unsent`, JSON.stringify({ deletedAt: BASE_TIME, storeGen: "g1", seenRev: 1 }));
+  for (let i = 0; i < COMPOSER_HISTORY_MAX_DELETED; i += 1) storage.data.set(`${COMPOSER_HISTORY_PREFIX}d${i}`, JSON.stringify({ deletedAt: BASE_TIME + 1 + i }));
+  listComposerHistory({ scope: "s1", ...options(5_000) });
+  assert(storage.data.size === COMPOSER_HISTORY_MAX_DELETED && storage.data.has(`${COMPOSER_HISTORY_PREFIX}unsent`) && !storage.data.has(`${COMPOSER_HISTORY_PREFIX}d0`), "an unsent deletion stays");
 }
 
 // 20. A held Insert goes only once its entry is stored.

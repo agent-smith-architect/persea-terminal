@@ -285,6 +285,9 @@ const SAVE_DEBOUNCE_MS = 200;
 // Steady typing never pauses for the debounce; it is saved at least this often.
 const SAVE_MAX_WAIT_MS = 1_000;
 const HISTORY_CLEAR_ARM_GUARD_MS = 400;
+// A server copy can list 1,000 prompts: more rows than a phone draws at once.
+const HISTORY_FIRST_ROWS = 100;
+const HISTORY_MORE_ROWS = 200;
 const SMART_PUNCTUATION = /[\u2014\u2013\u201c\u201d\u2018\u2019]/;
 const SMART_PUNCTUATION_GLOBAL = /[\u2014\u2013\u201c\u201d\u2018\u2019]/g;
 
@@ -446,6 +449,9 @@ export class Composer {
   private historyOpen = false;
   private mutatingHistory = false;
   private historyFilter: ComposerHistoryFilter = "session";
+  // What the open list is made of, and how many of them have a row.
+  private historyEntries: readonly ComposerHistoryEntry[] = [];
+  private historyRowLimit = HISTORY_FIRST_ROWS;
   private historyClearArmed = false;
   private historyClearArmedAt = 0;
   // What the list showed when Clear was first clicked.
@@ -3039,6 +3045,8 @@ export class Composer {
       this.historyCopyResetTimer = undefined;
     }
     this.historyCopiedId = undefined;
+    this.historyEntries = [];
+    this.historyRowLimit = HISTORY_FIRST_ROWS;
     for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
     this.historyList.replaceChildren();
     if (focusInsidePopover && this.openState) {
@@ -3095,21 +3103,35 @@ export class Composer {
     this.syncHistoryClearButton();
   }
 
-  // Clear is for prompts. The draft of another session goes only by itself.
-  private clearableEntries(entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter })): readonly ComposerHistoryEntry[] {
-    return entries.filter((entry) => !entry.draft);
+  // Clear is for prompts, and for those that have a row: the operator has not
+  // seen the others. The draft of another session goes only by itself.
+  private clearableEntries(): readonly ComposerHistoryEntry[] {
+    return this.historyEntries.slice(0, this.historyRowLimit).filter((entry) => !entry.draft);
   }
 
-  private syncHistoryClearButton(entryCount?: number): void {
-    const count = entryCount ?? this.clearableEntries().length;
+  private syncHistoryClearButton(): void {
+    const totalClearable = this.historyEntries.filter((entry) => !entry.draft).length;
+    let count: number;
+    let isPart: boolean;
+    if (this.historyClearArmed) {
+      count = this.historyEntries.filter((entry) => !entry.draft && this.historyClearIds.has(entry.id)).length;
+      if (count === 0) {
+        this.disarmHistoryClear();
+        return;
+      }
+      isPart = count < totalClearable;
+    } else {
+      count = this.clearableEntries().length;
+      isPart = count < totalClearable;
+    }
     this.historyClearButton.hidden = count === 0;
     this.historyClearButton.disabled = count === 0;
     this.historyClearButton.dataset.confirm = this.historyClearArmed ? "true" : "false";
     const isAll = this.historyFilter === "all";
     this.historyClearButton.textContent = this.historyClearArmed
-      ? (isAll ? "Clear all?" : "Confirm?")
-      : (isAll ? "Clear all" : "Clear");
-    const scopeText = isAll ? "all" : "this session's";
+      ? (isPart ? `Clear ${count}?` : isAll ? "Clear all?" : "Confirm?")
+      : (isPart ? `Clear ${count}` : isAll ? "Clear all" : "Clear");
+    const scopeText = isPart ? `the ${count} shown` : isAll ? "all" : "this session's";
     const label = this.historyClearArmed
       ? `Confirm clearing ${scopeText} recent prompts`
       : `Clear ${scopeText} recent prompts`;
@@ -3133,9 +3155,9 @@ export class Composer {
     this.historySessionTab.setAttribute("aria-pressed", this.historyFilter === "session" ? "true" : "false");
     this.historyAllTab.setAttribute("aria-pressed", this.historyFilter === "all" ? "true" : "false");
 
-    const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter, nowMs });
-    this.syncHistoryClearButton(this.clearableEntries(entries).length);
-    if (entries.length === 0) {
+    this.historyEntries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter, nowMs });
+    this.syncHistoryClearButton();
+    if (this.historyEntries.length === 0) {
       this.historyList.hidden = true;
       this.historyList.replaceChildren();
       this.historyEmpty.hidden = false;
@@ -3144,9 +3166,43 @@ export class Composer {
     const prevScrollTop = this.historyList.scrollTop;
     this.historyEmpty.hidden = true;
     this.historyList.hidden = false;
-    const currentScope = this.currentScope ?? "";
-    this.historyList.replaceChildren(...entries.map((entry, index) => this.renderHistoryRow(entry, index, currentScope, nowMs)));
+    this.historyList.replaceChildren(...this.historyRows(0, nowMs));
     this.historyList.scrollTop = prevScrollTop;
+  }
+
+  // The rows from this one up to the limit, and the button for the ones after it.
+  private historyRows(from: number, nowMs: number): HTMLLIElement[] {
+    const currentScope = this.currentScope ?? "";
+    const rows = this.historyEntries.slice(from, this.historyRowLimit)
+      .map((entry, index) => this.renderHistoryRow(entry, from + index, currentScope, nowMs));
+    const older = this.historyEntries.length - this.historyRowLimit;
+    if (older <= 0) return rows;
+    const item = document.createElement("li");
+    item.className = "attachment-page__composer-history-more";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = `Show more (${older.toLocaleString()} older)`;
+    this.historyActivationCleanups.push(bindTapActivation(
+      button,
+      () => this.showMoreHistory(item),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+    item.append(button);
+    return [...rows, item];
+  }
+
+  private showMoreHistory(item: HTMLLIElement): void {
+    if (this.destroyed || !this.historyOpen || !item.isConnected) return;
+    const from = this.historyRowLimit;
+    const focused = item.contains(document.activeElement);
+    this.historyRowLimit += HISTORY_MORE_ROWS;
+    // A first click on Clear was about fewer rows.
+    this.disarmHistoryClear();
+    const rows = this.historyRows(from, Date.now());
+    item.replaceWith(...rows);
+    if (focused) rows[0]?.querySelector("button")?.focus({ preventScroll: true });
   }
 
   private syncHistoryFooter(): void {
@@ -3355,6 +3411,7 @@ export class Composer {
     if (!event.isTrusted || this.destroyed) return;
     if (this.historyFilter === filter) return;
     this.historyFilter = filter;
+    this.historyRowLimit = HISTORY_FIRST_ROWS;
     this.disarmHistoryClear();
     this.renderHistoryPopover();
   }
@@ -3375,7 +3432,7 @@ export class Composer {
         this.historyClearArmedAt = 0;
         if (this.historyOpen && !this.destroyed) this.syncHistoryClearButton();
       }, 4_000);
-      this.syncHistoryClearButton(entries.length);
+      this.syncHistoryClearButton();
       return;
     }
     // Guard against accidental double-click / double-tap clearing immediately.
@@ -3390,6 +3447,7 @@ export class Composer {
       this.mutatingHistory = false;
     }
     this.resetHistoryBrowse();
+    this.historyRowLimit = HISTORY_FIRST_ROWS;
     const counts = countComposerHistory(this.currentScope);
     if (counts.all === 0) {
       this.setHistoryOpen(false);

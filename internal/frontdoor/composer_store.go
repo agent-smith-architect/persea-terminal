@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,13 +23,17 @@ import (
 // operator. It is one bounded document, plain text in an owner-only file, and
 // each committed change advances one revision. A page reads the whole document
 // and sends operations; composerFile.apply decides what each one does.
+//
+// The limits are there for a runaway page, not for an operator: a month of
+// prompts from many sessions fits. A small file costs what it did before. One
+// text can be as long as JSON makes the longest Insert, 256 KiB of quotes.
 const (
-	composerFileMaxBytes = 512 << 10
-	composerTextMaxBytes = 128 << 10 // one text, as JSON
-	composerMaxHistory   = 200
-	composerMaxRecords   = 128
-	composerMaxDeleted   = 1024
-	composerMaxApplied   = 512
+	composerFileMaxBytes = 8 << 20
+	composerTextMaxBytes = 512 << 10 // one text, as composerTextLen counts
+	composerMaxHistory   = 1000
+	composerMaxRecords   = 256
+	composerMaxDeleted   = 4096
+	composerMaxApplied   = 2048
 	// Revisions are JSON numbers that a page reads.
 	composerMaxRevision = 1<<53 - 1
 )
@@ -82,6 +88,7 @@ type composerRecord struct {
 	DraftRev  uint64 `json:"draft_rev"`
 	DraftOp   string `json:"draft_op"`
 	TouchedAt int64  `json:"touched_at"`
+	measured  composerMeasured
 }
 
 type composerEntry struct {
@@ -91,6 +98,7 @@ type composerEntry struct {
 	State     string `json:"state"`
 	At        int64  `json:"at"`
 	Rev       uint64 `json:"rev"`
+	measured  composerMeasured
 }
 
 type composerMark struct {
@@ -128,6 +136,71 @@ func composerEncodedLen(value any) int {
 	return len(b)
 }
 
+// composerTextLen is the length of a text as JSON, without its quotes.
+func composerTextLen(text string) int { return composerEncodedLen(text) - len(`""`) }
+
+// composerMeasured remembers the length of the text that it was asked for last.
+// A copy of a state shares its texts, so to compare them costs nothing.
+type composerMeasured struct {
+	text   string
+	length int
+}
+
+func (m *composerMeasured) of(text string) int {
+	if text == "" {
+		*m = composerMeasured{}
+		return 0
+	}
+	if m.length == 0 || m.text != text {
+		*m = composerMeasured{text, composerTextLen(text)}
+	}
+	return m.length
+}
+
+func (r *composerRecord) size() int {
+	frame := *r
+	frame.Draft = ""
+	return composerEncodedLen(frame) + r.measured.of(r.Draft)
+}
+
+// The parts of an entry and of a mark that are the same for all, with one digit
+// for each number. Their IDs and states have nothing to escape.
+var (
+	composerEntryFrame = composerEncodedLen(composerEntry{})
+	composerMarkFrame  = composerEncodedLen(composerMark{})
+)
+
+func composerMoreDigits(n int64) int { return len(strconv.FormatInt(n, 10)) - 1 }
+
+func (e *composerEntry) size() int {
+	return composerEntryFrame + len(e.HistoryID) + len(e.RecordID) + e.measured.of(e.Text) + len(e.State) + composerMoreDigits(e.At) + composerMoreDigits(int64(e.Rev))
+}
+
+func (m composerMark) size() int {
+	return composerMarkFrame + len(m.ID) + composerMoreDigits(int64(m.Rev))
+}
+
+// size is the length of the file as JSON, or up to four bytes more: it counts a
+// comma after every element. Each operation asks for it, and to encode a full
+// file for the answer would take longer than all the rest.
+func (f *composerFile) size() int {
+	frame := *f
+	frame.Records, frame.History, frame.Deleted, frame.Applied = []composerRecord{}, []composerEntry{}, []composerMark{}, []composerMark{}
+	total := composerEncodedLen(frame)
+	for i := range f.Records {
+		total += f.Records[i].size() + 1
+	}
+	for i := range f.History {
+		total += f.History[i].size() + 1
+	}
+	for _, marks := range [][]composerMark{f.Deleted, f.Applied} {
+		for _, m := range marks {
+			total += m.size() + 1
+		}
+	}
+	return total
+}
+
 func newComposerID(prefix string) (string, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -162,21 +235,31 @@ func (f *composerFile) hasHistory(recordID string) bool {
 	return slices.ContainsFunc(f.History, func(e composerEntry) bool { return e.RecordID == recordID })
 }
 
-// evictSent drops the oldest confirmed prompt: its text is in the terminal.
-// Drafts and text the terminal may not have only ever expire.
-func (f *composerFile) evictSent(keep string) (int, bool) {
-	oldest := -1
-	for i, e := range f.History {
-		if e.State == composerSent && e.HistoryID != keep && (oldest < 0 || e.At < f.History[oldest].At) {
-			oldest = i
+// evictSent drops the oldest confirmed prompts, as many as it takes to make
+// room for count entries and bytes: their text is in the terminal. Drafts and
+// text the terminal may not have only ever expire.
+func (f *composerFile) evictSent(keep string, count, bytes int) (evicted bool) {
+	if count <= 0 && bytes <= 0 {
+		return false
+	}
+	sent := []composerEntry{}
+	for _, e := range f.History {
+		if e.State == composerSent && e.HistoryID != keep {
+			sent = append(sent, e)
 		}
 	}
-	if oldest < 0 {
-		return 0, false
+	slices.SortStableFunc(sent, func(a, b composerEntry) int { return cmp.Compare(a.At, b.At) })
+	gone := map[string]bool{}
+	for _, e := range sent {
+		if count <= 0 && bytes <= 0 {
+			break
+		}
+		gone[e.HistoryID] = true
+		count--
+		bytes -= e.size() + 1
 	}
-	freed := composerEncodedLen(f.History[oldest]) + 1
-	f.History = slices.Delete(f.History, oldest, oldest+1)
-	return freed, true
+	f.History = slices.DeleteFunc(f.History, func(e composerEntry) bool { return gone[e.HistoryID] })
+	return len(gone) > 0
 }
 
 // forget drops the oldest marks of Deleted or Applied. The floor then refuses
@@ -198,11 +281,9 @@ func (f *composerFile) fit(entryID, recordID string, deletion bool) (fits, evict
 	if extra := len(f.Applied) - composerMaxApplied; extra > 0 {
 		f.forget(&f.Applied, extra)
 	}
-	for len(f.History) > composerMaxHistory {
-		if _, ok := f.evictSent(entryID); !ok {
-			return false, evicted
-		}
-		evicted = true
+	evicted = f.evictSent(entryID, len(f.History)-composerMaxHistory, 0)
+	if len(f.History) > composerMaxHistory {
+		return false, evicted
 	}
 	for len(f.Records) > composerMaxRecords {
 		oldest := -1
@@ -218,20 +299,12 @@ func (f *composerFile) fit(entryID, recordID string, deletion bool) (fits, evict
 		evicted = true
 	}
 	for {
-		over := composerEncodedLen(f) - composerFileMaxBytes
+		over := f.size() - composerFileMaxBytes
 		if over <= 0 {
 			return true, evicted
 		}
-		progress := false
-		for over > 0 {
-			freed, ok := f.evictSent(entryID)
-			if !ok {
-				break
-			}
-			over -= freed
-			progress, evicted = true, true
-		}
-		if progress {
+		if f.evictSent(entryID, 0, over) {
+			evicted = true
 			continue
 		}
 		// Nothing with text can go. Marks can, but no more than have to: each one
@@ -239,7 +312,7 @@ func (f *composerFile) fit(entryID, recordID string, deletion bool) (fits, evict
 		if len(f.Applied) > 0 {
 			count := 0
 			for ; over > 0 && count < len(f.Applied); count++ {
-				over -= composerEncodedLen(f.Applied[count]) + 1
+				over -= f.Applied[count].size() + 1
 			}
 			f.forget(&f.Applied, count)
 		} else if deletion && len(f.Deleted) > 0 {
@@ -265,7 +338,7 @@ func (f *composerFile) expire(cutoff int64) bool {
 			f.removeRecord(i)
 			changed = true
 		} else if r.Draft != "" {
-			r.Draft, r.DraftRev, r.DraftOp = "", f.Rev, ""
+			r.Draft, r.DraftRev, r.DraftOp, r.measured = "", f.Rev, "", composerMeasured{}
 			changed = true
 		}
 	}
@@ -374,6 +447,7 @@ func (s *composerStore) load(owner string) error {
 	if rejectNonCanonicalKeys(body) != nil || decodeStrict(body, &state) != nil || !state.valid() {
 		return fmt.Errorf("%w: invalid composer state", errComposerUnavailable)
 	}
+	state.size() // once, so that no operation has to measure every text
 	s.state, s.foreign = state, state.Owner != owner
 	if err := s.expireLocked(); err != nil {
 		return err

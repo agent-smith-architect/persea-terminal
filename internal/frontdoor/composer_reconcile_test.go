@@ -203,9 +203,9 @@ func TestComposerCompetingRecordsLoseNoText(t *testing.T) {
 	})
 	t.Run("without room nothing changes", func(t *testing.T) {
 		f := stale(t)
-		for i := 0; len(f.state.History) < composerMaxHistory; i++ {
-			f.send(f.insertOp(fmt.Sprintf("fill%d", i), 2, f.state.Rev, 0, fmt.Sprintf("fill%d", i), fmt.Sprintf("fill %d", i), composerNotSent))
-		}
+		f.fill(composerMaxHistory-len(f.state.History), func(i int) composerOp {
+			return f.insertOp(fmt.Sprintf("fill%d", i), 2, f.state.Rev, 0, fmt.Sprintf("fill%d", i), fmt.Sprintf("fill %d", i), composerNotSent)
+		})
 		before := f.onDisk()
 		blocked, err := f.reconcile([]aliasSession{{live, "main"}, {composerAuthority(2, 0), "second"}}, composerComplete)
 		if err != nil || blocked != 1 || f.recordAt(live) != nil || len(f.state.Records) != len(before.Records) {
