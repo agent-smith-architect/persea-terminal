@@ -114,21 +114,17 @@ jobs:
             command: npm run test:browser:terminal:core:b
             browsers: chromium webkit
             needs_go: "false"
-          - name: Firefox Desktop
-            command: npm run test:browser:terminal:firefox
-            browsers: firefox
-            needs_go: "false"
           - name: Slow Link Chromium
-            command: npm run test:slow-link-private-stack:chromium
+            command: npm run test:browser:terminal:slow:chromium
             browsers: chromium
             needs_go: "true"
           - name: Slow Link WebKit
-            command: npm run test:slow-link-private-stack:webkit
-            browsers: webkit
-            needs_go: "true"
-          - name: Composer Sync
-            command: npm run test:composer-sync-browser
+            command: npm run test:browser:terminal:slow:webkit
             browsers: chromium webkit
+            needs_go: "true"
+          - name: Composer
+            command: npm run test:browser:terminal:composer
+            browsers: chromium firefox webkit
             needs_go: "true"
     defaults:
       run:
@@ -161,8 +157,8 @@ jobs:
       matrix:
         include:
           - name: Keys
-            command: npm run test:browser:controls:keys && npm run test:dictation-browser
-            browsers: chromium firefox webkit
+            command: npm run test:browser:controls:keys
+            browsers: chromium webkit
             needs_go: "false"
           - name: Clipboard Chromium
             command: npm run test:clipboard-browser:chromium
@@ -170,6 +166,18 @@ jobs:
             needs_go: "false"
           - name: Clipboard WebKit
             command: npm run test:clipboard-browser:webkit
+            browsers: webkit
+            needs_go: "false"
+          - name: Dictation Chromium
+            command: npm run test:dictation-browser:chromium
+            browsers: chromium
+            needs_go: "false"
+          - name: Dictation Firefox
+            command: npm run test:dictation-browser:firefox
+            browsers: firefox
+            needs_go: "false"
+          - name: Dictation WebKit
+            command: npm run test:dictation-browser:webkit
             browsers: webkit
             needs_go: "false"
     defaults:
@@ -194,10 +202,23 @@ jobs:
           RESULT: ${{ needs.ui-controls-shards.result }}
         run: test "$RESULT" = "success"
 
-  ui-workspace:
-    name: UI (Workspace)
+  ui-workspace-shards:
+    name: UI (Workspace · ${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: UX
+            command: npm run test:browser:workspace:ux
+            needs_go: "false"
+          - name: Shells
+            command: npm run test:browser:workspace:shells
+            needs_go: "false"
+          - name: Runtime
+            command: npm run test:browser:workspace:runtime
+            needs_go: "true"
     defaults:
       run:
         working-directory: ui
@@ -206,10 +227,22 @@ jobs:
       - uses: ./.github/actions/setup-ui
         with:
           browsers: chromium webkit
-          needs_go: "true"
-      - run: npm run test:browser:workspace
+          needs_go: ${{ matrix.needs_go }}
+      - run: ${{ matrix.command }}
       - name: Local runtime lifecycle
+        if: matrix.name == 'Runtime'
         run: bash ../scripts/local-runtime-test.sh
+
+  ui-workspace:
+    name: UI (Workspace)
+    runs-on: ubuntu-latest
+    needs: [ui-workspace-shards]
+    if: always()
+    steps:
+      - name: Verify Workspace shards succeeded
+        env:
+          RESULT: ${{ needs.ui-workspace-shards.result }}
+        run: test "$RESULT" = "success"
 
   deploy-checks:
     name: Deploy tooling
@@ -217,7 +250,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y ripgrep
-      - run: python3 deploy/tests/host-config-test.py
-      - run: bash deploy/tests/hermetic-deploy-test.sh
+      - name: Host configuration and hermetic deployment
+        run: |
+          python3 deploy/tests/host-config-test.py &
+          host_config=$!
+          status=0
+          bash deploy/tests/hermetic-deploy-test.sh || status=1
+          wait "$host_config" || status=1
+          exit "$status"
       - name: Shell syntax
         run: for f in deploy/*.sh scripts/*.sh deploy/tests/*.sh; do bash -n "$f"; done

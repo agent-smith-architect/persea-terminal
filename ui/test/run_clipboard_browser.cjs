@@ -335,7 +335,25 @@ async function main(){
         await check("cancelled delayed image staging cannot attach or send",async()=>{
           const stagesBefore=(await get("/__clipboard/control")).stages.length,inputsBefore=(await inputs()).length;
           await openTerminal();await imageControl({delayReadMs:350});
-          await clipboard(terminal).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();await button(terminal,"Close clipboard").click();await pause(500);
+          // A real Close click can take longer than the simulated download.
+          // Hold the response until dismissal, then observe the late completion.
+          const imageRoute="**/api/clipboard/images/*",dismissed=Promise.withResolvers();
+          let download;
+          const delayDownload=route=>{
+            if(route.request().resourceType()!=="fetch")return route.continue();
+            download=dismissed.promise.then(()=>route.continue());
+            return download;
+          };
+          await terminal.route(imageRoute,delayDownload);
+          try{
+            await clipboard(terminal).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();
+            await until(()=>download!==undefined,"Image download started before cancellation");
+            await button(terminal,"Close clipboard").click();
+          }finally{
+            dismissed.resolve();
+            try{await download;}finally{await terminal.unroute(imageRoute,delayDownload);}
+          }
+          await pause(500);
           assert((await get("/__clipboard/control")).stages.length===stagesBefore,"Cancelled download cannot start staging");
           assert(await terminal.getByRole("button",{name:/Remove file/}).count()===0,"Cancelled attachment stays absent");assert((await inputs()).length===inputsBefore,"Cancelled image sends no input");await imageControl({delayReadMs:0});
         });

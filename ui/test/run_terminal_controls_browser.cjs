@@ -3,6 +3,7 @@
 // terminal controls focused real-browser gate. It drives the bundled terminal against the
 // existing reopen fixture. Product clicks are trusted browser pointer events;
 // fixture controls only arrange server state and terminal modes.
+const boundedCleanup = require("./bounded_cleanup.cjs");
 const fs = require("fs");
 const https = require("https");
 const os = require("os");
@@ -1729,7 +1730,7 @@ async function main() {
     console.log(`terminal controls ${ENGINE}${MUTANT ? ` mutant ${MUTANT}` : ""}: PASS (${evidence.cases.length} shapes)`);
   } finally {
     await browser.close();
-    await Promise.race([fixture.close(), delay(4_000)]);
+    await boundedCleanup(fixture.close(), 4_000);
     fixtureUI.cleanup();
   }
 }

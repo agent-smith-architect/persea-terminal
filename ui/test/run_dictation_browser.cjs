@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || "playwright");
-const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
+const { startWorkspaceFixture, withWorkspaceTLS } = require("./workspace_fixture.cjs");
 
 const speech = {
   enabled: true, mode: "utterance", streaming: false, max_bytes: 8388608, max_duration_seconds: 300,
@@ -163,17 +163,29 @@ function installMedia(engine) {
   };
 }
 
-async function scenario(browser, engine, capability, mode = "terminal") {
+async function scenario(browser, engine, tlsMaterial, { capability, mode }) {
   const fixture = await startWorkspaceFixture(path.resolve(__dirname, ".."), {
-    tls: true, sessions: ["alpha", "beta"], speechToText: capability,
+    tls: true, tlsMaterial, sessions: ["alpha", "beta"], speechToText: capability,
   });
-  const context = await browser.newContext({
-    ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : mode === "quick-solo-touch" ? { width: 1180, height: 1100 } : { width: 1440, height: 900 },
-    ...(mode === "phone" ? { screen: { width: 390, height: 844 } } : {}),
-    hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone",
-      "append", "rapid", "pending", "budgets", "quick-solo-touch"].includes(mode),
-    reducedMotion: mode === "touch" ? "reduce" : "no-preference",
-  });
+  try {
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true, baseURL: fixture.origin, viewport: mode === "phone" ? { width: 390, height: 844 } : mode === "quick-solo-touch" ? { width: 1180, height: 1100 } : { width: 1440, height: 900 },
+      ...(mode === "phone" ? { screen: { width: 390, height: 844 } } : {}),
+      hasTouch: ["more", "fallback", "double", "guard", "details", "queue", "phone-geometry", "touch", "phone",
+        "append", "rapid", "pending", "budgets", "quick-solo-touch"].includes(mode),
+      reducedMotion: mode === "touch" ? "reduce" : "no-preference",
+    });
+    try {
+      await exercise(context, engine, capability, mode);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function exercise(context, engine, capability, mode) {
   const page = await context.newPage();
   const issues = [];
   page.on("console", m => issues.push(m.type() + ": " + m.text()));
@@ -1514,12 +1526,17 @@ async function scenario(browser, engine, capability, mode = "terminal") {
       await page.waitForTimeout(95);
       await tap(x, y);
       await settle();
-      await noDelivery();
+      // Take the intermediate readings together so browser round trips don't
+      // push the stray tap past the real swap guard on a busy runner.
+      const [, returned, label, draft, caption] = await Promise.all([
+        noDelivery(), send.boundingBox(), send.textContent(), area.inputValue(),
+        guarded ? undefined : target.textContent(),
+      ]);
       assert.ok(box.x + box.width <= original.x, mode + " overlaps original Insert");
-      assert.ok(box.x + box.width <= (await send.boundingBox()).x);
-      assert.equal(await send.textContent(), "➤");
-      assert.equal(await area.inputValue(), guarded ? "one\ntwo" : "revised accepted");
-      if (!guarded) assert.equal(await target.textContent(), "Add to draft");
+      assert.ok(box.x + box.width <= returned.x);
+      assert.equal(label, "➤");
+      assert.equal(draft, guarded ? "one\ntwo" : "revised accepted");
+      if (!guarded) assert.equal(caption, "Add to draft");
       // A second tap that strays onto the returned Insert must also be safe.
       await tap(original.x + original.width - 12, y);
       await settle();
@@ -2721,53 +2738,63 @@ async function scenario(browser, engine, capability, mode = "terminal") {
     })).catch(() => null), issues);
     throw error;
   } finally {
-    try {
-      assert.deepEqual(await page.evaluate(() => voice.violations), []);
-      assert.deepEqual(issues, []);
-    } finally {
-      await context.close();
-      await fixture.close();
-    }
+    assert.deepEqual(await page.evaluate(() => voice.violations), []);
+    assert.deepEqual(issues, []);
+    await noDelivery();
   }
 }
 
+function scenarios() {
+  if (process.argv.includes("--codecs")) {
+    return ["audio/webm", "audio/ogg", "audio/mp4"].map(type => ({
+      mode: "codecs", capability: { ...speech, media_types: [type] }, label: type,
+    }));
+  }
+  // Start the long gesture, geometry and silence sequences first. Short
+  // cases at the end let the faster worker pick up more of the queue.
+  const remote = { ...speech, remote: true };
+  const local = (...modes) => modes.map(mode => ({ mode, capability: speech }));
+  return [
+    ...local("terminal", "quick-split", "notices", "phone-geometry", "workspace",
+      "resilience", "workspace-offline", "recovery", "append", "offline", "geometry"),
+    { mode: "budgets", capability: remote },
+    ...local("limits", "queue", "wake", "quick-solo-touch", "keyboard", "policy-offline", "pending"),
+    { mode: "details", capability: remote },
+    ...local("phone", "mobile", "images", "timers", "policy", "ownership", "drawers",
+      "lease", "404", "405", "touch", "more", "fallback", "guard", "double",
+      "other-tab", "rapid", "lease-held"),
+    { mode: "terminal", capability: remote, label: "remote" },
+    { mode: "terminal", capability: undefined, label: "disabled" },
+  ];
+}
+
 async function main() {
+  const workers = Number(process.env.PERSEA_DICTATION_WORKERS ?? 2);
+  assert.ok(workers === 1 || workers === 2, "PERSEA_DICTATION_WORKERS must be 1 or 2");
   for (const engine of (process.env.PERSEA_DICTATION_ENGINE || "chromium").split(" ")) {
     const browser = await playwright[engine].launch(engine === "chromium"
       ? { executablePath: require("./browser_path.cjs")(), args: ["--no-sandbox"] } : {});
     try {
-      if (process.argv.includes("--codecs")) {
-        for (const type of ["audio/webm", "audio/ogg", "audio/mp4"]) {
-          await scenario(browser, engine, { ...speech, media_types: [type] }, "codecs");
+      const queue = scenarios();
+      const errors = [];
+      const worker = async tlsMaterial => {
+        while (queue.length) {
+          const item = queue.shift();
+          const name = engine + " dictation " + (item.label ?? item.mode);
+          const start = performance.now();
+          try {
+            await scenario(browser, engine, tlsMaterial, item);
+          } catch (cause) {
+            errors.push(new Error(name, { cause }));
+            continue;
+          }
+          console.log(`PASS ${name} ${((performance.now() - start) / 1000).toFixed(1)}s`);
         }
-        continue;
-      }
-      for (const mode of ["drawers", "timers", "notices", "rapid", "pending", "append"]) await scenario(browser, engine, speech, mode);
-      await scenario(browser, engine, { ...speech, remote: true }, "budgets");
-      await scenario(browser, engine, speech, "phone-geometry");
-      await scenario(browser, engine, speech, "geometry");
-      await scenario(browser, engine);
-      await scenario(browser, engine, { ...speech, remote: true });
-      await scenario(browser, engine, speech, "touch");
-      for (const mode of ["more", "fallback", "queue"]) await scenario(browser, engine, speech, mode);
-      await scenario(browser, engine, speech, "double");
-      for (const mode of ["guard", "other-tab"]) await scenario(browser, engine, speech, mode);
-      await scenario(browser, engine, speech, "workspace");
-      await scenario(browser, engine, speech, "quick-split");
-      await scenario(browser, engine, speech, "quick-solo-touch");
-      await scenario(browser, engine, { ...speech, remote: true }, "details");
-      await scenario(browser, engine, speech, "resilience");
-      await scenario(browser, engine, speech, "policy");
-      for (const mode of ["policy-offline", "404", "405"]) await scenario(browser, engine, speech, mode);
-      await scenario(browser, engine, speech, "images");
-      for (const mode of ["ownership", "recovery", "lease", "lease-held", "offline", "workspace-offline", "wake"]) {
-        await scenario(browser, engine, speech, mode);
-      }
-      await scenario(browser, engine, speech, "mobile");
-      await scenario(browser, engine, speech, "phone");
-      await scenario(browser, engine, speech, "keyboard");
-      await scenario(browser, engine, speech, "limits");
-      await scenario(browser, engine, speech);
+      };
+      // A failure must not close the shared browser under another worker.
+      const results = await Promise.allSettled(Array.from({ length: workers }, () => withWorkspaceTLS(worker)));
+      for (const result of results) if (result.status === "rejected") errors.push(result.reason);
+      if (errors.length) throw new AggregateError(errors, engine + " dictation failed");
     } finally { await browser.close(); }
   }
 }

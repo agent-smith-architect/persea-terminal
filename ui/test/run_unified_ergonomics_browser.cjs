@@ -24,6 +24,7 @@
 //
 // PERSEA_TERMINAL_EVIDENCE_DIR (optional): screenshots and the census land there.
 
+const boundedCleanup = require("./bounded_cleanup.cjs");
 const fs = require("fs");
 const path = require("path");
 const { startClipboardFixture: startFixture } = require("./clipboard_fixture.cjs");
@@ -1462,6 +1463,10 @@ async function main() {
 
     // actual Clipboard rows render text, disclose retention, retain
     // 44px targets and native scrolling, and do not put bytes into a pane.
+    // CDP can hit-test outside the headless window, but native scrolling
+    // needs room for the full phone surface. Keep device emulation intact.
+    const { windowId, bounds } = await tabA.cdp.send("Browser.getWindowForTarget");
+    await tabA.cdp.send("Browser.setWindowBounds", { windowId, bounds: { width: 1280, height: 1024 } });
     await freshClipboardPage({snippetSeed:{snippets:12,clips:12},snippetWrite:[{kind:'osc',body:'automatic row',origin:'laptop'}]});
     const stylesBeforeClipboard=await tabA.evaluate(`document.querySelectorAll('style').length`);
     await openList('clips');const populated=await waitClipboard(value=>value.rows.length>=13);
@@ -1481,6 +1486,7 @@ async function main() {
     clipboard.f10.styles={before:stylesBeforeClipboard,...clipboardStyles};
     if(clipboardStyles.count!==stylesBeforeClipboard||clipboardStyles.unnonced!==0)fail('clipboard-markup-safety','Clipboard growth bypassed the fixed nonced style owner',clipboard.f10.styles);
     await noWireChange(beforeScroll,'native Clipboard scrolling');await shot(tabA,'phone-06-clipboard');
+    await tabA.cdp.send("Browser.setWindowBounds", { windowId, bounds: { width: bounds.width, height: bounds.height } });
 
     // Automatic output reaches the list without terminal input. A refused
     // device copy remains visibly retryable; only a trusted copy of the owed
@@ -2092,8 +2098,8 @@ async function main() {
     throw error;
   } finally {
     for (const tab of tabs) { try { tab.cdp.close(); } catch { /* gone */ } }
-    await Promise.race([stopChrome(chrome), delay(15_000)]);
-    await Promise.race([fixture.close(), delay(5_000)]);
+    await boundedCleanup(stopChrome(chrome), 15_000);
+    await boundedCleanup(fixture.close(), 5_000);
   }
 }
 

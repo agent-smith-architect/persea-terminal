@@ -51,6 +51,15 @@ function draftScopeFor(authority) {
 
 function hermeticTLS() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "persea-workspace-tls-"));
+  try {
+    return generateTLS(dir);
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function generateTLS(dir) {
   const keyPath = path.join(dir, "key.pem");
   const certPath = path.join(dir, "cert.pem");
   const result = childProcess.spawnSync("openssl", [
@@ -58,7 +67,18 @@ function hermeticTLS() {
     "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
   ], { stdio: ["ignore", "ignore", "pipe"] });
   if (result.status !== 0) throw new Error(`workspace TLS material could not be generated: ${String(result.stderr).slice(-400)}`);
-  return { dir, key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+  return { dir, key: fs.readFileSync(keyPath, "utf8"), cert: fs.readFileSync(certPath, "utf8") };
+}
+
+// Only the immutable PEM strings cross fixture boundaries. Each worker
+// owns its directory until the last server using that pair has closed.
+async function withWorkspaceTLS(run) {
+  const { dir, key, cert } = hermeticTLS();
+  try {
+    return await run(Object.freeze({ key, cert }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function startWorkspaceFixture(ui, options = {}) {
@@ -1926,7 +1946,8 @@ function startWorkspaceFixture(ui, options = {}) {
     response.setHeader("Content-Security-Policy", baseCSP);
     response.end(fs.readFileSync(file.file));
   };
-  const material = options.tls ? hermeticTLS() : null;
+  const ownedTLS = options.tls && !options.tlsMaterial ? hermeticTLS() : null;
+  const material = options.tls ? options.tlsMaterial ?? ownedTLS : null;
   const server = material
     ? https.createServer({ key: material.key, cert: material.cert }, (request, response) => { void handler(request, response); })
     : http.createServer((request, response) => { void handler(request, response); });
@@ -2211,7 +2232,7 @@ function startWorkspaceFixture(ui, options = {}) {
           reset([]);
           if (server.closeAllConnections) server.closeAllConnections();
           server.close(() => {
-            if (material) fs.rmSync(material.dir, { recursive: true, force: true });
+            if (ownedTLS) fs.rmSync(ownedTLS.dir, { recursive: true, force: true });
             done();
           });
           setTimeout(() => { for (const socket of rawSockets) socket.destroy(); }, 100);
@@ -2221,4 +2242,4 @@ function startWorkspaceFixture(ui, options = {}) {
   });
 }
 
-module.exports = { startWorkspaceFixture, STYLE_NONCE, CSRF_TOKEN, BASE_CSP, ATTRIBUTE_CSP, REALM, SERVER };
+module.exports = { startWorkspaceFixture, withWorkspaceTLS, STYLE_NONCE, CSRF_TOKEN, BASE_CSP, ATTRIBUTE_CSP, REALM, SERVER };

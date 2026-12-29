@@ -46,7 +46,7 @@ runs:
         BROWSERS: ${{ inputs.browsers }}
       run: |
         read -r -a browser_list <<< "$BROWSERS"
-        npx --no-install playwright install --with-deps "${browser_list[@]}"
+        time npx --no-install playwright install --with-deps "${browser_list[@]}"
     - name: Browser versions
       shell: bash
       working-directory: ui
