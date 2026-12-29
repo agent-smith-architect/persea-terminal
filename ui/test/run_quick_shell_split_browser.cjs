@@ -1468,6 +1468,7 @@ async function phone(browser, fixture, watched) {
     await page.locator(`${DRAWER} .xterm-rows`).first().waitFor();
     await page.locator(NEW).click();
     await until(async () => (await page.locator(TABS).count()) === 2, "two shells");
+    await until(async () => (await readState(origin)).ephemeralShells.filter((shell) => shell.liveAttachments === 1).length >= 2, "second shell attached");
     assert.equal(await page.locator(SPLIT).isVisible(), false, "a phone has no room for two");
     const targets = await touchTargets(page);
     assert.ok(targets.some((target) => target.name === "minimize"));
