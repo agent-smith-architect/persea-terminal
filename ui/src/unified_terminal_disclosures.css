@@ -307,6 +307,9 @@
 .persea-unified-explainer button.persea-tapped { animation: persea-tap 340ms ease-out; }
 .persea-unified-terminal button:active:not(:disabled):not([aria-disabled="true"]),
 .persea-unified-view-popover button:active:not(:disabled):not([aria-disabled="true"]) { filter: brightness(1.45); transform: scale(0.96); }
+/* The dictation slot is exactly one target high. Keep the brightness
+   feedback without shrinking or shifting its hit boxes during a press. */
+.persea-unified-terminal .dictation-slot button:enabled:active { transform: none; }
 .persea-unified-toolbar button:disabled,
 .persea-unified-view-popover button:disabled,
 .persea-unified-size button:disabled,

@@ -597,11 +597,36 @@ async function refusals(browser, fixture, watched) {
 
     // The answer gets lost, and so does the list that would tell.
     await page.locator(field("session_name")).fill("kept-once");
-    await loseAnswer(page);
-    await page.route((url) => url.pathname === "/api/inventory", (route) => route.abort(), { times: 1 });
-    await page.keyboard.press("Enter");
-    await until(async () => /may be kept already/.test(await error.textContent()) || await error.textContent(), "no answer");
-    assert.equal((await values()).session_name, "kept-once");
+    // Hold the answer until inventory is offline. Background refreshes can
+    // otherwise consume a one-shot failure ahead of Keep's recovery lookup.
+    const release = Promise.withResolvers();
+    let response;
+    let failedLookups = 0;
+    const inventory = (url) => url.pathname === "/api/inventory";
+    const offline = (route) => { failedLookups++; return route.abort(); };
+    await page.route((url) => url.pathname === "/api/ephemeral-shells/promote", async (route) => {
+      response = await route.fetch();
+      await release.promise;
+      await route.abort();
+    }, { times: 1 });
+    try {
+      await page.keyboard.press("Enter");
+      await until(() => Boolean(response), "promotion completed");
+      assert.ok(response.ok(), "the server accepted the promotion");
+      assert.ok(await kept(origin, "kept-once"), "the session exists before the answer is lost");
+      await page.route(inventory, offline);
+      release.resolve();
+      const notice = "The server did not answer, so the session may be kept already. Try again to check.";
+      await until(async () => (await error.textContent()) === notice, "no answer");
+      assert.ok(failedLookups > 0, "inventory failed during recovery");
+    } finally {
+      release.resolve();
+      await page.unroute(inventory, offline);
+    }
+    const preserved = await values();
+    assert.equal(preserved.session_name, "kept-once");
+    assert.equal(preserved.alias, entered.alias);
+    assert.equal(preserved.destination, entered.destination);
     expectLost(watched);
     // It took the last free place, so the server would refuse any other request.
     await postControl(origin, { promoteFull: true });

@@ -24,6 +24,7 @@
 //
 // PERSEA_TERMINAL_TOPBAR_EVIDENCE_DIR (optional): screenshots land there.
 
+const boundedCleanup = require("./bounded_cleanup.cjs");
 const fs = require("fs");
 const path = require("path");
 const { startFixture } = require("./unified_reopen_fixture.cjs");
@@ -785,7 +786,7 @@ async function main() {
   } finally {
     for (const tab of tabs) await tab.close(chrome.debugPort);
     await stopChrome(chrome);
-    await Promise.race([fixture.close(), delay(5_000)]);
+    await boundedCleanup(fixture.close(), 5_000);
   }
 
   const failed = cases.filter((entry) => !entry.ok);

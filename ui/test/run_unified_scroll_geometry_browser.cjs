@@ -15,7 +15,6 @@
 
 const fs = require("fs");
 const http = require("http");
-const net = require("net");
 const os = require("os");
 const path = require("path");
 const childProcess = require("child_process");
@@ -46,17 +45,6 @@ function browserBinary() {
   assert(candidate && path.isAbsolute(candidate), "set CHROME_BIN to an absolute Chromium-family browser executable");
   fs.accessSync(candidate, fs.constants.X_OK);
   return candidate;
-}
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const port = server.address().port;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 function requestJSON(url) {
@@ -185,8 +173,12 @@ async function runSubPixelSweep(cdp, shape, report, failures) {
     checkTail({ name: label }, "subpixel-tail", settled, failures);
     report[label] = { box, settled };
   }
-  // Keep the trusted positive case causally distinct from the 24-row birth
-  // geometry even when the expanded terminal interaction toolbar changes the stage budget.
+  await setFitHeight(cdp, shape);
+}
+
+// Keep the trusted positive case causally distinct from the 24-row birth
+// geometry even when the expanded terminal interaction toolbar changes the stage budget.
+async function setFitHeight(cdp, shape) {
   await evaluate(cdp, `window.__harness.setShellHeight(${Math.max(320, shape.height - 180)})`);
 }
 
@@ -2072,13 +2064,8 @@ async function checkScrollbackEviction() {
   return failures;
 }
 
-async function main() {
-  childProcess.execFileSync(path.join(UI, "node_modules/.bin/esbuild"), [
-    path.join(UI, "test/unified_scroll_geometry_browser_harness.ts"),
-    "--bundle", "--platform=browser", "--format=iife",
-    `--outfile=${path.join(UI, "dist/test/unified_scroll_geometry_browser_harness.js")}`,
-  ], { stdio: "inherit" });
-
+async function runWorker(run) {
+  const start = performance.now();
   const html = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><link rel="stylesheet" href="/xterm.css"><link rel="stylesheet" href="/attachment.css">
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111318}</style>
@@ -2110,7 +2097,6 @@ async function main() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const webPort = server.address().port;
-  const debugPort = await freePort();
   // Chromium's singleton socket lives under the profile; a long path exceeds
   // sun_path and the browser dies before it ever listens.
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "persea-scroll-geometry-"));
@@ -2119,7 +2105,7 @@ async function main() {
     "--no-sandbox",
     "--disable-gpu",
     "--disable-dev-shm-usage",
-    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
@@ -2135,6 +2121,7 @@ async function main() {
     let target;
     for (let attempt = 0; attempt < 200 && !target; attempt++) {
       try {
+        const debugPort = fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0];
         const list = await requestJSON(`http://127.0.0.1:${debugPort}/json/list`);
         target = list.find((entry) => entry.type === "page" && entry.webSocketDebuggerUrl);
       } catch { /* browser still starting */ }
@@ -2152,29 +2139,7 @@ async function main() {
     }
     assert(await evaluate(cdp, "Boolean(window.__harness)"), "harness never installed");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-    const projectionFailures = await evaluate(cdp, "(" + checkLiveProjection + ")()");
-    assert(!projectionFailures.length, JSON.stringify(projectionFailures));
-    const tailFailures = await evaluate(cdp, "(" + checkTailThroughLayout + ")()");
-    assert(!tailFailures.length, JSON.stringify(tailFailures, null, 2));
-    const evictionFailures = await evaluate(cdp, "(" + checkScrollbackEviction + ")()");
-    assert(!evictionFailures.length, JSON.stringify(evictionFailures));
-
-    for (const shape of SHAPES) {
-      for (const scale of SCALES) await runTailCondition(cdp, shape, scale, report, failures);
-    }
-    for (const shape of SHAPES) await runSubPixelSweep(cdp, shape, report, failures);
-    for (const shape of SHAPES) await runZoomSweep(cdp, shape, report, failures);
-    for (const shape of SHAPES) await runShape(cdp, shape, report, failures);
-    for (const shape of SHAPES) await runVerticalFit(cdp, shape, report, failures);
-    for (const shape of SHAPES) await runPendingFitInputSeal(cdp, shape, report, failures);
-    await runFailureSurface(cdp, report, failures);
-    await runMobileKeyBarFit(cdp, report, failures);
-    await runMobileKeyboardInset(cdp, report, failures);
-    await runMobileComposerDock(cdp, report, failures);
-    await runComposerImageInsert(cdp, report, failures);
-    await runMobilePhoneChrome(cdp, report, failures);
-    await runStickyScrollWhileStreaming(cdp, report, failures);
-    await runRichTextCopy(cdp, report, failures);
+    await run(cdp, report, failures);
     assert(!cdp.messages.length, "browser console or page errors: " + JSON.stringify(cdp.messages));
   } finally {
     cdp?.close();
@@ -2183,6 +2148,53 @@ async function main() {
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
+  console.log(`${run.name} ${((performance.now() - start) / 1000).toFixed(1)}s`);
+  return { report, failures };
+}
+
+async function projectionAndSweeps(cdp, report, failures) {
+  const projectionFailures = await evaluate(cdp, "(" + checkLiveProjection + ")()");
+  assert(!projectionFailures.length, JSON.stringify(projectionFailures));
+  const tailFailures = await evaluate(cdp, "(" + checkTailThroughLayout + ")()");
+  assert(!tailFailures.length, JSON.stringify(tailFailures, null, 2));
+  const evictionFailures = await evaluate(cdp, "(" + checkScrollbackEviction + ")()");
+  assert(!evictionFailures.length, JSON.stringify(evictionFailures));
+  for (const shape of SHAPES) {
+    for (const scale of SCALES) await runTailCondition(cdp, shape, scale, report, failures);
+  }
+  for (const shape of SHAPES) await runSubPixelSweep(cdp, shape, report, failures);
+  for (const shape of SHAPES) await runZoomSweep(cdp, shape, report, failures);
+}
+
+async function fitAndInteraction(cdp, report, failures) {
+  // Reproduce the final subpixel sweep's inline height before the first Fit.
+  await evaluate(cdp, "window.__harness.boot(200)");
+  await setFitHeight(cdp, SHAPES.at(-1));
+  for (const shape of SHAPES) await runShape(cdp, shape, report, failures);
+  for (const shape of SHAPES) await runVerticalFit(cdp, shape, report, failures);
+  for (const shape of SHAPES) await runPendingFitInputSeal(cdp, shape, report, failures);
+  await runFailureSurface(cdp, report, failures);
+  await runMobileKeyBarFit(cdp, report, failures);
+  await runMobileKeyboardInset(cdp, report, failures);
+  await runMobileComposerDock(cdp, report, failures);
+  await runComposerImageInsert(cdp, report, failures);
+  await runMobilePhoneChrome(cdp, report, failures);
+  await runStickyScrollWhileStreaming(cdp, report, failures);
+  await runRichTextCopy(cdp, report, failures);
+}
+
+async function main() {
+  childProcess.execFileSync(path.join(UI, "node_modules/.bin/esbuild"), [
+    path.join(UI, "test/unified_scroll_geometry_browser_harness.ts"),
+    "--bundle", "--platform=browser", "--format=iife",
+    `--outfile=${path.join(UI, "dist/test/unified_scroll_geometry_browser_harness.js")}`,
+  ], { stdio: "inherit" });
+
+  const results = await Promise.allSettled([runWorker(projectionAndSweeps), runWorker(fitAndInteraction)]);
+  const errors = results.filter(result => result.status === "rejected").map(result => result.reason);
+  if (errors.length) throw new AggregateError(errors, "scroll geometry workers failed");
+  const report = Object.assign({}, ...results.map(result => result.value.report));
+  const failures = results.flatMap(result => result.value.failures);
   const artifact = process.env.PERSEA_SCROLL_GEOMETRY_ARTIFACT;
   if (artifact) fs.writeFileSync(artifact, `${JSON.stringify({ shapes: SHAPES, report, failures }, null, 2)}\n`);
   process.stdout.write(`${JSON.stringify({ failures }, null, 2)}\n`);
@@ -2190,4 +2202,4 @@ async function main() {
   process.stdout.write("unified scroll geometry regression test PASS\n");
 }
 
-main().catch((error) => { process.stderr.write(`${error.stack || error}\n`); process.exit(1); });
+main().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -667,26 +667,30 @@ async function shellsLeave(browser, fixture, watched) {
 
   // A launch that fails gives the slot back to the shell it replaced.
   await seed(fixture, 3);
-  await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreateMs: 300 });
   const third = await openDrawer(browser, watched, origin, { attach: [3, 2, 1] });
   try {
     await third.page.locator(SPLIT).click();
     await expectView(third.page, [1, 2], 2, "split");
+    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreate: true });
     await third.page.locator(NEW).click();
     await expectView(third.page, [1, 4], 4, "starting");
+    await postControl(origin, { releaseEphemeralCreate: true });
     await expectView(third.page, [1, 2], 2, "the launch failed");
     // The same while the operator moves to the other slot during the launch.
+    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreate: true });
     await third.page.locator(NEW).click();
     await expectView(third.page, [1, 4], 4, "starting again");
     await tab(third.page, 1).click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await third.page.locator(TABS).count()) === 3, "failed again");
     await expectView(third.page, [1, 2], 1, "the launch failed behind the operator");
     expectRefused(watched, 503);
-    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreateMs: 300 });
+    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreate: true });
     await tab(third.page, 2).click();
     await third.page.locator(NEW).click();
     await expectView(third.page, [1, 4], 4, "starting well");
     await tab(third.page, 1).click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await readState(origin)).ephemeralShells.length === 4, "launched");
     await until(async () => (await readState(origin)).ephemeralShells.every((shell) => shell.liveAttachments === 1), "attached");
     await expectView(third.page, [1, 4], 1, "a finished launch leaves the operator where they are");
@@ -701,7 +705,7 @@ async function shellsLeave(browser, fixture, watched) {
   try {
     const { page: busy } = fourth;
     const launch = async (ephemeralCreateError) => {
-      await postControl(origin, { ephemeralCreateError, holdEphemeralCreateMs: 900 });
+      await postControl(origin, { ephemeralCreateError, holdEphemeralCreate: true });
       await busy.locator(NEW).click();
       await expectView(busy, [1, 4], 4, "starting");
     };
@@ -713,6 +717,7 @@ async function shellsLeave(browser, fixture, watched) {
     await tab(busy, 1).click();
     await tab(busy, 3).click();
     await expectView(busy, [3, 4], 3, "a third shell in the other slot");
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await busy.locator(TABS).count()) === 3, "failed");
     await expectView(busy, [3, 2], 3, "only the launch's slot goes back");
     // In the launch's slot: nothing is left to give back.
@@ -722,6 +727,7 @@ async function shellsLeave(browser, fixture, watched) {
     await launch("unavailable");
     await tab(busy, 3).click();
     await expectView(busy, [1, 3], 3, "a third shell in the launch's slot");
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await busy.locator(TABS).count()) === 3, "failed again");
     await expectView(busy, [1, 3], 3, "a failed launch changes nothing on screen");
     expectRefused(watched, 503);
@@ -732,6 +738,7 @@ async function shellsLeave(browser, fixture, watched) {
     await launch("");
     await tab(busy, 3).click();
     await busy.locator(`${slotPane(1)} .xterm-screen`).click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await readState(origin)).ephemeralShells.length === 4, "launched");
     await until(async () => (await readState(origin)).ephemeralShells.every((shell) => shell.liveAttachments === 1), "attached");
     await settle(busy);
@@ -758,7 +765,7 @@ async function shellsLeave(browser, fixture, watched) {
     await tab(forkPage, 1).click();
     await forkPage.locator(SPLIT).click();
     await expectView(forkPage, [1, 2], 2, "split before fork");
-    await postControl(origin, { holdEphemeralCreateMs: 900 });
+    await postControl(origin, { holdEphemeralCreate: true });
     await forkPage.locator(".ws-workspace-agents").click();
     await forkPage.locator(".persea-agents-menu .persea-agents-menu__all-link").first().click();
     await forkPage.locator(".ws-dashboard-overlay #dashboard-agents:not([hidden])").waitFor({ state: "visible" });
@@ -770,6 +777,7 @@ async function shellsLeave(browser, fixture, watched) {
     await expectView(forkPage, [1, 4], 4, "fork starting in slot 2");
     await tab(forkPage, 3).click();
     await forkPage.locator(`${slotPane(1)} .xterm-screen`).click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await readState(origin)).ephemeralShells.length === 4, "fork created");
     await until(async () => (await readState(origin)).ephemeralShells.every((shell) => shell.liveAttachments === 1), "fork attached");
     await settle(forkPage);

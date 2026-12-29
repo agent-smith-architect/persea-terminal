@@ -1,5 +1,6 @@
 "use strict";
 
+const boundedCleanup = require("./bounded_cleanup.cjs");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
@@ -204,10 +205,7 @@ async function main() {
     server.close();
     if (!chromeExit) {
       chrome.kill("SIGTERM");
-      await Promise.race([
-        new Promise((resolve) => chrome.once("exit", resolve)),
-        delay(5000),
-      ]);
+      await boundedCleanup(new Promise((resolve) => chrome.once("exit", resolve)), 5_000);
     }
     if (!chromeExit) {
       chrome.kill("SIGKILL");

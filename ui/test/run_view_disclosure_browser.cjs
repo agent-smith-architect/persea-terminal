@@ -1,5 +1,6 @@
 "use strict";
 
+const boundedCleanup = require("./bounded_cleanup.cjs");
 const fs = require("fs");
 const https = require("https");
 const os = require("os");
@@ -937,7 +938,7 @@ async function main() {
     console.log(`view disclosure ${ENGINE}: PASS (${evidence.cases.length} postures)`);
   } finally {
     await browser.close();
-    await Promise.race([fixture.close(), delay(3_000)]);
+    await boundedCleanup(fixture.close(), 3_000);
     fixtureUI.cleanup();
   }
 }

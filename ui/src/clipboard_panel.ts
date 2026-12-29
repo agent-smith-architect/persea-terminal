@@ -98,6 +98,7 @@ export class ClipboardPanel {
   private listHeading?: HTMLParagraphElement;
   private textSnapshot: SnippetSnapshot;
   private imageSnapshot: ClipboardImagesSnapshot;
+  private thumbnailsReady = false;
   private releases: (() => void)[] = [];
   private returnFocus?: HTMLElement;
   private view: View = "list";
@@ -193,6 +194,10 @@ export class ClipboardPanel {
     this.returnFocus = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : undefined);
     this.targetIdentity = this.options.terminal?.identity() ?? "";
     this.lifetime++; this.busy = false; this.query = ""; this.editorItem = undefined;
+    // Keep cached rows usable, but wait for the live list before requesting
+    // thumbnails. An image may have expired while the panel was closed.
+    const cachedImages = this.images.snapshot();
+    this.thumbnailsReady = false;
     this.showList(); document.body.append(this.element); this.element.showModal(); this.fitViewport();
     const initialFocus = this.heroButton && !this.heroButton.disabled
       ? this.heroButton
@@ -205,7 +210,13 @@ export class ClipboardPanel {
     window.addEventListener("resize", this.fitViewport);
     this.releases.push(
       this.options.text.subscribe((snapshot) => { this.textSnapshot = snapshot; this.renderList(); }).dispose,
-      this.images.subscribe((snapshot) => { this.imageSnapshot = snapshot; this.renderList(); }),
+      this.images.subscribe((snapshot) => {
+        this.imageSnapshot = snapshot;
+        const becameReady = !this.thumbnailsReady && snapshot !== cachedImages && snapshot.status === "ready";
+        if (becameReady) this.thumbnailsReady = true;
+        this.renderList();
+        if (becameReady) this.hydrateThumbnails();
+      }),
       this.preferences.subscribe((snapshot) => {
         this.settings.title = snapshot.status === "ready" ? "Clipboard settings · New items: " + clipboardRetentionLabel(snapshot.defaultRetentionSeconds) : "Clipboard settings";
       }),
@@ -346,7 +357,10 @@ export class ClipboardPanel {
       const open = this.button("", () => item.kind === "text" ? this.showText(item.record) : this.showImage(item.record), (item.kind === "image" || item.record.bodyBytes > EDITABLE_TEXT_MAX_BYTES ? "Preview " : "Edit text: ") + itemTitle(item));
       open.className = "persea-clipboard__open"; open.dataset.clipboardFocus = id + ":open";
       if (item.kind === "image") {
-        const thumbnail = el("img", "persea-clipboard__thumbnail"); thumbnail.src = clipboardImageURL(item.record); thumbnail.alt = ""; thumbnail.loading = "lazy";
+        const thumbnail = el("img", "persea-clipboard__thumbnail"); thumbnail.alt = ""; thumbnail.loading = "lazy";
+        const thumbUrl = clipboardImageURL(item.record);
+        thumbnail.dataset.clipboardThumbSrc = thumbUrl;
+        if (this.thumbnailsReady) thumbnail.src = thumbUrl;
         open.append(thumbnail);
       }
       const text = el("span", "persea-clipboard__item-content");
@@ -385,6 +399,11 @@ export class ClipboardPanel {
     this.list.replaceChildren(...content);
     this.setBusy(this.busy);
     if (focused) Array.from(this.list.querySelectorAll<HTMLElement>("[data-clipboard-focus]")).find((node) => node.dataset.clipboardFocus === focused)?.focus({ preventScroll: true });
+  }
+  private hydrateThumbnails(): void {
+    for (const img of this.list.querySelectorAll<HTMLImageElement>("img.persea-clipboard__thumbnail[data-clipboard-thumb-src]")) {
+      if (!img.getAttribute("src") && img.dataset.clipboardThumbSrc) img.src = img.dataset.clipboardThumbSrc;
+    }
   }
   private expiryControl(item: Item): HTMLElement {
     const wrapper = el("label", "persea-clipboard__expiry"); wrapper.dataset.urgency = urgency(item.record.expiresAt);
