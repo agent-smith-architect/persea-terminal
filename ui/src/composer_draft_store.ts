@@ -114,9 +114,15 @@ export function serializedBytes(value: unknown): number {
   return storageBytes(JSON.stringify(value));
 }
 
-/** The most that a server copy takes of one text, as JSON in UTF-8. */
-export const MAX_COMPOSER_SHARED_TEXT_BYTES = 128 * 1024;
 export const jsonBytes = (value: unknown): number => textEncoder.encode(JSON.stringify(value)).byteLength;
+
+/**
+ * The most that a server copy takes of one text, as JSON in UTF-8 without its
+ * quotes: every Insert that the terminal accepts, 256 KiB, also of characters
+ * that JSON doubles.
+ */
+export const MAX_COMPOSER_SHARED_TEXT_BYTES = 512 * 1024;
+export const fitsServerCopy = (text: string): boolean => jsonBytes(text) - 2 <= MAX_COMPOSER_SHARED_TEXT_BYTES;
 
 // Room for a record's other fields.
 const RECORD_OVERHEAD_BYTES = 1024;

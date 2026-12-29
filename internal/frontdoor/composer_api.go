@@ -1,9 +1,11 @@
 package frontdoor
 
 import (
+	"compress/gzip"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"persea-terminal/internal/proto"
 )
@@ -12,7 +14,14 @@ import (
 // ingress operator only, no-store, a bounded closed request and fixed error
 // text. They exist only for the browser; the agent API has no route to them.
 
-const composerRequestMaxBytes = 512 << 10
+const (
+	composerRequestMaxBytes = 1 << 20
+	composerGzipMinBytes    = 1024
+	// For a full state (even incompressible) or request over a slow phone link,
+	// as long as the page itself waits (composer_sync.ts). The server's own 15 s
+	// are for small ones.
+	composerTransferTimeout = 180 * time.Second
+)
 
 type composerRecordView struct {
 	RecordID  string `json:"record_id"`
@@ -49,6 +58,34 @@ func writeComposerJSON(w http.ResponseWriter, status int, value any) {
 	_, _ = w.Write(body)
 }
 
+// writeComposerState compresses the state for a phone: prompts shrink to about a
+// third. It has only the operator's own text, and nobody else can add to it, so
+// its compressed size tells an observer nothing about a secret.
+func writeComposerState(w http.ResponseWriter, r *http.Request, view composerStateView) {
+	body, err := encodeComposerJSON(view)
+	if err != nil {
+		http.Error(w, "composer state unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if len(body) < composerGzipMinBytes || !acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		_, _ = w.Write(body)
+		return
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	// The level is valid, and a write fails only when the page is gone.
+	compressed, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	_, _ = compressed.Write(body)
+	_ = compressed.Close()
+}
+
+func extendComposerDeadlines(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(composerTransferTimeout)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+}
+
 // composerSession answers from the inventories' own observations, never from
 // what the page says about the session.
 func (s *Server) composerSession(scope string) (string, bool) {
@@ -78,7 +115,8 @@ func (s *Server) getComposerState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "composer state unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("ETag", state.etag())
+	w.Header().Set("ETag", "W/"+state.etag())
+	w.Header().Add("Vary", "Accept-Encoding")
 	if strings.TrimPrefix(strings.TrimSpace(r.Header.Get("If-None-Match")), "W/") == state.etag() {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -90,7 +128,8 @@ func (s *Server) getComposerState(w http.ResponseWriter, r *http.Request) {
 	for i, entry := range state.History {
 		view.History[i] = composerEntryView{entry.HistoryID, entry.RecordID, entry.Text, entry.State, entry.At}
 	}
-	writeComposerJSON(w, http.StatusOK, view)
+	extendComposerDeadlines(w)
+	writeComposerState(w, r, view)
 }
 
 func (s *Server) postComposerState(w http.ResponseWriter, r *http.Request) {
@@ -102,6 +141,7 @@ func (s *Server) postComposerState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid composer state request", http.StatusBadRequest)
 		return
 	}
+	extendComposerDeadlines(w)
 	var request composerRequest
 	if err := decodeBoundedJSON(w, r, composerRequestMaxBytes, &request); err != nil {
 		if errors.Is(err, errRequestTooLarge) {

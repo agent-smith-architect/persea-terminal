@@ -1,6 +1,8 @@
 package frontdoor
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"persea-terminal/internal/config"
+	"persea-terminal/internal/terminal"
 )
 
 type composerFixture struct {
@@ -69,6 +73,23 @@ func (f *composerFixture) send(ops ...composerOp) composerResponse {
 func (f *composerFixture) one(op composerOp) composerResult {
 	f.t.Helper()
 	return f.send(op).Results[0]
+}
+
+// fill applies many operations in as few requests, and so writes, as the route
+// takes. Every one of them must have room.
+func (f *composerFixture) fill(count int, op func(i int) composerOp) {
+	f.t.Helper()
+	for from := 0; from < count; from += composerMaxOps {
+		ops := []composerOp{}
+		for i := from; i < min(count, from+composerMaxOps); i++ {
+			ops = append(ops, op(i))
+		}
+		for _, got := range f.send(ops...).Results {
+			if got.Status != composerApplied {
+				f.t.Fatalf("filling: %+v", got)
+			}
+		}
+	}
 }
 
 func (f *composerFixture) record(session int) composerRecord {
@@ -467,49 +488,51 @@ func escapeHeavy(encoded int) string {
 }
 
 func TestComposerFileStaysWithinItsLimit(t *testing.T) {
+	t.Parallel()
 	f := newComposerFixture(t)
-	text := escapeHeavy(100 << 10)
-	if n := composerEncodedLen(text); n > 101<<10 || n < 99<<10 {
+	const room = 16 // texts of this size that the file holds
+	text := escapeHeavy(500 << 10)
+	if n := composerTextLen(text); n > 500<<10 || n < 499<<10 {
 		t.Fatalf("unexpected encoded size %d", n)
 	}
-	size := func() int {
+	check := func() {
+		t.Helper()
 		info, err := os.Stat(f.cfg.ComposerStatePath())
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || info.Size() > composerFileMaxBytes {
+			t.Fatalf("file: %v %v", info, err)
 		}
-		if info.Size() > composerFileMaxBytes {
-			t.Fatalf("file has %d bytes", info.Size())
+		if size := f.state.size(); size < int(info.Size()) || size > int(info.Size())+4 {
+			t.Fatalf("counted %d bytes, the file has %d", size, info.Size())
 		}
-		return int(info.Size())
 	}
-	for i := 0; i < 5; i++ {
-		if got := f.one(f.insertOp(fmt.Sprintf("s%d", i), 1, f.state.Rev, 0, fmt.Sprintf("sent%d", i), text, composerSent)); got.Status != composerApplied {
-			t.Fatalf("sent %d: %+v", i, got)
-		}
-		f.clock = f.clock.Add(time.Second)
-		size()
+	start := f.at()
+	f.clock = f.clock.Add(time.Minute)
+	f.fill(room, func(i int) composerOp {
+		op := f.insertOp(fmt.Sprintf("s%d", i), 1, f.state.Rev, 0, fmt.Sprintf("sent%d", i), text, composerSent)
+		op.At = start + int64(i)
+		return op
+	})
+	check()
+	if len(f.state.History) != room {
+		t.Fatalf("%d prompts", len(f.state.History))
 	}
 	// Text that exists nowhere else takes the place of sent prompts, oldest first.
 	response := f.send(draftOp("d1", 2, f.state.Rev, 0, text), f.insertOp("u1", 3, f.state.Rev, 0, "unknown", text, composerUncertain), f.insertOp("n1", 3, f.state.Rev, 0, "unsent", text, composerNotSent))
-	size()
+	check()
 	if !response.Refresh {
 		t.Fatal("an eviction did not ask the page to read again")
 	}
-	for _, e := range f.state.History {
-		if e.HistoryID == "sent0" || e.HistoryID == "sent1" || e.HistoryID == "sent2" {
-			t.Fatalf("%s outlived newer sent prompts", e.HistoryID)
-		}
+	if f.entry("sent0") >= 0 || f.entry("sent2") >= 0 || f.entry("sent3") < 0 || len(f.state.History) != room-1 {
+		t.Fatalf("other prompts than the three oldest went: %d are left", len(f.state.History))
 	}
-	for i := 4; i <= 5; i++ {
-		if got := f.one(draftOp(fmt.Sprintf("d%d", i), i, f.state.Rev, 0, text)); got.Status != composerApplied {
-			t.Fatalf("draft %d: %+v", i, got)
-		}
-	}
-	before := f.onDisk()
+	f.fill(room-3, func(i int) composerOp { return draftOp(fmt.Sprintf("e%d", i), 10+i, f.state.Rev, 0, text) })
+	check()
+	rev := f.state.Rev
+	before, _ := os.Stat(f.cfg.ComposerStatePath())
 	if got := f.one(draftOp("d6", 6, f.state.Rev, 0, text)); got.Status != composerFull {
 		t.Fatalf("a text without room: %+v", got)
 	}
-	if after := f.onDisk(); after.Rev != before.Rev || f.draft(2) != text || f.draft(4) != text || f.draft(5) != text {
+	if after, _ := os.Stat(f.cfg.ComposerStatePath()); !os.SameFile(before, after) || f.state.Rev != rev || f.draft(2) != text || f.draft(10) != text || f.draft(10+room-4) != text {
 		t.Fatal("a refused operation changed something")
 	}
 	kept := f.listed()
@@ -525,13 +548,96 @@ func TestComposerFileStaysWithinItsLimit(t *testing.T) {
 	if got := f.one(deleteOp("x1", "unknown", "unsent")); got.Status != composerApplied || len(f.state.History) != 0 {
 		t.Fatalf("delete in a full store: %+v", got)
 	}
-	size()
-	if got := f.one(draftOp("big", 7, f.state.Rev, 0, escapeHeavy(composerTextMaxBytes+100))); got.Status != composerTooLarge {
-		t.Fatalf("a text over the limit: %+v", got)
+	check()
+	f.reopen()
+	check()
+}
+
+// The longest Insert that the terminal takes, of characters that JSON doubles.
+func TestComposerTakesEveryInsert(t *testing.T) {
+	t.Parallel()
+	f := newComposerFixture(t)
+	for i, unit := range []string{"\"", "\\", "\n", "\t", "a", "\u2028"} {
+		text := strings.Repeat(unit, terminal.MaxInputBytes/len(unit)-1) + "x"
+		if got := f.one(f.insertOp(fmt.Sprintf("o%d", i), 1, f.state.Rev, 0, fmt.Sprintf("h%d", i), text, composerSent)); got.Status != composerApplied {
+			t.Fatalf("%q: %+v", unit, got)
+		}
+	}
+	quotes := strings.Repeat(`"`, composerTextMaxBytes/2)
+	for text, want := range map[string]string{quotes: composerApplied, quotes + "a": composerTooLarge} {
+		if got := f.one(draftOp("d"+want, 2, f.state.Rev, 0, text)); got.Status != want {
+			t.Fatalf("%d bytes as JSON: %+v", composerTextLen(text), got)
+		}
+	}
+}
+
+func TestComposerSizeIsThatOfTheFile(t *testing.T) {
+	f := newComposerFixture(t)
+	check := func(state composerFile) {
+		t.Helper()
+		if got, want := state.size(), composerEncodedLen(state); got < want || got > want+4 {
+			t.Fatalf("counted %d bytes, encoded %d", got, want)
+		}
+	}
+	check(f.state)
+	for i, text := range []string{"plain", `"<\>&"` + "\n\t\x01", "漢字 \u2028 🙂", "bad \xff byte", escapeHeavy(9 << 10)} {
+		f.clock = f.clock.Add(time.Hour)
+		f.send(draftOp(fmt.Sprintf("d%d", i), i, f.state.Rev, 0, text), f.insertOp(fmt.Sprintf("i%d", i), 20+i, f.state.Rev, 0, fmt.Sprintf("h%d", i), text, composerNotSent), deleteOp(fmt.Sprintf("x%d", i), fmt.Sprintf("gone%d", i)))
+		check(f.state)
+	}
+	// A measure is never that of an earlier text, and clearing or expiring drops it.
+	f.state.Records[0].Draft = "x" + f.state.Records[1].Draft
+	check(f.state)
+	f.state.Records[0].Draft = ""
+	check(f.state)
+	if f.state.Records[0].measured != (composerMeasured{}) {
+		t.Fatalf("empty draft kept cached text: %+v", f.state.Records[0].measured)
+	}
+	f.send(draftOp("exp-d", 99, f.state.Rev, 0, "expiring draft"))
+	f.clock = f.clock.Add(20 * 24 * time.Hour)
+	f.send(f.insertOp("exp-h", 99, f.state.Rev, 0, "h-exp", "newer prompt", composerSent))
+	f.clock = f.clock.Add(15 * 24 * time.Hour)
+	if err := f.reap(); err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.record(99); rec.RecordID == "" || rec.Draft != "" || rec.measured != (composerMeasured{}) {
+		t.Fatalf("expired draft kept cached text: %+v", rec)
+	}
+}
+
+// A file that is full stays full, so every operation has to make room. None of
+// them may encode the whole file for that, let alone once for each prompt.
+func TestComposerMakesRoomWithoutEncodingTheFile(t *testing.T) {
+	f := newComposerFixture(t)
+	next := f.next()
+	text := escapeHeavy(composerFileMaxBytes / composerMaxHistory)
+	for i := 0; i < composerMaxHistory; i++ {
+		next.addEntry(fmt.Sprintf("h%d", i), "", text, composerSent, f.at()+int64(composerMaxHistory-i))
+	}
+	for i := 0; i < composerMaxApplied; i++ {
+		next.Applied = append(next.Applied, composerMark{fmt.Sprintf("a%d", i), next.Rev})
+	}
+	if next.size() <= composerFileMaxBytes {
+		t.Fatal("the test needs more than fits")
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fits, evicted := next.fit("h999", "", false)
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; !fits || !evicted || used > composerFileMaxBytes/2 {
+		t.Fatalf("fits=%v evicted=%v, %d bytes allocated", fits, evicted, used)
+	}
+	if size := next.size(); size > composerFileMaxBytes || size < composerFileMaxBytes-2*len(text) {
+		t.Fatalf("%d bytes are left", size)
+	}
+	// The one of this operation stays, although it is the oldest.
+	if next.entry("h999") < 0 || next.entry("h998") >= 0 || next.entry("h0") < 0 {
+		t.Fatal("other prompts than the oldest went")
 	}
 }
 
 func TestComposerMaximumMetadataFits(t *testing.T) {
+	t.Parallel()
 	f := newComposerFixture(t)
 	longID := func(kind string, i int) string {
 		return (kind + fmt.Sprintf("%04d", i) + strings.Repeat("z", 64))[:64]
@@ -575,20 +681,35 @@ func TestComposerMaximumMetadataFits(t *testing.T) {
 }
 
 func TestComposerCountLimits(t *testing.T) {
+	t.Parallel()
 	f := newComposerFixture(t)
-	for i := 0; i < composerMaxHistory+5; i++ {
+	start := f.at()
+	f.clock = f.clock.Add(time.Hour)
+	f.fill(composerMaxHistory+5, func(i int) composerOp {
 		state := composerSent
 		if i < 3 {
 			state = composerNotSent
 		}
-		f.clock = f.clock.Add(time.Second)
-		f.one(f.insertOp(fmt.Sprintf("o%d", i), 1, f.state.Rev, 0, fmt.Sprintf("h%d", i), fmt.Sprintf("text %d", i), state))
-	}
+		op := f.insertOp(fmt.Sprintf("o%d", i), 1, f.state.Rev, 0, fmt.Sprintf("h%d", i), fmt.Sprintf("text %d", i), state)
+		op.At = start + int64(i)
+		return op
+	})
 	if len(f.state.History) != composerMaxHistory || f.entry("h0") < 0 || f.entry("h2") < 0 || f.entry("h3") >= 0 || f.entry("h7") >= 0 || f.entry("h8") < 0 {
 		t.Fatalf("history after the limit: %d entries", len(f.state.History))
 	}
 	if len(f.state.Applied) != composerMaxHistory+5 {
 		t.Fatalf("applied: %d", len(f.state.Applied))
+	}
+	// One Clear can name them all.
+	ids := []string{}
+	for _, e := range f.state.History {
+		ids = append(ids, e.HistoryID)
+	}
+	if deleteOp("too-many", append(ids, "one-more")...).valid() {
+		t.Fatal("a deletion of more than the list holds is valid")
+	}
+	if response := f.send(deleteOp("clear", ids...)); response.Results[0].Status != composerApplied || response.Refresh || len(f.state.History) != 0 || len(f.state.Deleted) != composerMaxHistory {
+		t.Fatalf("clearing everything: %+v, %d left, %d marks", response, len(f.state.History), len(f.state.Deleted))
 	}
 
 	f = newComposerFixture(t)
@@ -596,14 +717,83 @@ func TestComposerCountLimits(t *testing.T) {
 	f.clock = f.clock.Add(time.Second)
 	f.send(draftOp("cleared", 1, 1, 1, ""))
 	cleared := f.record(1)
-	for i := 2; i <= composerMaxRecords; i++ {
-		f.send(draftOp(fmt.Sprintf("r%d", i), i, f.state.Rev, 0, "draft"))
-	}
+	f.fill(composerMaxRecords-1, func(i int) composerOp {
+		return draftOp(fmt.Sprintf("r%d", i), 2+i, f.state.Rev, 0, "draft")
+	})
 	if got := f.one(draftOp("one-more", 500, f.state.Rev, 0, "draft")); got.Status != composerApplied || len(f.state.Records) != composerMaxRecords || f.state.FloorRev != cleared.DraftRev {
 		t.Fatalf("the empty record did not make room: %+v floor %d", got, f.state.FloorRev)
 	}
 	if got := f.one(draftOp("too-many", 501, f.state.Rev, 0, "draft")); got.Status != composerFull {
 		t.Fatalf("records with drafts were evicted: %+v", got)
+	}
+}
+
+// go test -run '^$' -bench ComposerState ./internal/frontdoor
+func BenchmarkComposerState(b *testing.B) {
+	source := []byte{}
+	names, _ := filepath.Glob("*.go") // a few MiB of varied text
+	for _, name := range names {
+		body, err := os.ReadFile(name)
+		if err != nil {
+			b.Fatal(err)
+		}
+		source = append(source, body...)
+	}
+	for _, mib := range []int{1, 8} {
+		dir := b.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+		cfg := config.Front{PreferencesStorePath: filepath.Join(dir, "preferences.json"), ComposerRetentionDays: 30, Ingress: config.Ingress{OperatorLogin: "operator@example.com"}}
+		s, err := openComposerStore(cfg, time.Now)
+		if err != nil {
+			b.Fatal(err)
+		}
+		next := s.next()
+		at := time.Now().UnixMilli()
+		for i, length := 0, (mib<<20)/(composerMaxHistory+50); i < composerMaxHistory && next.size() < mib<<20-2*length; i++ {
+			from := i * length % (len(source) - length)
+			next.addEntry(fmt.Sprintf("h%d", i), "", string(source[from:from+length]), composerSent, at+int64(i))
+		}
+		body, err := encodeComposerJSON(next)
+		if err != nil || s.commit(next) != nil {
+			b.Fatal("commit")
+		}
+		run := func(name string, step func(i int), report ...func(b *testing.B)) {
+			b.Run(fmt.Sprintf("%dMiB/%s", mib, name), func(b *testing.B) {
+				b.SetBytes(int64(len(body)))
+				for i := 0; i < b.N; i++ {
+					step(i)
+				}
+				for _, metric := range report {
+					metric(b)
+				}
+			})
+		}
+		run("marshal", func(int) { _, _ = encodeComposerJSON(next) })
+		var compressed bytes.Buffer
+		run("gzip", func(int) {
+			compressed.Reset()
+			w, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+			_, _ = w.Write(body)
+			_ = w.Close()
+		}, func(b *testing.B) { b.ReportMetric(float64(compressed.Len()), "compressed-B") })
+		run("write", func(int) {
+			if err := s.file.write(body); err != nil {
+				b.Fatal(err)
+			}
+		})
+		run("load", func(int) {
+			if err := s.load(s.state.Owner); err != nil {
+				b.Fatal(err)
+			}
+		})
+		run("insert", func(i int) {
+			op := composerOp{OpID: fmt.Sprintf("o%d-%d", b.N, i), Kind: composerOpInsert, Scope: composerScope(1), SeenRev: s.state.Rev, HistoryID: fmt.Sprintf("n%d", s.state.Rev), Text: string(source[i%1000 : i%1000+2000]), State: composerSent, At: time.Now().UnixMilli()}
+			if _, err := s.apply(composerRequest{StoreGen: s.state.StoreGen, KnownRev: s.state.Rev, Ops: []composerOp{op}}, noComposerSession); err != nil {
+				b.Fatal(err)
+			}
+		})
 	}
 }
 

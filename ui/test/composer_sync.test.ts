@@ -2,8 +2,8 @@
 // clock and a server that the test moves. What the real server makes of it is
 // tested in run_composer_sync_browser.cjs.
 import { composerDraftKey, holdComposerInsert, readComposerDraft, saveComposerDraft, updateComposerDraftSync } from "../src/composer_draft_store";
-import { COMPOSER_HISTORY_MAX_ENTRIES, COMPOSER_HISTORY_PREFIX, clearComposerHistory, finishComposerInsert, listComposerHistory, recordComposerHistory, removeComposerHistoryEntry } from "../src/composer_history";
-import { startComposerSync } from "../src/composer_sync";
+import { COMPOSER_HISTORY_MAX_ENTRIES, COMPOSER_HISTORY_PREFIX, clearComposerHistory, countComposerHistory, finishComposerInsert, listComposerHistory, recordComposerHistory, removeComposerHistoryEntry } from "../src/composer_history";
+import { isLargeComposerBody, startComposerSync } from "../src/composer_sync";
 import { composerSync, connectComposerSync, type ComposerSyncPort } from "../src/composer_sync_port";
 
 function equal(actual: unknown, expected: unknown, message: string): void {
@@ -81,7 +81,7 @@ class Server {
     if (special === "lost") throw new TypeError("network");
     if (special) return reply(special);
     if (sent.method === "GET") {
-      if (sent.etag === `"${this.gen}.${this.rev}"`) return reply({ status: 304 });
+      if (sent.etag === `W/"${this.gen}.${this.rev}"` || sent.etag === `"${this.gen}.${this.rev}"`) return reply({ status: 304 });
       return reply({ status: 200, body: { store_gen: this.gen, rev: this.rev, records: this.records, history: this.history } });
     }
     this.rev += 1;
@@ -122,6 +122,8 @@ const type = (scope: string, text: string): void => {
 };
 const hide = async (): Promise<void> => { doc.visibilityState = "hidden"; page.emit("visibilitychange"); await settle(); };
 const show = async (): Promise<void> => { doc.visibilityState = "visible"; page.emit("visibilitychange"); await advance(0); };
+// As many as the server keeps, a second apart.
+const serverPrompts = (state = "sent", rest = "") => Array.from({ length: 1_000 }, (_, id) => ({ history_id: `h${id}`, record_id: "r1", text: `prompt ${id}${rest}`, state, at: now - 1_000 * (id + 1) }));
 const kinds = (sent: Sent | undefined): string[] => (sent?.ops ?? []).map((op) => `${op.kind}:${op.text ?? ""}`);
 
 const tests: Record<string, () => Promise<void>> = {
@@ -335,7 +337,7 @@ const tests: Record<string, () => Promise<void>> = {
     await advance(1_000);
     equal(server.gets().length, 3, "not while it is hidden");
     await show();
-    equal([server.gets().length, server.sent.at(-1)!.etag], [4, '"g1.41"'], "and in front again, asking what is new");
+    equal([server.gets().length, server.sent.at(-1)!.etag], [4, 'W/"g1.41"'], "and in front again, asking what is new");
   },
 
   async "only text of this store is sent"() {
@@ -634,53 +636,70 @@ const tests: Record<string, () => Promise<void>> = {
     equal([server.posts().length, server.posts()[2]!.known, readComposerDraft("s").draft!.dirty], [3, 2, false], "then it goes on");
   },
 
-  // 200 are listed, one more is known.
-  async "Clear deletes what the list shows, and nothing else"() {
+  // The server lists far more than this browser's storage takes, and longer texts.
+  async "the server's whole list is shown, whatever fits in storage"() {
     const server = new Server();
     server.rev = 5;
     server.records = [{ record_id: "r1", scope: "s", name: "main", draft: "", draft_rev: 1, touched_at: now }];
-    const prompt = (id: number) => ({ history_id: `h${id}`, record_id: "r1", text: `prompt ${id}`, state: "sent", at: now - 1_000 * id - 1_000 });
-    server.history = Array.from({ length: COMPOSER_HISTORY_MAX_ENTRIES }, (_, id) => prompt(id));
+    server.history = serverPrompts("sent", "x".repeat(2_000));
     open(server);
     await advance(10_000);
-    recordComposerHistory("written here", "s");
+    equal(countComposerHistory("s"), { session: 1_000, all: 1_000 }, "2 MB of prompts");
+    for (let id = 0; id < COMPOSER_HISTORY_MAX_ENTRIES + 20; id += 1) recordComposerHistory(`written here ${id}`, "s", { nowMs: now - id });
     const shown = listComposerHistory({ scope: "s", filter: "session" });
-    equal([shown.length, shown[0]!.text, shown.some(({ id }) => id === "h199")], [COMPOSER_HISTORY_MAX_ENTRIES, "written here", false], "the oldest one has no place");
-    const first = new Set([shown[0]!.id, shown[1]!.id]);
-    equal(clearComposerHistory({ scope: "s", filter: "session", only: first }), 2, "at most what it was asked about");
-    equal(clearComposerHistory({ scope: "s", filter: "session" }), COMPOSER_HISTORY_MAX_ENTRIES - 1, "then the rest of the list");
-    await advance(1_000);
-    const deleted = server.posts().flatMap(({ ops }) => ops).filter(({ kind }) => kind === "delete").flatMap(({ history_ids }) => history_ids as string[]);
-    equal([deleted.length, deleted.includes("h0"), deleted.includes("h198"), deleted.includes("h199")], [COMPOSER_HISTORY_MAX_ENTRIES + 1, true, true, true], "h199 was listed the second time");
+    equal([shown.length, shown[0]!.text, shown.at(-1)!.id], [1_000 + COMPOSER_HISTORY_MAX_ENTRIES, "written here 0", "h999"], "those of this browser do not take the place of any");
+    const stored = [...local.map].filter(([key]) => key.startsWith(COMPOSER_HISTORY_PREFIX));
+    equal([stored.length, stored.some(([, value]) => value.includes("xxx"))], [COMPOSER_HISTORY_MAX_ENTRIES, false], "storage has its own limit, and none of the server's");
+    await advance(3_000);
+    equal(server.posts().flatMap(({ ops }) => ops).length, COMPOSER_HISTORY_MAX_ENTRIES, "all that is stored is sent");
   },
 
-  async "a prompt that has no place in the list survives Clear all"() {
+  async "Clear deletes what it was asked about, and nothing else"() {
     const server = new Server();
     server.rev = 5;
     server.records = [{ record_id: "r1", scope: "s", name: "main", draft: "", draft_rev: 1, touched_at: now }];
-    server.history = Array.from({ length: COMPOSER_HISTORY_MAX_ENTRIES }, (_, id) => ({ history_id: `h${id}`, record_id: "r1", text: `prompt ${id}`, state: "sent", at: now - 1_000 * id - 1_000 }));
+    server.history = serverPrompts();
     open(server);
     await advance(10_000);
     recordComposerHistory("written here", "s");
-    equal(clearComposerHistory({ filter: "all" }), COMPOSER_HISTORY_MAX_ENTRIES, "all that is listed");
+    const deletions = () => server.posts().flatMap(({ ops }) => ops).filter(({ kind }) => kind === "delete").map(({ history_ids }) => history_ids as string[]);
+    const page = listComposerHistory({ scope: "s", filter: "session" }).slice(0, 100);
+    equal(clearComposerHistory({ scope: "s", filter: "session", only: new Set(page.map(({ id }) => id)) }), 100, "one page");
+    const rest = listComposerHistory({ scope: "s", filter: "session" });
+    equal([rest.length, rest[0]!.id], [901, "h99"], "the older ones stay, and are next");
     await advance(1_000);
-    const deleted = server.posts().flatMap(({ ops }) => ops).filter(({ kind }) => kind === "delete").flatMap(({ history_ids }) => history_ids as string[]);
-    equal([deleted.length, deleted.includes("h199")], [COMPOSER_HISTORY_MAX_ENTRIES, false], "the server keeps the other one");
-    equal(listComposerHistory({ filter: "all" }).map(({ id }) => id), ["h199"], "and it is listed now");
+    equal([deletions().length, [...deletions()[0]!].sort()], [1, page.map(({ id }) => id).sort()], "the server hears of the same ones");
+
+    // All of them, with others that were written here, while the server does not answer.
+    server.answer = ({ method }) => (method === "POST" ? "lost" : undefined);
+    for (let id = 0; id < COMPOSER_HISTORY_MAX_ENTRIES; id += 1) recordComposerHistory(`more ${id}`, "s", { nowMs: now - id });
+    equal(clearComposerHistory({ scope: "s", filter: "session" }), 901 + COMPOSER_HISTORY_MAX_ENTRIES, "more than one deletion holds");
+    equal(listComposerHistory({ filter: "all" }), [], "nothing is listed");
+    // The page goes: what fits is a part.
+    const before = server.posts().length;
+    await hide();
+    const leaving = server.posts()[before]!;
+    equal([leaving.keepalive, leaving.bytes <= 16 * 1024, (leaving.ops[0]!.history_ids as string[]).length], [true, true, 200], "some go with it");
+    server.answer = () => undefined;
+    open(server, true);
+    await advance(10_000);
+    equal(listComposerHistory({ filter: "all" }), [], "nor after a reload");
+    const sent = deletions().slice(-2);
+    equal([sent.map(({ length }) => length), new Set(sent.flat()).size, sent.flat().includes("h999")], [[1_000, 101], 1_101, true], "no deletion is forgotten");
   },
 
   async "a long prompt that was sent is listed and saved"() {
     const server = new Server();
     open(server).attach(box("s").port);
     await advance(10_000);
-    const longest = "\"".repeat(65_535);
-    for (const text of ["x".repeat(65_537), longest]) {
+    const longest = "\"".repeat(262_144);
+    for (const text of ["x".repeat(131_073), longest]) {
       holdComposerInsert({ id: `long-${text.length}`, scope: "s", text, startedAt: now, storeGen: "g1", seenRev: 0 });
       finishComposerInsert({ id: `long-${text.length}`, scope: "s", text, startedAt: now, storeGen: "g1", seenRev: 0 }, "sent");
       await advance(1_000);
     }
-    equal(listComposerHistory({ scope: "s" }).map(({ text, state }) => [text.length, state]), [[65_535, "sent"], [65_537, "sent"]], "here");
-    equal(server.posts().map(({ ops }) => ops.map(({ kind, text }) => [kind, text!.length])), [[["insert", 65_537]], [["insert", 65_535]]], "and there");
+    equal(listComposerHistory({ scope: "s" }).map(({ text, state }) => [text.length, state]), [[262_144, "sent"], [131_073, "sent"]], "here");
+    equal(server.posts().map(({ ops }) => ops.map(({ kind, text }) => [kind, text!.length])), [[["insert", 131_073]], [["insert", 262_144]]], "and there");
     server.history = [{ history_id: "far", record_id: "", text: `${longest.slice(1)}y`, state: "sent", at: now + 1 }];
     server.rev += 1;
     composerSync()!.hint(`g1.${server.rev}`);
@@ -743,18 +762,18 @@ const tests: Record<string, () => Promise<void>> = {
     equal([server.posts().length, [...local.map.keys()].filter((key) => key.includes("removal"))], [2, []], "and not once it is known");
   },
 
-  async "a draft of a session that is gone is listed below 200 newer prompts"() {
+  async "a draft of a session that is gone is listed below 1,000 newer prompts"() {
     const server = new Server();
     server.rev = 5;
     server.records = [
       { record_id: "r1", scope: "s", name: "main", draft: "", draft_rev: 1, touched_at: now },
       { record_id: "r2", scope: "gone", name: "old", draft: "stranded", draft_rev: 2, touched_at: now - 3_600_000 },
     ];
-    server.history = Array.from({ length: COMPOSER_HISTORY_MAX_ENTRIES }, (_, id) => ({ history_id: `h${id}`, record_id: "r1", text: `prompt ${id}`, state: "not_sent", at: now - 1_000 * id }));
+    server.history = serverPrompts("not_sent");
     open(server);
     await advance(1_000);
     const all = listComposerHistory({ filter: "all" });
-    equal([all.length, all.at(-1)!.text, all.at(-1)!.draft?.name], [COMPOSER_HISTORY_MAX_ENTRIES + 1, "stranded", "old"], "it takes no place from them");
+    equal([all.length, all.at(-1)!.text, all.at(-1)!.draft?.name], [1_001, "stranded", "old"], "it takes no place from them");
   },
 
   // Neither had seen a draft of the session when it was written.
@@ -813,6 +832,38 @@ const tests: Record<string, () => Promise<void>> = {
     await advance(120_000);
     equal([readComposerDraft("s").draft!.text, sync.draftOnlyHere("s"), server.posts().length], ["from the other tab", true, 0], "the text stays here until somebody writes on");
     equal(listComposerHistory({ scope: "s" }).map(({ text, draft: listed }) => [text, listed?.name !== undefined]), [["from the backup", true]], "and the other one is listed");
+  },
+
+  async "multibyte POST bodies use UTF-8 bytes for the large-upload timeout"() {
+    equal(isLargeComposerBody("a".repeat(256 * 1024)), false, "256 KiB ASCII stays within the small budget");
+    equal(isLargeComposerBody("a".repeat(256 * 1024 + 1)), true, "above 256 KiB ASCII takes the large budget");
+    // 100,000 CJK chars: 100,000 UTF-16 units (< 256 KiB) but 300,000 UTF-8 bytes (> 256 KiB).
+    equal(isLargeComposerBody("\u6f22".repeat(100_000)), true, "multibyte UTF-8 above 256 KiB takes the large budget");
+    equal(isLargeComposerBody("\u6f22".repeat(80_000)), false, "240,000 UTF-8 bytes stays within the small budget");
+  },
+
+  async "Clear preserves server deletion stamps under storage quota pressure"() {
+    const server = new Server();
+    server.rev = 5;
+    server.records = [{ record_id: "r1", scope: "s", name: "main", draft: "", draft_rev: 1, touched_at: now }];
+    server.history = Array.from({ length: 100 }, (_, id) => ({ history_id: `q${id}`, record_id: "r1", text: `quota ${id}`, state: "sent", at: now - 1_000 * (id + 1) }));
+    open(server);
+    await advance(10_000);
+    let quotaWrites = 0;
+    const origSetItem = local.setItem.bind(local);
+    local.setItem = (key: string, value: string): void => {
+      quotaWrites += 1;
+      if (quotaWrites > 2 && quotaWrites <= 200) throw new Error("QuotaExceededError");
+      origSetItem(key, value);
+    };
+    try {
+      equal(clearComposerHistory({ scope: "s", filter: "session" }), 100, "all 100 cleared despite quota errors");
+    } finally {
+      local.setItem = origSetItem;
+    }
+    await advance(1_000);
+    const sent = server.posts().flatMap(({ ops }) => ops).filter(({ kind }) => kind === "delete").flatMap(({ history_ids }) => history_ids as string[]);
+    equal([sent.length, [...new Set(sent)].sort().length], [100, 100], "every cleared server prompt is still sent for deletion");
   },
 };
 

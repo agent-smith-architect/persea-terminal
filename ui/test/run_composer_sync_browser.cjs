@@ -22,6 +22,7 @@ const CLEAR = ".attachment-page__composer-clear";
 const RECENT = ".attachment-page__composer-history-toggle";
 const LIST = ".attachment-page__composer-history";
 const ROW = ".attachment-page__composer-history-item";
+const MORE = ".attachment-page__composer-history-more > button";
 const FOOTER = ".attachment-page__composer-history-footer";
 const STATUS = ".attachment-page__composer-status";
 
@@ -344,8 +345,11 @@ async function forgottenRepeat({ stack, device }) {
   await saved(stack, "from the phone, and newer");
   const { op_id: id } = JSON.parse(late.body).ops[0];
   const { store_gen } = stack.stored();
-  for (let i = 0; i < 17; i += 1) {
-    const ops = Array.from({ length: 32 }, (_, n) => ({ op_id: `x${i}-${n}`, kind: "delete", seen_rev: 0, history_ids: ["none"] }));
+  // It remembers 2,048, and each of these names 17.
+  for (let i = 0; i < 5; i += 1) {
+    const ops = Array.from({ length: 32 }, (_, n) => ({
+      op_id: `x${i}-${n}`, kind: "delete", seen_rev: 0, supersedes: Array.from({ length: 16 }, (_s, m) => `x${i}-${n}-${m}`), history_ids: ["none"],
+    }));
     await deliver(phone, stack, { body: JSON.stringify({ store_gen, known_rev: 0, ops }) });
   }
   assert.equal(stack.stored().applied.some((mark) => mark.id === id), false, "it is forgotten");
@@ -612,8 +616,8 @@ async function restored({ stack, device }) {
   assert.deepEqual(prompts(stack).concat(drafts(stack)).flat().includes("a draft that nobody got, edited"), true);
 }
 
-// The list has 200 places. What has none was never seen, and a draft of a
-// session that is gone can be reached nowhere else.
+// The server's list is long, and the page shows it in parts. Clear is for the
+// part that was shown. A draft of a session that is gone can be reached nowhere else.
 async function fullList({ stack, device }) {
   const old = await device({ scope: scopeOf("gone") });
   await write(old, "stranded");
@@ -629,7 +633,9 @@ async function fullList({ stack, device }) {
   const state = stack.stored();
   const { record_id } = state.records.find((record) => record.scope === SCOPE);
   const now = Date.now();
-  state.history = Array.from({ length: 200 }, (_, i) => ({ history_id: `h${i}`, record_id, text: `prompt ${i}`, state: "sent", at: now - i, rev: 1 }));
+  // Together longer than what localStorage may take.
+  const filler = " and what it asks for".repeat(60);
+  state.history = Array.from({ length: 1_000 }, (_, i) => ({ history_id: `h${i}`, record_id, text: `prompt ${i}${filler}`, state: "sent", at: now - i, rev: 1 }));
   state.records.find((record) => record.scope !== SCOPE).touched_at = now - 3_600_000;
   stack.restore(state);
   await stack.startFront();
@@ -642,36 +648,70 @@ async function fullList({ stack, device }) {
   down = true;
   await write(page, "the newest");
   await insert(page);
+  const more = page.locator(MORE);
+  const clear = page.locator(".attachment-page__composer-history-clear");
+  const view = async () => [await page.locator(ROW).count(), await more.count() ? await more.textContent() : "", await clear.textContent()];
+  const tabs = () => page.locator(".attachment-page__composer-history-count").allTextContents();
   const rows = await recent(page);
-  assert.deepEqual([rows.length, rows.at(-1), rows.filter(([text]) => text === "prompt 199").length], [201, ["stranded", "Draft", "Other session"], 0], "200 prompts, and the draft below them");
+  assert.deepEqual([await view(), await tabs()], [[100, "Show more (902 older)", "Clear 100"], ["1001", "1002"]], "the newest 100, and how many there are");
+  assert.deepEqual([rows[0], rows[99][0].split(" and")[0]], [["the newest"], "prompt 98"]);
+  await more.scrollIntoViewIfNeeded();
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `more-${ENGINE}.png`) });
+  const { scrollTop } = await page.locator(`${LIST}-list`).evaluate(({ scrollTop: top }) => ({ scrollTop: top }));
+  await clear.click();
+  assert.equal(await clear.textContent(), "Clear 100?");
+  await more.click();
+  assert.deepEqual(await view(), [300, "Show more (702 older)", "Clear 300"], "the first click was for fewer");
+  assert.ok(Math.abs(await page.locator(`${LIST}-list`).evaluate((list) => list.scrollTop) - scrollTop) < 60, "the list stays where it was");
+  await more.focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual([(await view())[0], await page.evaluate(() => document.activeElement.closest("li").dataset.entryId)], [500, "h299"], "with the keyboard it goes on at the first new one");
+
+  // Another tab of the list, or the list opened again, starts anew.
+  await page.locator(`${LIST} [data-history-filter="session"]`).click();
+  assert.deepEqual(await view(), [100, "Show more (901 older)", "Clear 100"]);
+  await more.click();
+  assert.equal((await view())[0], 300);
+  await page.locator(".attachment-page__composer-history-close").click();
+  await page.locator(RECENT).click();
+  assert.equal((await view())[0], 100);
+  await recent(page);
+
+  // Clear takes the part that is shown, also from the server.
+  await clear.click();
+  await page.waitForTimeout(450);
+  await clear.click();
+  assert.deepEqual([await view(), await tabs()], [[100, "Show more (802 older)", "Clear 100"], ["901", "902"]], "the next ones are shown");
+  down = false;
+  await until(() => prompts(stack).length === 901 || prompts(stack).length, "100 are deleted");
+  await quiet(stack);
+  const left = () => stack.stored().history.map(({ history_id }) => history_id);
+  const from = (first) => state.history.slice(first).map(({ history_id }) => history_id);
+  assert.deepEqual([left().sort(), drafts(stack)], [from(99).sort(), ["stranded"]], "exactly those that had a row");
+
+  // Another device adds a prompt AND a draft between the two clicks: they take rows,
+  // pushing captured entries past row 100, yet the armed label stays "Clear 100?".
+  await clear.click();
+  assert.equal(await clear.textContent(), "Clear 100?");
+  const arrives = { op_id: "o1", kind: "insert", scope: scopeOf("other"), seen_rev: 0, base_rev: 0, supersedes: [], history_id: "h-other", text: "arrived meanwhile", state: "sent", at: Date.now() };
+  const arrivesDraft = { op_id: "o2", kind: "draft", scope: scopeOf("other"), seen_rev: 0, base_rev: 0, supersedes: [], active: true, text: "incoming draft" };
+  await deliver(page, stack, { body: JSON.stringify({ store_gen: state.store_gen, known_rev: 0, ops: [arrives, arrivesDraft] }) });
+  await page.evaluate(() => look());
+  await until(async () => (await page.locator(ROW, { hasText: "arrived meanwhile" }).count()) === 1, "it is listed");
+  assert.equal(await clear.textContent(), "Clear 100?", "armed label matches the captured targets, not shifted rows");
+  await page.waitForTimeout(450);
+  await clear.click();
+  await until(() => prompts(stack).length === 802 || prompts(stack).length, "the ones from before are deleted");
+  await quiet(stack);
+  assert.deepEqual([left().sort(), drafts(stack).sort()], [["h-other", ...from(199)].sort(), ["incoming draft", "stranded"]], "exactly those of the first click");
+
+  // Below all of them the draft can be loaded, and then the button has no more to show.
+  await recent(page);
+  for (let shown = 100; shown < 804; shown += 200) await more.click();
+  assert.deepEqual(await view(), [804, "", "Clear all"]);
   const row = page.locator(ROW, { hasText: "stranded" });
   await row.scrollIntoViewIfNeeded();
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `full-${ENGINE}.png`) });
-  const clear = page.locator(".attachment-page__composer-history-clear");
-  await clear.click();
-  await page.waitForTimeout(450);
-  await clear.click();
-  await until(async () => (await recent(page)).length === 2, "the one that had no place is listed now");
-  down = false;
-  await until(() => prompts(stack).length === 1 || prompts(stack).length, "the others are deleted");
-  await quiet(stack);
-  assert.deepEqual([prompts(stack), drafts(stack)], [[["prompt 199", "sent"]], ["stranded"]], "nothing that was not listed");
-
-  // Another device adds a prompt between the two clicks.
-  await recent(page);
-  await clear.click();
-  const arrives = { op_id: "o1", kind: "insert", scope: scopeOf("other"), seen_rev: 0, base_rev: 0, supersedes: [], history_id: "h-other", text: "arrived meanwhile", state: "sent", at: Date.now() };
-  await deliver(page, stack, { body: JSON.stringify({ store_gen: state.store_gen, known_rev: 0, ops: [arrives] }) });
-  await page.evaluate(() => look());
-  await until(async () => (await page.locator(ROW, { hasText: "arrived meanwhile" }).count()) === 1, "it is listed");
-  await page.waitForTimeout(450);
-  await clear.click();
-  await until(() => prompts(stack).length === 1 || prompts(stack).length, "the one from before is deleted");
-  await quiet(stack);
-  assert.deepEqual([prompts(stack), drafts(stack)], [[["arrived meanwhile", "sent"]], ["stranded"]], "nothing that was not listed at the first click");
-
-  // From there the draft can be loaded.
-  await recent(page);
   await row.locator(".attachment-page__composer-history-load").click();
   assert.equal(await box(page), "stranded");
 }
@@ -679,18 +719,23 @@ async function fullList({ stack, device }) {
 // The server has no room. That does not change by asking again.
 async function refusedStays({ stack, device }) {
   const page = await device();
-  const others = await Promise.all([1, 2, 3, 4].map((i) => device({ scope: scopeOf(`big${i}`) })));
-  for (const [i, other] of others.entries()) {
-    await write(other, `${i}${"b".repeat(120_000)}`);
-    await until(() => drafts(stack).length === i + 1, `${i + 1} long drafts`);
-  }
+  const other = await device({ scope: scopeOf("other") });
   await quiet(stack);
+  for (const each of [page, other]) await each.goto("about:blank");
+  await stack.killFront();
+  const state = stack.stored();
+  // 8 MiB of text that the terminal may not have, but for the last 42 KB.
+  state.history = [...Array(16).fill(512_000), 154_000].map((length, i) => ({ history_id: `h${i}`, record_id: "", text: `${i}`.padEnd(length, "b"), state: "not_sent", at: Date.now(), rev: state.rev }));
+  stack.restore(state);
+  await stack.startFront();
+  for (const [each, scope] of [[page, SCOPE], [other, scopeOf("other")]]) await openOn(each, stack, scope);
   const text = "m".repeat(60_000);
   await write(page, text);
   await until(async () => (await page.locator(STATUS).textContent()).includes(ONLY_HERE), "it says where the draft is");
   await quiet(stack);
   // There is room now, but nobody has touched the text.
-  await write(others[0], "short");
+  await deliver(other, stack, { body: JSON.stringify({ store_gen: state.store_gen, known_rev: 0, ops: [{ op_id: "room", kind: "delete", seen_rev: 0, history_ids: ["h1"] }] }) });
+  await write(other, "short");
   await saved(stack, "short");
   const before = posts(stack).length;
   await page.reload();
@@ -729,39 +774,34 @@ async function removalOutlives({ stack, device }) {
   assert.equal(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("removal")).length), 0, "once");
 }
 
-async function tooLong({ stack, device }) {
+// The longest Insert that the terminal takes, 256 KiB with the marks of a paste,
+// of a character that JSON doubles. And a draft as long as the browser stores.
+async function longest({ stack, device }) {
   const page = await device();
   const phone = await device();
-  // Long, but the server takes it: both list it.
-  const paste = "p".repeat(100_000);
+  const paste = "\"".repeat(256 * 1024 - 12);
   await write(page, paste);
   await insert(page);
-  await until(() => prompts(stack).length === 1 || prompts(stack).length, "a long Insert is saved");
+  assert.deepEqual(await page.evaluate(() => sent.map((text) => text.length)), [paste.length]);
+  await until(() => prompts(stack).length === 1 || prompts(stack).length, "the Insert is saved");
+  assert.equal(stack.stored().history[0].text, paste, "whole");
   await phone.evaluate(() => look());
-  for (const each of [page, phone]) await lists(each, [[`${paste.slice(0, 319)}\u2026`]], "and listed on both");
-  await remove(phone, "ppp");
+  for (const each of [page, phone]) await lists(each, [[`${paste.slice(0, 319)}\u2026`]], "it is listed on both, and nowhere as only here");
+  await phone.locator(".attachment-page__composer-history-load").click();
+  assert.equal((await box(phone)) === paste, true, "and can be inserted there too");
+  await write(phone, "");
+  await remove(phone, "\"\"\"");
   await until(() => prompts(stack).length === 0, "and deleted on both");
   await page.evaluate(() => look());
   await quiet(stack);
-  await write(page, "short");
-  await saved(stack, "short");
-  await phone.evaluate(() => look());
-  await shows(phone, "short");
-  // 140,000 bytes: too many for the server, and few enough for this browser.
-  const long = "\u00e9".repeat(70_000);
+
+  const long = "\u00e9".repeat(130_000);
   await write(page, long);
-  await until(async () => (await page.locator(STATUS).textContent()).includes(ONLY_HERE), "a draft over the limit says so");
-  assert.deepEqual(drafts(stack), ["short"]);
-  await insert(page, "partial");
-  await until(() => drafts(stack).length === 0 || drafts(stack), "its Insert still clears the draft of the others");
+  await until(() => drafts(stack)[0] === long || drafts(stack).length, "a long draft is saved");
   await phone.evaluate(() => look());
-  await shows(phone, "");
-  await quiet(stack);
-  assert.ok(posts(stack).length < 12, `it is not sent again and again: ${posts(stack).length}`);
-  await write(page, "short again");
-  await saved(stack, "short again");
-  await lists(page, [[`${long.slice(0, 319)}\u2026`, "Delivery unknown \u2014 check terminal", ONLY_HERE]], "the Insert is listed here");
-  assert.equal(await footer(page), SAVED, "that is no failure");
+  await until(async () => (await box(phone)) === long, "and is on the phone");
+  assert.doesNotMatch(await page.locator(STATUS).textContent(), new RegExp(ONLY_HERE));
+  assert.equal(await footer(page), SAVED);
 }
 
 // A session that is gone, or was restarted under another identity.
@@ -862,7 +902,7 @@ function follow(page) {
   page.on("response", async (response) => {
     if (new URL(response.url()).pathname !== STATE) return;
     if (response.request().method() === "GET") seen.etag = response.headers().etag ?? seen.etag;
-    else await response.json().then(({ store_gen, rev, refresh }) => { if (!refresh) seen.etag = `"${store_gen}.${rev}"`; }).catch(() => undefined);
+    else await response.json().then(({ store_gen, rev, refresh }) => { if (!refresh) seen.etag = `W/"${store_gen}.${rev}"`; }).catch(() => undefined);
   });
   return seen;
 }
@@ -880,7 +920,7 @@ async function everyPage({ stack, visit }) {
     await pages.dashboard.locator(".dashboard-refresh").click();
     await until(() => {
       const { store_gen, rev } = stack.stored();
-      return Object.values(seen).every(({ etag }) => etag === `"${store_gen}.${rev}"`) || [seen, rev];
+      return Object.values(seen).every(({ etag }) => etag === `W/"${store_gen}.${rev}"`) || [seen, rev];
     }, label, 15_000);
   };
 
@@ -1002,7 +1042,7 @@ async function sixPanes({ stack, visit }) {
 
 const PRODUCT = { everyPage: ["s1", "s2"], sixPanes: ["s1", "s2", "s3", "s4", "s5", "s6"] };
 const CASES = {
-  everyPage, sixPanes, follows, conflicts, lostAnswers, pageHide, serverKilled, neverByItself, tooLong, strandedDraft, whileInUse,
+  everyPage, sixPanes, follows, conflicts, lostAnswers, pageHide, serverKilled, neverByItself, longest, strandedDraft, whileInUse,
   takenBack, forgottenRepeat, firstDrafts, previousVersion, restored, fullList, refusedStays, removalOutlives,
 };
 

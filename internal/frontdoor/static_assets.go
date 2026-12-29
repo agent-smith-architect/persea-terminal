@@ -64,6 +64,7 @@ func (versions assetVersions) versionedDocument(document []byte) []byte {
 }
 
 // Static compression never wraps HTML or authenticated terminal/API payloads.
+// The one API reply that is compressed is writeComposerState's.
 // The representations are generated together by the release's UI build.
 func staticAssets(directory string, versions assetVersions) http.Handler {
 	plain := http.FileServer(http.Dir(directory))

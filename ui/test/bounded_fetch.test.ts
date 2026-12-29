@@ -46,6 +46,17 @@ async function main(): Promise<void> {
     assert(!seen[0]!.aborted, "a settled request was cancelled after its deadline");
   }
   {
+    // A large reply has its own time once it has begun, and only then.
+    const started = Date.now();
+    const { fetcher, seen } = server("stalled-body");
+    const pending = outcome(boundedFetchWithin(30, fetcher, 200)("/api/composer-state"));
+    await sleep(100);
+    assert(!seen[0]!.aborted, "a reply that had begun was cancelled at the first deadline");
+    assert(await Promise.race([pending, sleep(1_000)]) instanceof RequestTimeoutError && Date.now() - started < 1_000, "a stalled large reply did not end at its own deadline");
+    const silent = Date.now();
+    assert(await outcome(boundedFetchWithin(30, server("no-headers").fetcher, 5_000)("/api/composer-state")) instanceof RequestTimeoutError && Date.now() - silent < 1_000, "a dead link had to wait for the second deadline");
+  }
+  {
     const { fetcher } = server("no-content");
     const response = await boundedFetchWithin(50, fetcher)("/api/csrf");
     assert(response.status === 204, "a reply without content was not returned");

@@ -11,8 +11,12 @@ without a server copy:
 
 - `composer_draft_store.ts` keeps one draft per session and a copy of each
   Insert until its outcome is known;
-- `composer_history.ts` keeps Recent prompts: 200 entries, for 72 hours. A sent
-  prompt over 128 KiB as JSON, the most the server takes, is not listed.
+- `composer_history.ts` keeps Recent prompts: 200 entries and about 1 MiB, for
+  72 hours. Prompts that were sent make room first, and of those the ones that the
+  server has.
+
+These limits are small because all pages of the origin share about 5 MiB. They do not
+apply to what the server lists.
 
 An Insert whose outcome never arrived is listed as **Delivery unknown — check
 terminal**, one that did not reach the terminal as **Not sent**. Neither returns
@@ -42,7 +46,9 @@ bundled alone has no sync code and no stylesheet.
 
 State is read when the page opens or comes back to the front, when a session
 list reports a newer revision (`composer_etag`), and when the Composer or Recent
-prompts opens after more than 30 s. `readInventory()` in `dashboard.ts` is the one
+prompts opens after more than 30 s. A state of 1 KiB or more is sent with gzip when the
+browser accepts it, which makes it about a quarter as long, and an unchanged one is only
+confirmed (304). A reply must begin within 10 s and may then take 180 s. `readInventory()` in `dashboard.ts` is the one
 reader of session lists and passes that revision on, for the Dashboard, a
 standalone terminal and a workspace alike.
 
@@ -73,7 +79,7 @@ standalone terminal and a workspace alike.
   stored as that session's draft.
 - **A draft survives its session.** When tmux restarts, the draft moves to the new
   session of the same name on the same server. A draft whose session is not on this
-  page is listed under **All** with a **Draft** badge, beside the 200 prompts.
+  page is listed under **All** with a **Draft** badge.
 
 ### What the Composer says
 
@@ -84,18 +90,36 @@ standalone terminal and a workspace alike.
 | Last request failed | Not synced · kept in this browser |
 
 Text that will not reach the server without another edit is marked **On this device
-only**: text from before, and text that the server refused because it is over 128 KiB
-as JSON or found no room.
+only**: text from before, and text that the server refused, as a rule because it found
+no room.
 
-**Clear** removes the prompts that were listed at its first click, on every device.
-One that arrives before the second click, or that the list had no room for, stays.
-Drafts of other sessions are removed one by one.
+Recent prompts opens with the newest 100 rows, and **Show more** adds 200 at a time. The
+numbers on **This session** and **All** count every prompt. Closing the list or changing
+the tab goes back to 100.
+
+**Clear** removes the prompts that had a row at its first click, on every device. While
+there are older ones it says how many it takes (**Clear 100**). The older ones stay, and
+so does one that arrives before the second click. Drafts of other sessions are removed
+one by one.
 
 ### Limits
 
-The server keeps one file of at most 512 KiB for all sessions: up to 128 drafts and
-200 prompts. The oldest prompts that reached a terminal make room for new text.
-Drafts and all other prompts are never dropped for it. A request has at most 32 operations and 500 KiB.
+The server keeps one file for all sessions:
+
+| | At most |
+|---|---|
+| File | 8 MiB |
+| One text | 512 KiB as JSON: every Insert that the terminal takes, 256 KiB, also of characters that JSON doubles |
+| Prompts | 1,000 |
+| Sessions with a draft or prompts | 256 |
+| One request | 32 operations, 1 MiB |
+
+They are meant for a page that runs wild. The file is only as long as what is in it. When
+it is full, the oldest prompts that reached a terminal make room for new text. Drafts and
+all other prompts are never dropped for it.
+
+Each change writes the whole file, and each device that is open then reads it. To measure
+that: `go test -run '^$' -bench ComposerState ./internal/frontdoor`.
 
 ## Tests
 

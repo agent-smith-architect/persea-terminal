@@ -1,10 +1,9 @@
 import {
-  MAX_COMPOSER_SHARED_TEXT_BYTES,
   NOT_SYNCED,
   clearInsertedDraft,
   expireComposerDrafts,
+  fitsServerCopy,
   holdComposerInsert,
-  jsonBytes,
   listComposerInserts,
   parseComposerSync,
   readStoredJson,
@@ -25,8 +24,11 @@ import { composerSync, type ComposerListedDraft, type ComposerTextStamp } from "
 export const COMPOSER_HISTORY_PREFIX = "persea-terminal.composer.history.v2.";
 // The previous version's list, which its open tabs still write. Moved in and removed.
 export const COMPOSER_HISTORY_V1_KEY = "persea-terminal.composer.history.v1";
+// The next four are for localStorage, which a whole origin shares: about 5 MiB.
+// What a server copy lists stays in memory and has the server's own limits.
 export const COMPOSER_HISTORY_MAX_ENTRIES = 200;
-export const COMPOSER_HISTORY_MAX_DELETED = 1024;
+// More than one Clear can delete: 1,000 prompts of the server and the ones here.
+export const COMPOSER_HISTORY_MAX_DELETED = 2048;
 export const COMPOSER_HISTORY_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 // Holds every Insert that the terminal accepts, 256 KiB. JSON makes up to two
 // characters, so four stored bytes, of one byte: a quote, a line break. The rest
@@ -74,6 +76,8 @@ export type ComposerHistoryCache = {
   // Changes that storage refused, null for a deletion. They hold in this tab
   // and are tried again with the next change.
   readonly unsaved: Map<string, ComposerHistoryEntry | null>;
+  // Server stamps of deletions that storage refused, so retries still name their storeGen.
+  readonly unsavedDeletedStamps: Map<string, ComposerTextStamp>;
 };
 
 type HistoryOptions = Readonly<{
@@ -88,7 +92,7 @@ const MAX_ID_LENGTH = 128;
 let entrySerial = 0;
 
 export function createComposerHistoryCache(): ComposerHistoryCache {
-  return { entries: undefined, stored: undefined, unsaved: new Map() };
+  return { entries: undefined, stored: undefined, unsaved: new Map(), unsavedDeletedStamps: new Map() };
 }
 
 const defaultCache: ComposerHistoryCache = createComposerHistoryCache();
@@ -117,7 +121,7 @@ function rereadStorage(): void {
 // One key changed in another tab. Only that one is read: a cleared list is one
 // event per prompt, and the listeners hear of them together.
 function followStoredEntry(id: string): void {
-  const { stored, unsaved } = defaultCache;
+  const { stored, unsaved, unsavedDeletedStamps } = defaultCache;
   if (!stored) return rereadStorage();
   const nowMs = Date.now();
   const store = resolveStorage();
@@ -127,7 +131,10 @@ function followStoredEntry(id: string): void {
     // It was written before that tab could see what is known here.
     if (writeEntry(store, id, known!, nowMs) === undefined) unsaved.set(id, known!);
     current = known;
-  } else if (unsaved.has(id) && certainty(current) >= certainty(unsaved.get(id))) unsaved.delete(id);
+  } else if (unsaved.has(id) && certainty(current) >= certainty(unsaved.get(id))) {
+    unsaved.delete(id);
+    unsavedDeletedStamps.delete(id);
+  }
   if (JSON.stringify(current) === JSON.stringify(known)) return;
   if (current === undefined) stored.delete(id);
   else stored.set(id, current);
@@ -246,27 +253,32 @@ function importPreviousVersion(store: ComposerStorage, nowMs: number): void {
   }
 }
 
-// One entry per text and session, the newest. Sent prompts make room first. A
-// draft that a server copy lists takes no storage here and can be reached
-// nowhere else, so it neither counts nor makes room.
-function selectEntries(entries: ComposerHistoryEntry[]): ComposerHistoryEntry[] {
-  const texts = new Set<string>();
-  const unique = entries
+// One entry per text and session, the newest.
+function newestEntries(entries: ComposerHistoryEntry[]): ComposerHistoryEntry[] {
+  const texts = new Map<string, Set<string>>();
+  return entries
     .sort((a, b) => b.insertedAt - a.insertedAt || CERTAINTY[b.state] - CERTAINTY[a.state])
     .filter(({ scope, text, draft }) => {
-      const key = `${draft ? "draft" : ""}\u0000${scope}\u0000${text}`;
-      return !texts.has(key) && texts.add(key);
+      const key = `${draft ? "draft" : ""}\u0000${scope}`;
+      const known = texts.get(key) ?? new Set();
+      texts.set(key, known);
+      return !known.has(text) && known.add(text);
     });
+}
+
+// What storage has room for. Sent prompts make room first, and of those the ones
+// that a server copy has.
+function fitStorage(entries: ComposerHistoryEntry[]): ComposerHistoryEntry[] {
   const kept = new Set<ComposerHistoryEntry>();
   let total = 0;
-  const prompts = unique.filter(({ draft }) => !draft);
-  for (const entry of [...prompts.filter(({ state }) => state !== "sent"), ...prompts.filter(({ state }) => state === "sent")]) {
+  const place = ({ state, synced }: ComposerHistoryEntry): number => (state !== "sent" ? 0 : synced ? 2 : 1);
+  for (const entry of [...entries].sort((a, b) => place(a) - place(b))) {
     const bytes = serializedBytes(entry);
     if (kept.size >= COMPOSER_HISTORY_MAX_ENTRIES || total + bytes > COMPOSER_HISTORY_MAX_STORAGE_BYTES) continue;
     kept.add(entry);
     total += bytes;
   }
-  return unique.filter((entry) => entry.draft || kept.has(entry));
+  return entries.filter((entry) => kept.has(entry));
 }
 
 function listEntries({ stored, unsaved }: ComposerHistoryCache, nowMs: number): readonly ComposerHistoryEntry[] {
@@ -275,7 +287,7 @@ function listEntries({ stored, unsaved }: ComposerHistoryCache, nowMs: number): 
     if (entry && isFreshTimestamp(entry.insertedAt, nowMs)) found.set(id, entry);
     else found.delete(id);
   }
-  return Object.freeze(selectEntries([...found.values()]));
+  return Object.freeze(fitStorage(newestEntries([...found.values()])));
 }
 
 function loadEntries({ nowMs = Date.now(), storage, cache = defaultCache }: HistoryOptions = {}, useCached = false): readonly ComposerHistoryEntry[] {
@@ -285,19 +297,26 @@ function loadEntries({ nowMs = Date.now(), storage, cache = defaultCache }: Hist
   }
   const store = resolveStorage(storage);
   const stored = new Map<string, ComposerHistoryEntry | null>();
-  const deleted: Array<Readonly<{ key: string; at: number }>> = [];
+  const deleted: Array<Readonly<{ key: string; at: number; unsent: boolean }>> = [];
   if (store) {
     importPreviousVersion(store, nowMs);
-    for (const [id, entry] of cache.unsaved) if (writeEntry(store, id, entry, nowMs) !== undefined) cache.unsaved.delete(id);
+    for (const [id, entry] of cache.unsaved) {
+      const stamp = entry === null ? cache.unsavedDeletedStamps.get(id) : undefined;
+      if (writeEntry(store, id, entry, nowMs, stamp) !== undefined) {
+        cache.unsaved.delete(id);
+        cache.unsavedDeletedStamps.delete(id);
+      }
+    }
     for (const key of storedKeys(store, COMPOSER_HISTORY_PREFIX)) {
       const value = readStoredJson(store, key);
-      const at = (value as { deletedAt?: unknown } | undefined)?.deletedAt;
+      const { deletedAt: at, storeGen } = (value ?? {}) as { deletedAt?: unknown; storeGen?: unknown };
       const entry = parseEntry(value, nowMs);
-      if (isFreshTimestamp(at, nowMs)) deleted.push({ key, at });
+      if (isFreshTimestamp(at, nowMs)) deleted.push({ key, at, unsent: storeGen !== undefined });
       else if (entry && key === COMPOSER_HISTORY_PREFIX + entry.id) stored.set(entry.id, entry);
       else removeStored(store, key);
     }
-    deleted.sort((a, b) => b.at - a.at);
+    // Without its mark, a deletion that no server copy has yet would not reach one.
+    deleted.sort((a, b) => Number(b.unsent) - Number(a.unsent) || b.at - a.at);
     for (const { key } of deleted.splice(COMPOSER_HISTORY_MAX_DELETED)) removeStored(store, key);
     for (const { key } of deleted) stored.set(key.slice(COMPOSER_HISTORY_PREFIX.length), null);
   }
@@ -319,7 +338,8 @@ function loadEntries({ nowMs = Date.now(), storage, cache = defaultCache }: Hist
 let remote: readonly ComposerHistoryEntry[] = [];
 let merged: Readonly<{ local: readonly ComposerHistoryEntry[]; remote: readonly ComposerHistoryEntry[]; entries: readonly ComposerHistoryEntry[] }> | undefined;
 
-// Every prompt that is known, before one of the same text hides another.
+// Every prompt that is known, before one of the same text hides another. No
+// limit applies: the server's list and the one here each have theirs.
 function everyEntry(local: readonly ComposerHistoryEntry[], { stored, unsaved }: ComposerHistoryCache): ComposerHistoryEntry[] {
   const entries = new Map(local.map((entry) => [entry.id, entry]));
   for (const entry of remote) {
@@ -334,7 +354,7 @@ function everyEntry(local: readonly ComposerHistoryEntry[], { stored, unsaved }:
 function visibleEntries(options: HistoryOptions, useCached = false): readonly ComposerHistoryEntry[] {
   const local = loadEntries(options, useCached);
   if (options.storage !== undefined || options.cache !== undefined || remote.length === 0) return local;
-  if (merged?.local !== local || merged.remote !== remote) merged = { local, remote, entries: Object.freeze(selectEntries(everyEntry(local, defaultCache))) };
+  if (merged?.local !== local || merged.remote !== remote) merged = { local, remote, entries: Object.freeze(newestEntries(everyEntry(local, defaultCache))) };
   return merged.entries;
 }
 
@@ -382,7 +402,7 @@ export function listUnsyncedPrompts(storeGen: string): Readonly<{
     if (entry) add(entry);
     else {
       prompts.delete(id);
-      deleted.add(id);
+      if (defaultCache.unsavedDeletedStamps.get(id)?.storeGen === storeGen) deleted.add(id);
     }
   }
   return { prompts: [...prompts.values()].sort((a, b) => a.insertedAt - b.insertedAt), deleted: [...deleted], ids };
@@ -419,8 +439,11 @@ export function forgetServerPrompts({ storeGen, seenRev }: ComposerTextStamp): v
     const settled = value.deletedAt !== undefined || value.synced || value.refused;
     writeStored(store, key, JSON.stringify({ ...value, ...(settled ? { seenRev: Math.min(value.seenRev ?? 0, seenRev) } : NOT_SYNCED) }));
   }
-  const { unsaved } = defaultCache;
+  const { unsaved, unsavedDeletedStamps } = defaultCache;
   for (const [id, entry] of unsaved) if (entry?.storeGen === storeGen) unsaved.set(id, Object.freeze({ ...entry, ...NOT_SYNCED }));
+  for (const [id, stamp] of unsavedDeletedStamps) {
+    if (stamp.storeGen === storeGen) unsavedDeletedStamps.set(id, { storeGen, seenRev: Math.min(stamp.seenRev, seenRev) });
+  }
   rereadStorage();
 }
 
@@ -429,6 +452,7 @@ export function confirmServerPrompts(sent: readonly SentPrompt[], deleted: reado
   const store = resolveStorage();
   for (const prompt of sent) markEntry(store, prompt, { storeGen, seenRev, synced: true });
   for (const id of deleted) {
+    if (defaultCache.unsavedDeletedStamps.get(id)?.storeGen === storeGen) defaultCache.unsavedDeletedStamps.delete(id);
     const value = readStoredJson(store, COMPOSER_HISTORY_PREFIX + id) as { deletedAt?: unknown } | undefined;
     if (value?.deletedAt !== undefined) writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify({ deletedAt: value.deletedAt }));
   }
@@ -499,13 +523,16 @@ function addEntry(
   });
   // It is in the terminal, so it is listed only if every device can have it. The
   // others can be the only copy: they may take the whole budget.
-  if (state === "sent" && jsonBytes(text) > MAX_COMPOSER_SHARED_TEXT_BYTES) {
+  if (state === "sent" && !fitsServerCopy(text)) {
     // Too long to list, but it was sent: it must not stay listed as anything else.
     deleteEntries(loadEntries(options).filter((item) => same(item) && item.insertedAt <= insertedAt), options);
     return { stored: true };
   }
   if (writeEntry(store, id, entry, nowMs) === undefined) cache.unsaved.set(id, entry);
-  else cache.unsaved.delete(id);
+  else {
+    cache.unsaved.delete(id);
+    cache.unsavedDeletedStamps.delete(id);
+  }
   if (sync.storeGen !== undefined) composerSync()?.promptsChanged();
   // A newer entry can have the same text, or the limits drop this one, which
   // loses nothing when it was sent.
@@ -520,9 +547,13 @@ function deleteEntries(entries: readonly ComposerHistoryEntry[], options: Histor
   for (const { id, storeGen, seenRev = 0 } of entries) {
     releaseComposerInsert(id, insertBackends(options));
     cache.unsaved.delete(id);
-    if (writeEntry(store, id, null, nowMs, storeGen === undefined ? undefined : { storeGen, seenRev }) === null) continue;
-    cache.unsaved.set(id, null);
+    cache.unsavedDeletedStamps.delete(id);
+    const stamp = storeGen === undefined ? undefined : { storeGen, seenRev };
+    if (writeEntry(store, id, null, nowMs, stamp) === null) continue;
     removeStored(store, COMPOSER_HISTORY_PREFIX + id);
+    if (writeEntry(store, id, null, nowMs, stamp) === null) continue;
+    cache.unsaved.set(id, null);
+    if (stamp) cache.unsavedDeletedStamps.set(id, stamp);
   }
   historyChanged(options);
   composerSync()?.promptsChanged();
@@ -651,7 +682,8 @@ export function formatComposerHistoryPreview(
 ): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
-  const chars = Array.from(trimmed);
+  // The start is enough: a prompt can be long, and a list has many.
+  const chars = Array.from(trimmed.slice(0, 2 * maxChars + 2));
   if (chars.length <= maxChars) return trimmed;
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}\u2026`;
 }
@@ -672,8 +704,15 @@ export function formatComposerHistoryMeta(
   nowMs = Date.now(),
 ): string {
   const age = formatComposerHistoryAge(entry.insertedAt, nowMs);
-  const chars = Array.from(entry.text).length;
-  const lines = entry.text.split("\n").length;
+  const { text } = entry;
+  let chars = 0;
+  let lines = 1;
+  for (let index = 0; index < text.length; index += 1, chars += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit === 10) lines += 1;
+    // Both halves of a pair are one character.
+    else if (unit >= 0xd800 && unit < 0xdc00 && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) index += 1;
+  }
   const sizePart = lines > 1
     ? `${lines.toLocaleString()} lines \u00b7 ${chars.toLocaleString()} ch`
     : `${chars.toLocaleString()} ch`;
