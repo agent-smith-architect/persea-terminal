@@ -19,7 +19,7 @@ const keys = engine => ["terminal_keys", "terminal_keys_editor", "terminal_keys_
   .map(name => run(name, engine, "KEYS"));
 const cohesion = [...both("dashboard_cohesion", "DASHBOARD"), ...both("scrollback_controls", "DASHBOARD")];
 const redesign = [together("dashboard_redesign", "DASHBOARD"), together("session_menu", "DASHBOARD")];
-const refit = parallel([stack("REFIT", "chromium")], [stack("REFIT", "webkit")]);
+const refit = [stack("REFIT", "chromium"), stack("REFIT", "webkit")];
 const alternate = stack("ALTERNATE", "chromium");
 const slowChromium = stack("SLOW_LINK", "chromium");
 const slowWebKit = stack("SLOW_LINK", "webkit");
@@ -66,19 +66,24 @@ const shards = {
     run("loading_state"), keybar, typing,
   ],
   "workspace:ux": [
+    // Run multi-pane workspace_ux uncontended so sibling WebKit/Chromium suites
+    // do not starve its waitForFunction or popover timing on 2-vCPU CI runners.
+    run("workspace_ux", "webkit"),
     parallel(
-      [run("workspace_ux", "webkit")],
-      [...both("agents_menu"), ...both("header_menu_layer", "HEADER_MENU"),
-        ...both("agent_commands"), ...both("quick_shell_tab_order")],
+      [...both("agents_menu"), ...both("header_menu_layer", "HEADER_MENU")],
+      [...both("agent_commands"), ...both("quick_shell_tab_order")],
     ),
   ],
   "workspace:shells": [
-    parallel([run("workspace_ux", "chromium")], [...both("quick_shell_split"), ...both("quick_shell_arrange")]),
-    ...both("quick_shell_keep"),
+    run("workspace_ux", "chromium"),
+    parallel(
+      [...both("quick_shell_split")],
+      [...both("quick_shell_arrange"), ...both("quick_shell_keep")],
+    ),
   ],
   "workspace:runtime": [
     run("dashboard_contract"), run("workspace_layout"), ...both("quick_shell_agents"),
-    run("workspace_runtime"), refit,
+    run("workspace_runtime"), ...refit,
   ],
 };
 
@@ -86,7 +91,7 @@ const shards = {
 const standalone = {
   redesign: [...redesign, ...cohesion], cohesion, keybar: [keybar],
   keys: [parallel(keys("chromium"), keys("webkit")), keybar],
-  "terminal:firefox": firefox, typing: [typing], refit: [refit], alternate: [alternate],
+  "terminal:firefox": firefox, typing: [typing], refit, alternate: [alternate],
   "slow:chromium": [slowChromium], "slow:webkit": [slowWebKit],
 };
 

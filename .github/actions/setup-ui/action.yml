@@ -54,10 +54,13 @@ runs:
         APT
         time npx --no-install playwright install "${browser_list[@]}"
         install_deps() {
-          time timeout --signal=TERM --kill-after=15 150 npx --no-install playwright install-deps "${browser_list[@]}"
+          time timeout --signal=TERM --kill-after=15 210 npx --no-install playwright install-deps "${browser_list[@]}"
         }
         if ! install_deps; then
           echo "Retrying Playwright system dependency installation after apt timeout/failure..."
+          sudo pkill -TERM -x apt-get || true
+          sleep 2
+          sudo pkill -KILL -x apt-get dpkg || true
           sudo dpkg --configure -a || true
           sudo apt-get clean
           time npx --no-install playwright install-deps "${browser_list[@]}"
