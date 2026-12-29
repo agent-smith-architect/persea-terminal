@@ -166,6 +166,7 @@ async function dragging(browser, fixture, watched) {
     await page.mouse.down();
     await moveBeside(page, 1, "left");
     assert.equal(await shown(page), "nothing");
+    await page.keyboard.press("Escape");
     await page.mouse.up();
     await expectOrder(page, "3 4 2 1", "a label sorts nothing");
 

@@ -29,13 +29,17 @@ import {
 } from "./workspace_model";
 
 export const QUICK_SHELL_PANE_CAP = 4;
-export const QUICK_SHELL_MIN_SLOT_WIDTH_PX = 320;
-export const QUICK_SHELL_MIN_SLOT_HEIGHT_PX = 180;
+export const QUICK_SHELL_MIN_SLOT_WIDTH_PX = 260;
+export const QUICK_SHELL_MIN_SLOT_HEIGHT_PX = 120;
+/** Fingers need larger buttons, and the key bar takes a row of its own above the keyboard. */
+export const QUICK_SHELL_TOUCH_MIN_SLOT_WIDTH_PX = 320;
+export const QUICK_SHELL_TOUCH_MIN_SLOT_HEIGHT_PX = 180;
 export const QUICK_SHELL_SEAM_PX = 8;
 /** A layout that gave way to a smaller one needs this much more room to return. */
 export const QUICK_SHELL_FIT_HYSTERESIS_PX = 20;
 
-export type DrawerSize = Readonly<{ width: number; height: number }>;
+/** The drawer's body, and whether its panes are for fingers. */
+export type DrawerSize = Readonly<{ width: number; height: number; touch?: boolean }>;
 /** A CSS length: `calc(pct% + px)` of the drawer body. */
 export type BoxLength = Readonly<{ pct: number; px: number }>;
 export type LayoutBox = Readonly<{ left: BoxLength; top: BoxLength; width: BoxLength; height: BoxLength }>;
@@ -148,10 +152,15 @@ export function lengthPx({ pct, px }: BoxLength, extent: number): number {
 
 const extentOf = (size: DrawerSize, direction: SplitDirection): number => (direction === "row" ? size.width : size.height);
 
+/** The smallest pane that keeps every button in reach. */
+export const leastPane = (touch = false): DrawerSize => (touch
+  ? { width: QUICK_SHELL_TOUCH_MIN_SLOT_WIDTH_PX, height: QUICK_SHELL_TOUCH_MIN_SLOT_HEIGHT_PX }
+  : { width: QUICK_SHELL_MIN_SLOT_WIDTH_PX, height: QUICK_SHELL_MIN_SLOT_HEIGHT_PX });
+
 /** The smallest extent that gives every pane below `node` its minimum. */
-function leastExtent(node: WorkspaceNode, direction: SplitDirection): number {
-  if (node.kind === "leaf") return direction === "row" ? QUICK_SHELL_MIN_SLOT_WIDTH_PX : QUICK_SHELL_MIN_SLOT_HEIGHT_PX;
-  const least = node.children.map((child) => leastExtent(child, direction));
+function leastExtent(node: WorkspaceNode, direction: SplitDirection, touch?: boolean): number {
+  if (node.kind === "leaf") return extentOf(leastPane(touch), direction);
+  const least = node.children.map((child) => leastExtent(child, direction, touch));
   if (node.direction !== direction) return Math.max(...least);
   return least.reduce((sum, extent) => sum + extent, QUICK_SHELL_SEAM_PX * (least.length - 1));
 }
@@ -165,9 +174,19 @@ const splitsAlong = (node: WorkspaceNode, direction: SplitDirection): boolean =>
  * does not count: there a pane is as large as a single shell would be.
  */
 export function layoutFits(tree: WorkspaceNode, size: DrawerSize, slack = 0): boolean {
-  return (["row", "column"] as const).every((direction) => (
-    !splitsAlong(tree, direction) || extentOf(size, direction) >= leastExtent(tree, direction) + slack
-  ));
+  return (["row", "column"] as const).every((direction) => fitsAlong(tree, direction, size, slack));
+}
+
+const fitsAlong = (tree: WorkspaceNode, direction: SplitDirection, size: DrawerSize, slack = 0): boolean => (
+  !splitsAlong(tree, direction) || extentOf(size, direction) >= leastExtent(tree, direction, size.touch) + slack
+);
+
+export type DropRefusal = "full" | "narrow" | "low";
+
+/** Why a drop is refused. An edit that gives no arrangement had too many panes. */
+export function refusalOf(next: WorkspaceNode | undefined, size: DrawerSize): DropRefusal | undefined {
+  if (!next) return "full";
+  return fitsAlong(next, "row", size) ? fitsAlong(next, "column", size) ? undefined : "low" : "narrow";
 }
 
 export function flipLayout(node: WorkspaceNode): WorkspaceNode {
@@ -189,7 +208,7 @@ export function chooseFit(tree: WorkspaceNode, size: DrawerSize, now: LayoutFit)
 export function holdMinimums(node: WorkspaceNode, size: DrawerSize): WorkspaceNode {
   if (node.kind === "leaf") return node;
   const extent = extentOf(size, node.direction) - QUICK_SHELL_SEAM_PX * (node.children.length - 1);
-  const least = node.children.map((child) => leastExtent(child, node.direction));
+  const least = node.children.map((child) => leastExtent(child, node.direction, size.touch));
   const held = new Set<number>();
   const sizes = [...node.weights];
   for (let low = true; low;) {
@@ -221,7 +240,7 @@ export function seamShare(tree: WorkspaceNode, seam: LayoutSeam, size: DrawerSiz
   const extent = extentOf(size, seam.direction);
   const pair = lengthPx(seam.before[side], extent) + lengthPx(seam.after[side], extent);
   const least = (index: number): number => {
-    const share = pair > 0 ? (leastExtent(parent.children[index]!, seam.direction) / pair) * 100 : 0;
+    const share = pair > 0 ? (leastExtent(parent.children[index]!, seam.direction, size.touch) / pair) * 100 : 0;
     return Math.max(QUICK_SHELL_MIN_SPLIT_PCT, Math.ceil(share * 10) / 10);
   };
   const min = least(seam.index);
@@ -403,7 +422,12 @@ export function movePane(tree: WorkspaceNode, key: string, toward: MoveDirection
     return flatten(replaceAt(tree, path, split(direction, children, weights)));
   }
   if (tree.direction === direction) return undefined;
-  const rest = withoutPane(tree, key)!;
+  return dockPane(withoutPane(tree, key)!, key, toward);
+}
+
+/** Puts a pane at a whole side of an arrangement that it is not in. */
+export function dockPane(rest: WorkspaceNode, key: string, toward: MoveDirection): WorkspaceNode {
+  const direction = directionOf(toward);
   const share = rest.kind === "split" && rest.direction === direction ? rest.children.length : 1;
-  return flatten(split(direction, before ? [entry.leaf, rest] : [rest, entry.leaf], before ? [1, share] : [share, 1]));
+  return flatten(split(direction, isBefore(toward) ? [paneLeaf(key), rest] : [rest, paneLeaf(key)], isBefore(toward) ? [1, share] : [share, 1]));
 }

@@ -318,6 +318,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-chrome));
 }
 
+/* Shells on screen have the line of the active one. Parked ones have none. */
+.persea-quick-shell__tab-item[data-visible]:not([data-active="true"]) .persea-quick-shell__tab {
+  color: var(--qs-fg);
+}
+.persea-quick-shell__tab-item[data-visible]:not([data-active="true"]) .persea-quick-shell__tab::after {
+  content: "";
+  position: absolute;
+  inset: auto 4px 1px;
+  border-block-end: 2px solid var(--qs-ephem-accent);
+}
+
 /* The other shells of a split: on screen, but not the active one. */
 .persea-quick-shell__tab-item[data-visible]:not([data-active="true"]) {
   border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
@@ -1039,8 +1050,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
  * identifies the shell, so hide only the redundant session tag & fit hint while
  * preserving the per-shell View & size (WxH) popover for font and tmux geometry. */
 .persea-quick-shell__pane .persea-unified-toolbar {
-  min-height: 28px;
-  padding: 2px 6px;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 0 6px;
   gap: 4px;
 }
 
@@ -1053,23 +1065,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   display: none !important;
 }
 
-.persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-geometry {
-  font-size: 0.72rem;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 6px;
-  white-space: nowrap;
-}
-
 .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-view-popover,
 .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-explainer {
   z-index: 20;
   /* 100% is the toolbar, which can wrap; 8px are the gaps above and below. */
   max-height: min(16.25rem, calc(var(--qs-pane-h, 100dvh) - 100% - 8px), calc(100dvh - 5rem));
-}
-
-.persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-toolbar-paste {
-  inline-size: auto;
-  min-width: 28px;
 }
 
 .persea-quick-shell__pane .persea-unified-toolbar__controls {
@@ -1113,8 +1113,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   gap: 4px;
   flex: 0 1 auto;
   min-width: 40px;
-  height: var(--pc-h);
-  min-height: var(--pc-h);
+  height: var(--pc-h-sm);
+  min-height: var(--pc-h-sm);
   padding: 0 5px;
   border: 1px solid transparent;
   border-radius: var(--pc-r);
@@ -1151,6 +1151,22 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
 }
 
+@media (pointer: fine), (pointer: none) {
+  .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar {
+    cursor: grab;
+  }
+  .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar > :is(.persea-unified-view-popover, .persea-unified-explainer) {
+    cursor: auto;
+  }
+  .persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label::before {
+    content: "\22ee\22ee";
+    flex: none;
+    letter-spacing: -0.35em;
+    margin-inline-end: 0.35em;
+    color: var(--qs-muted);
+  }
+}
+
 .persea-quick-shell__pane-label-text {
   min-width: 0;
   overflow: hidden;
@@ -1170,10 +1186,30 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 /* A narrow pane leaves out Select, like the folded toolbar, to keep its name. */
 @media (pointer: fine), (pointer: none) {
-  @container (max-width: 420px) {
+  @container (max-width: 380px) {
+    .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar > button.persea-quick-shell__pane-label > .persea-tool__caret {
+      display: none;
+    }
     .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
       display: none;
     }
+  }
+}
+
+/* So does one for fingers, where a long press selects too. Selecting brings Select
+ * back, and View gives way to it, so that Composer stays in the pane. */
+@container (max-width: 340px) {
+  .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
+    display: none;
+  }
+  .persea-quick-shell[data-split] .persea-quick-shell__pane .persea-unified-toolbar__controls:has(> .persea-unified-copy[data-select-state="selecting"]) > button.persea-unified-view-disclosure {
+    display: none !important;
+  }
+}
+
+@media (pointer: coarse) {
+  .persea-quick-shell[data-split] .persea-quick-shell__pane button.persea-quick-shell__pane-label {
+    min-width: 44px;
   }
 }
 
@@ -1244,7 +1280,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   overflow: hidden;
   border: 2px solid var(--qs-ephem-accent);
   border-radius: 6px;
-  background: color-mix(in srgb, color-mix(in srgb, var(--qs-ephem-accent) 26%, var(--qs-chrome)) 84%, transparent);
+  background: color-mix(in srgb, var(--qs-ephem-accent) 24%, transparent);
 }
 
 .persea-quick-shell__drop[data-zone="left"] .persea-quick-shell__drop-preview { inset: 3px 50% 3px 3px; }
@@ -1253,16 +1289,71 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__drop[data-zone="bottom"] .persea-quick-shell__drop-preview { inset: 50% 3px 3px; }
 .persea-quick-shell__drop[data-zone="center"] .persea-quick-shell__drop-preview { inset: 3px; }
 
-.persea-quick-shell__drop-label {
-  max-width: calc(100% - 12px);
-  padding: 5px 8px;
-  overflow: hidden;
-  border-radius: 5px;
+/* An edge without room: the same place, in no colour, with the reason. */
+.persea-quick-shell__drop[data-refused] .persea-quick-shell__drop-preview {
+  border: 2px dashed var(--qs-line);
+  background: color-mix(in srgb, var(--qs-chrome) 70%, transparent);
+}
+
+.persea-quick-shell__pane[data-drag-source] {
+  opacity: 0.62;
+}
+
+.persea-quick-shell[data-pane-drag] .persea-quick-shell__pane[data-drop-ok]::before {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  z-index: 13;
+  border: 1px dashed var(--qs-ephem-accent);
+  border-radius: 6px;
+  pointer-events: none;
+}
+
+.persea-quick-shell:not([data-split])[data-pane-drag] .persea-quick-shell__pane[data-drop-ok] {
+  position: relative;
+}
+
+.persea-quick-shell__header[data-park] {
+  box-shadow: inset 0 0 0 2px var(--qs-ephem-accent);
+}
+
+.persea-quick-shell__ghost {
+  position: fixed;
+  z-index: 30;
+  left: 0;
+  top: 0;
+  display: grid;
+  gap: 4px;
+  max-width: 260px;
+  padding: 6px 9px;
+  border: 1px solid var(--qs-ephem-accent);
+  border-radius: var(--pc-r);
   background: var(--qs-chrome);
   color: var(--qs-fg);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 40%);
   font: var(--pc-font);
-  text-overflow: ellipsis;
+  line-height: 1.25;
   white-space: nowrap;
+  pointer-events: none;
+  transform: translate(var(--qs-ghost-x, 0), var(--qs-ghost-y, 0));
+}
+
+.persea-quick-shell__ghost > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.persea-quick-shell__ghost > :last-child {
+  color: var(--qs-ephem-text);
+}
+
+.persea-quick-shell__ghost > :empty {
+  display: none;
+}
+
+.persea-quick-shell__ghost[hidden] {
+  display: none;
 }
 
 .persea-quick-shell[data-pane-drag] {
@@ -1567,10 +1658,10 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     .persea-quick-shell:not([data-split]) .persea-quick-shell__pane-tools-slot {
       display: block;
       align-self: stretch;
-      width: 184px;
+      width: 12.5rem;
     }
     .persea-quick-shell:not([data-split]) .persea-quick-shell__surface:has(.persea-quick-shell__pane:not([hidden]) .persea-unified-copy[data-select-state="selecting"]) .persea-quick-shell__pane-tools-slot {
-      width: 254px;
+      width: 17.25rem;
     }
     .persea-quick-shell:not([data-split]) .persea-quick-shell__body,
     .persea-quick-shell:not([data-split]) .persea-quick-shell__terminal-host,
@@ -1606,7 +1697,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
       max-width: 100%;
       overflow: hidden;
       justify-content: flex-end;
-      gap: 4px;
     }
     .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-view-popover,
     .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar .persea-unified-explainer {
@@ -1621,49 +1711,53 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
       display: none;
     }
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button {
-      box-sizing: border-box;
-      /* The toolbar's own minimum is !important too. */
-      min-height: 28px !important;
-      height: 28px;
-      padding: 2px 4px;
-    }
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-toolbar-paste {
-      inline-size: 56px;
-      min-width: 56px;
-      max-width: 56px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-size: 0.7rem;
-    }
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-geometry {
-      inline-size: 60px;
-      min-width: 60px;
-      max-width: 60px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-size: 0.68rem;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy[data-select-state="selecting"] {
-      inline-size: 66px;
-      min-width: 66px;
-      max-width: 66px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-size: 0.7rem;
-    }
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-quick-actions,
-    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-composer-toggle {
-      inline-size: 28px;
-      min-width: 28px;
-      max-width: 28px;
-      padding: 2px;
-    }
     .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-identity {
       display: none;
     }
+  }
+}
+
+/* A folded header shows Select too where it has the room, as a workspace pane does. */
+@media (pointer: fine), (pointer: none) {
+  @container qs-surface (min-width: 1000px) {
+    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane-tools-slot {
+      width: 17.25rem;
+    }
+    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
+      display: block;
+    }
+  }
+}
+
+/* Below that it has room for Select or for View. While something is selected View
+ * gives way, so that the tabs keep their room. */
+@media (pointer: fine), (pointer: none) {
+  @container qs-surface (max-width: 999px) {
+    .persea-quick-shell:not([data-split]) .persea-quick-shell__surface:has(.persea-quick-shell__pane:not([hidden]) .persea-unified-copy[data-select-state="selecting"]) .persea-quick-shell__pane-tools-slot {
+      width: 12.75rem;
+    }
+  }
+  @container qs-surface (min-width: 760px) and (max-width: 999px) {
+    .persea-quick-shell:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls:has(> .persea-unified-copy[data-select-state="selecting"]) > button.persea-unified-view-disclosure {
+      display: none !important;
+    }
+  }
+  @container qs-surface (min-width: 560px) and (max-width: 759px) {
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls:has(> .persea-unified-copy[data-select-state="selecting"]) > button.persea-unified-view-disclosure {
+      display: none !important;
+    }
+  }
+}
+
+/* A short one folds already where the tabs have little room. The mark shrinks to its dot. */
+@container qs-surface (min-width: 560px) and (max-width: 679px) {
+  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__mark {
+    padding: 3px 5px;
+    border-style: solid;
+    gap: 0;
+  }
+  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__mark-text {
+    display: none;
   }
 }
 
@@ -1682,25 +1776,27 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   padding-bottom: 2px;
 }
 
-.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
-  min-height: 28px;
-  padding: 1px 6px;
-}
+@media (pointer: coarse) {
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
+    min-height: 28px;
+    padding: 1px 6px;
+  }
 
-.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar button {
-  min-height: 26px;
-  padding-top: 1px;
-  padding-bottom: 1px;
-}
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar button {
+    min-height: 26px;
+    padding-top: 1px;
+    padding-bottom: 1px;
+  }
 
-.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar {
-  padding: 2px 4px;
-  gap: 3px;
-}
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar {
+    padding: 2px 4px;
+    gap: 3px;
+  }
 
-.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar button {
-  min-height: 30px;
-  padding: 2px 6px;
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar button {
+    min-height: 30px;
+    padding: 2px 6px;
+  }
 }
 
 /* Wide short drawer (e.g. 667x375 landscape phone with keyboard, or short bottom dock):
@@ -1722,10 +1818,15 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
   @media (pointer: fine), (pointer: none) {
     .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane-tools-slot {
-      width: 184px;
+      width: 12.5rem;
     }
     .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__surface:has(.persea-quick-shell__pane:not([hidden]) .persea-unified-copy[data-select-state="selecting"]) .persea-quick-shell__pane-tools-slot {
-      width: 254px;
+      width: 12.75rem;
+    }
+    @container qs-surface (min-width: 1000px) {
+      .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__surface:has(.persea-quick-shell__pane:not([hidden]) .persea-unified-copy[data-select-state="selecting"]) .persea-quick-shell__pane-tools-slot {
+        width: 17.25rem;
+      }
     }
   }
   .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__body,
@@ -1781,45 +1882,47 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy:not([data-select-state="selecting"]) {
     display: none;
   }
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button {
-    box-sizing: border-box;
-    /* The toolbar's own minimum is !important too. */
-    min-height: 28px !important;
-    height: 28px;
-    padding: 2px 4px;
-  }
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-toolbar-paste {
-    inline-size: 52px;
-    min-width: 52px;
-    max-width: 52px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 0.7rem;
-  }
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-geometry {
-    inline-size: 58px;
-    min-width: 58px;
-    max-width: 58px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 0.68rem;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy[data-select-state="selecting"] {
-    inline-size: 66px;
-    min-width: 66px;
-    max-width: 66px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 0.7rem;
-  }
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-quick-actions,
-  .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-composer-toggle {
-    inline-size: 28px;
-    min-width: 28px;
-    max-width: 28px;
-    padding: 2px;
+  @media (pointer: coarse) {
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button {
+      box-sizing: border-box;
+      /* The toolbar's own minimum is !important too. */
+      min-height: 28px !important;
+      height: 28px;
+      padding: 2px 4px;
+    }
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-toolbar-paste {
+      inline-size: 52px;
+      min-width: 52px;
+      max-width: 52px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 0.7rem;
+    }
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-geometry {
+      inline-size: 58px;
+      min-width: 58px;
+      max-width: 58px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 0.68rem;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-copy[data-select-state="selecting"] {
+      inline-size: 66px;
+      min-width: 66px;
+      max-width: 66px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 0.7rem;
+    }
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-quick-actions,
+    .persea-quick-shell[data-short="true"]:not([data-split]) .persea-quick-shell__pane .persea-unified-toolbar__controls > button.persea-unified-composer-toggle {
+      inline-size: 28px;
+      min-width: 28px;
+      max-width: 28px;
+      padding: 2px;
+    }
   }
 }
 

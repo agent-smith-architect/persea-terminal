@@ -351,14 +351,14 @@ button[data-copy-state="failed"] {
     gap: 0.25rem;
     background: transparent;
   }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar__controls {
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar__controls {
     gap: 0.22rem;
     transition: opacity 120ms ease;
   }
   .ws-cell:not([data-ws-designated="true"]):not(:hover):not(:focus-within) .persea-unified-toolbar__controls {
     opacity: 0.55;
   }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button {
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button {
     box-sizing: border-box;
     height: var(--pc-h-sm, 24px);
     min-height: 0;
@@ -379,26 +379,26 @@ button[data-copy-state="failed"] {
      the cell's desktop padding — keeping boxes constant across states while
      leaving comfortable room for the session chip and trailing maximize icon
      even in a 6-pane 1280px grid. */
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-copy { inline-size: 4.55rem; min-width: 4.55rem; padding-inline: 0.25rem; }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-toolbar-paste { inline-size: 4.15rem; min-width: 4.15rem; padding-inline: 0.25rem; }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-view-disclosure {
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-copy { inline-size: 4.55rem; min-width: 4.55rem; padding-inline: 0.25rem; }
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-toolbar-paste { inline-size: 4.15rem; min-width: 4.15rem; padding-inline: 0.25rem; }
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-view-disclosure {
     min-width: 3.4rem;
     padding-inline: 0.3rem;
     border-color: transparent;
     background: transparent;
     color: var(--pc-muted);
   }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-quick-actions,
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-composer-toggle {
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-quick-actions,
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-composer-toggle {
     min-width: 26px;
     padding-inline: 0.25rem;
     border-color: transparent;
     background: transparent;
     color: var(--pc-muted);
   }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-view-disclosure:hover:not(:disabled),
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-quick-actions:hover:not(:disabled),
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-composer-toggle:hover:not(:disabled) {
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-view-disclosure:hover:not(:disabled),
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-quick-actions:hover:not(:disabled),
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button.persea-unified-composer-toggle:hover:not(:disabled) {
     border-color: var(--pc-border-strong);
     background: var(--pc-chrome);
     color: var(--pc-fg);
@@ -415,8 +415,8 @@ button[data-copy-state="failed"] {
     border-color: var(--ws-border-strong);
     background: var(--ws-chrome);
   }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button > svg,
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button .persea-unified-toolbar__word > svg { width: 15px; height: 15px; }
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button > svg,
+  :is(.ws-cell .ws-cell__mount, .persea-quick-shell:where(:not([data-phone="true"])) .persea-quick-shell__pane) .persea-unified-toolbar button .persea-unified-toolbar__word > svg { width: 15px; height: 15px; }
   .ws-cell__mount .persea-unified-terminal .persea-unified-identity {
     position: static;
     z-index: 1;

@@ -240,6 +240,7 @@ const POINTS = { left: [0.08, 0.5], right: [0.92, 0.5], top: [0.5, 0.08], bottom
 // Presses on a tab or a label and moves over a zone of shell `onto`. The caller
 // releases.
 async function dragOver(page, source, onto, zone) {
+  await source.scrollIntoViewIfNeeded();
   await page.mouse.move(...await middle(source));
   await page.mouse.down();
   const box = await (await paneOf(page, onto)).boundingBox();
@@ -252,6 +253,30 @@ async function drop(page, source, onto, zone) {
   await page.mouse.up();
   assert.equal(await page.locator(DROP).isVisible(), false, "the preview goes with the release");
 }
+
+// The label beside the pointer: the shell, and what a release does or why nothing.
+const ghost = (page) => page.locator(`${DRAWER} .persea-quick-shell__ghost`).evaluate((node) => (node.hidden ? null : [...node.children].map((line) => line.textContent)));
+const refused = (page) => page.locator(DROP).evaluate((node) => node.hasAttribute("data-refused"));
+
+// A drag that an edge does not take: it says why, and a release changes nothing.
+async function expectNoDrop(page, source, onto, zone, reason) {
+  const before = await layout(page);
+  await dragOver(page, source, onto, zone);
+  assert.deepEqual([await page.locator(DROP).getAttribute("data-zone"), await refused(page), (await ghost(page))?.[1]], [zone, true, reason], `${zone} of ${onto} is refused`);
+  assert.equal(await page.locator(`${DROP} .persea-quick-shell__drop-preview`).evaluate((node) => getComputedStyle(node).borderTopStyle), "dashed", "the preview looks refused");
+  await page.mouse.up();
+  await settle(page);
+  assert.equal(await layout(page), before, `${reason}: nothing changes`);
+}
+
+// A point of a pane's bar that belongs to no button.
+const freeBar = (page, n) => paneOf(page, n).then((pane) => pane.evaluate((node) => {
+  const bar = node.querySelector(".persea-unified-toolbar");
+  const label = node.querySelector(".persea-quick-shell__pane-label").getBoundingClientRect();
+  const first = [...bar.querySelectorAll(".persea-unified-toolbar__controls button")].filter((button) => button.getClientRects().length > 0)[0].getBoundingClientRect();
+  const { top, height } = bar.getBoundingClientRect();
+  return [(label.right + first.left) / 2, top + height / 2];
+}));
 
 // Marks every pane and its place in the document, to find out later whether a
 // pane was moved, or built again.
@@ -297,8 +322,9 @@ async function runCases(title, all) {
       await fixture.close();
     }
   };
+  const laneCount = Math.max(1, Math.min(4, Number(process.env.PERSEA_QUICK_SHELL_LANES) || 4));
   try {
-    await Promise.all([lane(), lane(), lane(), lane()]);
+    await Promise.all(Array.from({ length: laneCount }, () => lane()));
   } finally {
     await browser.close();
   }
@@ -306,8 +332,8 @@ async function runCases(title, all) {
 }
 
 module.exports = {
-  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, DROP, ENGINE, FULL, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES, WIDE,
-  arrange, attachments, centre, dockTo, dragOver, drop, expectLayout, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
-  expectView, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, runCases, scrap, seed, settle, shellName, shellState, slotLabel,
+  ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, DROP, ENGINE, FULL, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES, UI, WIDE,
+  arrange, attachments, centre, dockTo, dragOver, drop, expectLayout, expectLive, expectNoDrop, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
+  expectView, freeBar, ghost, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, refused, runCases, scrap, seed, settle, shellName, shellState, slotLabel,
   slotPane, tab, until, view, watchPanes,
 };

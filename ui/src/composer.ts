@@ -281,6 +281,13 @@ export function pasteFrameBytes(text: string, bracketedPasteMode: boolean): numb
 // Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
 // CSS-free for standalone esbuild test harnesses).
 const MAX_COMPOSER_INPUT_BYTES = 262_144;
+/** Below this budget, one row leaves the editor more room than rows of its own. Touch has larger targets. */
+const TIGHT_BELOW_PX = 112;
+const TIGHT_BELOW_TOUCH_PX = 136;
+const TIGHT_BELOW_DICTATION_PX = 102;
+/** In a row this narrow a question's longer Insert becomes a sign, and in the narrowest the toolbar has to close it. */
+const TIGHT_NARROW_PX = 420;
+const TIGHT_NARROWEST_PX = 320;
 const SAVE_DEBOUNCE_MS = 200;
 // Steady typing never pauses for the debounce; it is saved at least this often.
 const SAVE_MAX_WAIT_MS = 1_000;
@@ -2357,6 +2364,10 @@ export class Composer {
       if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
       const insetBudget = Math.max(0, Math.floor(this.options.insetBudget()));
       this.panel.style.setProperty("--persea-composer-inset-budget", `${insetBudget}px`);
+      if (this.lacksRows(insetBudget)) {
+        const width = this.options.dock.clientWidth;
+        this.panel.dataset.tight = width < TIGHT_NARROWEST_PX ? "narrowest" : width < TIGHT_NARROW_PX ? "narrow" : "wide";
+      } else delete this.panel.dataset.tight;
       this.measuredEditorWidth = this.textarea.clientWidth;
       // Hold the dock's outer height steady while probing textarea `height: auto`.
       // Without this pin, forcing layout at `auto` momentarily shrinks an in-flow
@@ -2410,6 +2421,15 @@ export class Composer {
       }
       void this.publishInset();
     });
+  }
+
+  /** Whether the buttons would leave a budget with the editor above them. */
+  private lacksRows(budget: number): boolean {
+    // With dictation all but the buttons scrolls, and one line of the draft is enough.
+    if (this.dictation) return budget < TIGHT_BELOW_DICTATION_PX;
+    const least = window.matchMedia?.("(pointer: coarse)").matches ? TIGHT_BELOW_TOUCH_PX : TIGHT_BELOW_PX;
+    const rows = [this.chipStrip, this.guardActions, ...(window.matchMedia?.("(max-width: 719px)").matches ? [this.status] : [])];
+    return budget < rows.reduce((sum, row) => sum + (row?.offsetHeight ? row.offsetHeight + 4 : 0), least);
   }
 
   private scheduleInsetPublication(): void {

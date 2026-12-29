@@ -359,7 +359,7 @@ export class DictationBar {
         const body = details.parentElement;
         if (!body || details.hidden) return;
         const bounds = body.getBoundingClientRect();
-        const floating = host.destination === "draft" && bounds.height < 40;
+        const floating = host.destination === "draft" && (bounds.height < 40 || body.closest("[data-tight]") !== null);
         details.toggleAttribute("data-floating", floating);
         if (floating) clampFloating();
         else details.style.removeProperty("--dictation-float-max");

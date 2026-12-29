@@ -290,18 +290,29 @@ trusted **Open workspace** click.
   it is not inserted. A quick shell that takes a while to start or to move here does
   not pull the focus back from where the operator went.
 - **Quick Shell split view:** the drawer shows up to four shells in nested rows
-  and columns. The active shell has the ring. Focus in a pane makes it active; a
-  tab that is not on screen, `+` and a shell opened from elsewhere replace the
+  and columns. The active shell has the ring. Focus in a pane makes it active, and
+  so does a click on the free part of its bar, which takes the keys along but leaves
+  a selection alone. In the tab strip every shell on screen has a line, and only the
+  active one is filled. A tab that is not on screen, `+` and a shell opened from elsewhere replace the
   active pane. Arrow keys in the tab strip only move the focus while split, and
   Enter or Space selects.
   - **Split** shows two shells, stacked in a left or right drawer and side by
     side at the top or bottom. Such a pair turns with the dock. A drop at an edge
     or a directional move makes the layout the operator's own, which then keeps
     its form at every dock.
-  - Drag a tab or a pane's label onto a pane: an edge splits it, the center swaps
-    two panes or shows a hidden shell instead. Only zones with room are offered.
-    Escape, leaving the page and the end of either shell cancel the drag. The zones are those of the workspace grid
-    (`dock_zones.ts`). Touch scrolls the tabs and does not drag.
+  - Drag a tab, a pane's label or the free part of its bar onto a pane: an edge
+    splits it, the center swaps two panes or shows a hidden shell instead. A label
+    beside the pointer names the shell and what a release does. An edge without
+    room takes nothing and says why; it never falls back to the center. The tab of
+    the only shell on screen splits as well: the shell goes to that edge, beside the
+    rest of its layout or the partner that Split would show. A pane dropped on the
+    tab strip leaves the screen, and its shell keeps running.
+    Escape, leaving the page, a new window size and the end of either shell cancel
+    the drag. So does any change after which the release would do something else than
+    the label says. The zones are those of the workspace grid (`dock_zones.ts`). Touch scrolls the tabs and does not drag.
+  - With a mouse, a pane's toolbar has the rules of a workspace pane, in the
+    folded header too (`unified_terminal_toolbar.css`). Tablets and phones keep
+    their touch sizes.
   - The label's menu does the same by click, key or tap: move, swap, add a hidden
     shell, **Only this shell**, **Remove from view**. `Shift`+arrow keys on the
     label move the pane. The menu closes when shells or the room change, and every
@@ -311,10 +322,16 @@ trusted **Open workspace** click.
   - Every seam has its own divider: drag it, use its arrow keys, or double-click
     it for equal sizes. Escape during a drag puts the sizes back. Only the share of a plain pair is stored, with the
     drawer's dock and size.
-  - A pane is at least 180 px high and 320 px wide where the layout divides that
-    direction. In a smaller drawer rows and columns change places; if that does
-    not fit either, the active shell shows alone. The layout returns with the
-    room.
+  - A pane is at least 120 px high and 260 px wide where the layout divides that
+    direction. With a coarse pointer it is 180 px high and 320 px wide, so that the
+    44 px targets and the key bar fit. In a smaller drawer rows and columns change
+    places; if that does not fit either, the active shell shows alone. The layout
+    returns with the room.
+  - A pane too low for the Composer's rows gets it as one row: close, text, Clear
+    and Insert (`data-tight` in `composer.ts`). Attachments and questions about the
+    text follow below by scrolling. Under 320 px of width the toolbar button closes
+    it instead. It is the height that counts, so this applies to low workspace panes
+    and to phones with the keyboard open too.
   - `quick_shell_layout.ts` holds the tree and turns it into one box per pane.
     Panes never move in the document. Arranging, dragging and minimizing send no
     resize to tmux, and each shell keeps its scroll row or keeps following its

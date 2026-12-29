@@ -7,8 +7,8 @@ const assert = require("node:assert/strict");
 const { openPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
 const {
   ATTACH, DIVIDER, DRAWER, DROP, FULL, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PREFS, SPLIT, TABLET, TABS, THEMES, WIDE,
-  arrange, attachments, dockTo, dragOver, drop, expectLayout, expectLive, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
-  installColours, labelOf, layout, middle, openDrawer, paneOf, reading, runCases, scrap, seed, settle, shellName, shellState,
+  arrange, attachments, dockTo, dragOver, drop, expectLayout, expectLive, expectNoDrop, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
+  freeBar, ghost, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, refused, runCases, scrap, seed, settle, shellName, shellState,
   slotLabel, slotPane, tab, until, watchPanes,
 } = require("./quick_shell_browser_helpers.cjs");
 
@@ -27,10 +27,10 @@ async function dragging(browser, fixture, watched) {
     await expectLayout(page, "row(column(4* 1) column(2 3))", "four");
     assert.equal(await page.locator(DIVIDER).count(), 3, "a divider for every seam");
 
-    // No fifth pane: every edge gives way to the center, which replaces.
-    await dragOver(page, tab(page, 5), 3, "left");
-    assert.deepEqual(await page.locator(DROP).evaluate((node) => [node.dataset.zone, node.dataset.legal]), ["center", "center"], "only the center takes a fifth shell");
-    await page.mouse.up();
+    // No fifth pane: every edge says so, and the center replaces.
+    for (const edge of ["left", "right", "top", "bottom"]) await expectNoDrop(page, tab(page, 5), 3, edge, "Four shells is the most");
+    assert.equal(await page.locator(DROP).getAttribute("data-legal"), "center", "only the center takes a fifth shell");
+    await drop(page, tab(page, 5), 3, "center");
     await expectLayout(page, "row(column(4 1) column(2 5*))", "the fifth shell takes the place");
     assert.equal((await shellState(origin, 3)).liveAttachments, 1, "the replaced shell keeps running");
 
@@ -59,9 +59,9 @@ async function dragging(browser, fixture, watched) {
     assert.equal(await page.locator(PANE_MENU).count(), 0, "a drag that ends on its label is no click");
     await page.mouse.move(...await middle(await labelOf(page, 4)));
     await page.mouse.down();
-    await page.mouse.move(x, y, { steps: 5 });
+    await page.mouse.move(20, 600, { steps: 5 });
     await page.mouse.up();
-    await expectLayout(page, "row(column(2* 5) column(4 1))", "released on the tabs, which selects none");
+    await expectLayout(page, "row(column(2* 5) column(4 1))", "released outside");
 
     await page.locator(MINIMIZE).click();
     await page.locator(DRAWER).waitFor({ state: "hidden" });
@@ -78,18 +78,360 @@ async function dragging(browser, fixture, watched) {
   }
 }
 
+const EDGES = { left: "row(1* 2)", right: "row(2 1*)", top: "column(1* 2)", bottom: "column(2 1*)" };
+
+// The tab of the only shell on screen splits the drawer as well. The shell goes
+// to the edge, and what Split would show gets the rest.
+async function activeTab(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 4);
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: FULL, context: WIDE });
+  try {
+    await watchPanes(page);
+    for (const [edge, expected] of Object.entries(EDGES)) {
+      await dragOver(page, tab(page, 1), 1, edge);
+      assert.deepEqual([await refused(page), await ghost(page)], [false, ["1 \u00b7 project", `${{ left: "Left of", right: "Right of", top: "Above", bottom: "Below" }[edge]} 2`]], `what ${edge} does`);
+      await page.mouse.up();
+      await expectLayout(page, expected, `the only shell to the ${edge}`);
+      assert.equal(await (await paneOf(page, 1)).evaluate((node) => node.contains(document.activeElement)), true, "the keys stay with it");
+      await arrange(page, expected.indexOf("1") > expected.indexOf("2") ? 0 : 1, "Remove from view");
+      await expectLayout(page, "1*", "alone again");
+    }
+    await expectNoDrop(page, tab(page, 1), 1, "center", "Drop at an edge to split");
+
+    // Shown alone, it goes beside the rest of its arrangement, which comes back as it was.
+    await drop(page, tab(page, 1), 1, "left");
+    await drop(page, tab(page, 3), 2, "bottom");
+    await expectLayout(page, "row(1 column(2 3*))", "three, one of them paused");
+    await arrange(page, 0, "Only this shell");
+    await expectLayout(page, "1*", "one of them");
+    await dragOver(page, tab(page, 1), 1, "right");
+    assert.equal((await ghost(page))[1], "Right of the others");
+    await page.mouse.up();
+    await expectLayout(page, "row(column(2 3) 1*)", "the others are back, on the other side");
+    await arrange(page, 2, "Only this shell");
+    await drop(page, tab(page, 1), 1, "top");
+    await expectLayout(page, "column(1* 2 3)", "or below");
+    for (const n of [1, 2]) assert.equal(await attachments(origin, n), 1, `shell ${n} never reattached`);
+    assert.equal(await attachments(origin, 3), 0, "the paused one stays paused");
+    await expectSamePanes(page, "splitting by the active tab");
+    await expectNoResize(origin, "the active tab");
+  } finally {
+    await context.close();
+  }
+
+  // A paused partner shows its Attach button, and nothing takes its session over.
+  await seed(fixture, 2);
+  const paused = await openDrawer(browser, watched, origin, { attach: [1], prefs: FULL, context: WIDE });
+  try {
+    await drop(paused.page, tab(paused.page, 1), 1, "left");
+    await expectLayout(paused.page, "row(1* 2)", "beside a paused shell");
+    assert.equal(await paused.page.locator(ATTACH).isVisible(), true, "it offers Attach");
+    await paused.page.waitForTimeout(300);
+    assert.deepEqual([await attachments(origin, 2), (await shellState(origin, 2)).liveAttachments], [0, 0], "and stays paused");
+    await paused.page.keyboard.type("k");
+    await until(async () => (await readState(origin)).attachments.some((item) => item.session === shellName(1) && item.inputs.length > 0), "the active shell has the keys");
+    await paused.page.locator(ATTACH).click();
+    await expectLive(paused.page, origin, 2);
+    await expectLayout(paused.page, "row(1 2*)", "attached where it is");
+  } finally {
+    await paused.context.close();
+  }
+
+  // Without another shell there is nothing to split.
+  await seed(fixture, 1);
+  const only = await openDrawer(browser, watched, origin, { attach: [1], prefs: FULL, context: WIDE });
+  try {
+    for (const zone of ["left", "bottom", "center"]) await expectNoDrop(only.page, tab(only.page, 1), 1, zone, "Open another shell to split");
+    assert.equal(await only.page.locator("[data-drop-ok]").count(), 0);
+  } finally {
+    await only.context.close();
+  }
+}
+
+// A release does what the preview said or nothing: not something else because a
+// shell ended or the window changed its size in the meantime.
+async function outdatedDrag(browser, fixture, watched) {
+  const { origin } = fixture;
+  const idle = (page) => page.evaluate(() => document.querySelectorAll("[data-pane-drag], [data-drag-source], [data-drop-ok], [data-park]").length === 0
+    && document.querySelector(".persea-quick-shell__drop").hidden && document.querySelector(".persea-quick-shell__ghost").hidden);
+  await seed(fixture, 4);
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [3, 1], prefs: FULL, context: WIDE });
+  try {
+    // The shell that would show beside the active one ends.
+    await dragOver(page, tab(page, 1), 1, "left");
+    assert.deepEqual(await ghost(page), ["1 \u00b7 project", "Left of 3"], "beside the attached one");
+    await postControl(origin, { killEphemeral: shellName(3) });
+    await until(async () => (await page.locator(TABS).count()) === 3, "shell 3 ended");
+    assert.equal(await idle(page), true, "the drag ends with it");
+    await page.mouse.up();
+    await settle(page);
+    await expectLayout(page, "1*", "no other shell takes its part");
+    assert.equal(await page.locator(ATTACH).count(), 0);
+    // The next drag says who it is now.
+    await dragOver(page, tab(page, 1), 1, "left");
+    assert.equal((await ghost(page))[1], "Left of 2");
+    await page.mouse.up();
+    await expectLayout(page, "row(1* 2)", "the next one");
+    assert.equal(await attachments(origin, 2), 0, "a paused shell is never claimed");
+  } finally {
+    await context.close();
+  }
+
+  // One of the others ends that the dragged shell would return to.
+  await seed(fixture, 3);
+  const others = await openDrawer(browser, watched, origin, { attach: [3, 2, 1], prefs: FULL, context: WIDE });
+  try {
+    await drop(others.page, tab(others.page, 2), 1, "right");
+    await drop(others.page, tab(others.page, 3), 2, "bottom");
+    await arrange(others.page, 0, "Only this shell");
+    await expectLayout(others.page, "1*", "alone");
+    await dragOver(others.page, tab(others.page, 1), 1, "top");
+    assert.equal((await ghost(others.page))[1], "Above the others");
+    await postControl(origin, { killEphemeral: shellName(3) });
+    await until(async () => (await others.page.locator(TABS).count()) === 2, "shell 3 ended");
+    assert.equal(await idle(others.page), true, "the others are not the same any more");
+    await others.page.mouse.up();
+    await expectLayout(others.page, "1*", "nothing dropped");
+  } finally {
+    await others.context.close();
+  }
+
+  // The window gets smaller, and the pill would be outside of it. It gets larger,
+  // and the pointer is over another zone.
+  for (const [width, label] of [[980, "smaller"], [1720, "larger"]]) {
+    await seed(fixture, 2);
+    const resized = await openDrawer(browser, watched, origin, { attach: [2, 1], prefs: { dock: "bottom" }, context: { viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" } });
+    try {
+      await dragOver(resized.page, tab(resized.page, 2), 1, "right");
+      assert.equal((await ghost(resized.page))[1], "Right of 1");
+      await resized.page.setViewportSize({ width, height: 900 });
+      await until(() => idle(resized.page), `${label}: the drag ends`);
+      await resized.page.mouse.up();
+      await settle(resized.page);
+      await expectLayout(resized.page, "1*", `${label}: nothing dropped`);
+      await tab(resized.page, 2).click();
+      await expectLayout(resized.page, "2*", `${label}: the next click counts`);
+      await drop(resized.page, tab(resized.page, 1), 2, "right");
+      await expectLayout(resized.page, "row(2 1*)", `${label}: and so does the next drag`);
+    } finally {
+      await resized.context.close();
+    }
+  }
+  await expectNoResize(origin, "drags that ended early");
+}
+
+// A drawer of the size it opens with takes a second shell at every edge.
+async function defaultDocks(browser, fixture, watched) {
+  const { origin } = fixture;
+  for (const [dock, viewport] of [["right", { width: 1024, height: 768 }], ["left", { width: 1024, height: 768 }], ["bottom", { width: 1280, height: 680 }], ["top", { width: 1280, height: 680 }]]) {
+    await seed(fixture, 2);
+    const { context, page } = await openPage(browser, { viewport, reducedMotion: "reduce" }, watched);
+    try {
+      // Only the edge is stored: the size is the drawer's own.
+      await page.addInitScript(([key, value]) => { if (localStorage.getItem(key) === null) localStorage.setItem(key, value); }, [PREFS, JSON.stringify({ dock })]);
+      await openWorkspace(page, origin, 1);
+      await openQuickShell(page, OPENER);
+      for (const n of [2, 1]) {
+        await tab(page, n).click();
+        await expectLive(page, origin, n);
+      }
+      const label = `${dock} dock at ${viewport.width} x ${viewport.height}`;
+      for (const [edge, expected] of Object.entries(EDGES)) {
+        await dragOver(page, tab(page, 1), 1, edge);
+        assert.deepEqual([await refused(page), await page.locator(DROP).getAttribute("data-legal")], [false, "left right top bottom"], `${label}: ${edge}`);
+        await page.mouse.up();
+        await expectLayout(page, expected, `${label}: ${edge}`);
+        const panes = await page.locator(`${DRAWER} .persea-quick-shell__pane:not([hidden])`).evaluateAll((nodes) => nodes.map((node) => {
+          const { width, height } = node.getBoundingClientRect();
+          const row = node.querySelector(".xterm-rows > div").getBoundingClientRect().height;
+          return { width, height, row, rows: node.querySelector(".persea-unified-scroll").clientHeight / row };
+        }));
+        for (const pane of panes) {
+          assert.ok(pane.width >= 259.5 && pane.height >= 119.5, `${label}: ${edge} ${JSON.stringify(pane)}`);
+          assert.ok(pane.row >= 9 && pane.rows >= 4, `${label}: rows that can be read ${JSON.stringify(pane)}`);
+        }
+        for (const slot of [0, 1]) await expectPopoverInside(page, slot, `${label}: ${edge}`);
+        await arrange(page, expected.indexOf("1") > expected.indexOf("2") ? 0 : 1, "Remove from view");
+        await expectLayout(page, "1*", `${label}: alone again`);
+      }
+      await expectNoResize(origin, label);
+    } finally {
+      await context.close();
+    }
+  }
+}
+
+// The free part of a pane's bar: a click makes the pane the active one, a drag
+// moves it, and a release on the tabs takes it off the screen.
+async function paneBar(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 4);
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [3, 2, 1], prefs: FULL, context: WIDE });
+  try {
+    await drop(page, tab(page, 2), 1, "right");
+    await drop(page, tab(page, 3), 2, "bottom");
+    await expectLayout(page, "row(1 column(2 3*))", "three");
+    const clickBar = async (n) => page.mouse.click(...await freeBar(page, n));
+    const typed = async (n) => (await readState(origin)).attachments.filter((item) => item.session === shellName(n)).flatMap((item) => item.inputs).join("");
+    const hasFocus = async (n) => (await paneOf(page, n)).evaluate((node) => node.contains(document.activeElement));
+
+    // The keys go where the mark is.
+    await clickBar(1);
+    await expectLayout(page, "row(1* column(2 3))", "a click on the bar");
+    await page.keyboard.type("m");
+    await until(async () => (await typed(1)).includes("m") || await typed(1), "the keys follow");
+    assert.equal(await page.locator(PANE_MENU).count(), 0, "and no menu opens");
+    // A few pixels are no drag yet.
+    const [x, y] = await freeBar(page, 2);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 3, y + 1);
+    assert.equal(await page.locator(".persea-quick-shell[data-pane-drag]").count(), 0);
+    await page.mouse.up();
+    await expectLayout(page, "row(1 column(2* 3))", "a shaky click");
+
+    // What is written and selected stays: in the pane itself, and on the page.
+    const two = await paneOf(page, 2);
+    await two.getByRole("button", { name: "Open composer" }).first().click();
+    const composer = two.locator(".attachment-page__composer-textarea");
+    await composer.fill("a draft with a selection");
+    await composer.evaluate((node) => node.setSelectionRange(2, 7));
+    await clickBar(2);
+    assert.deepEqual(await composer.evaluate((node) => [document.activeElement === node, node.selectionStart, node.selectionEnd]), [true, 2, 7], "the Composer of the same pane");
+    await clickBar(1);
+    assert.deepEqual([await hasFocus(1), await composer.inputValue()], [true, "a draft with a selection"], "another pane");
+    await page.keyboard.type("n");
+    await until(async () => (await typed(1)).includes("n") || await typed(1), "a selection in the Composer keeps no keys from it");
+    await clickBar(2);
+    assert.deepEqual([await hasFocus(2), await composer.evaluate((node) => [node.value, node.selectionStart, node.selectionEnd])], [true, ["a draft with a selection", 2, 7]], "and back");
+    const one = await paneOf(page, 1);
+    await one.locator("button.persea-unified-copy").click();
+    await one.locator(".persea-unified-select__row").first().waitFor();
+    const text = await one.locator(".persea-unified-select__row").evaluateAll((rows) => {
+      const range = document.createRange();
+      range.selectNodeContents(rows.find((row) => row.textContent.trim() !== ""));
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      return getSelection().toString();
+    });
+    for (const n of [3, 1]) {
+      await clickBar(n);
+      await expectLayout(page, n === 3 ? "row(1 column(2 3*))" : "row(1* column(2 3))", `pane ${n} is active`);
+      assert.equal(await hasFocus(n), true, "so are the keys");
+      assert.equal(await page.evaluate(() => getSelection().toString()), text, `the selection outlives a click on the bar of ${n}`);
+    }
+    await one.locator("button.persea-unified-copy").click();
+    // A selection without a range, as a browser can report it, is none.
+    await page.evaluate(() => { document.getSelection = () => ({ isCollapsed: false, rangeCount: 0, getRangeAt() { throw new DOMException("no range", "IndexSizeError"); } }); });
+    await clickBar(3);
+    assert.equal(await (await paneOf(page, 3)).evaluate((node) => node.contains(document.activeElement) && document.activeElement.matches("textarea")), true, "the terminal has the keys");
+    await page.evaluate(() => { delete document.getSelection; });
+    await clickBar(1);
+
+    // The buttons on the bar keep their own clicks.
+    await two.locator("button.persea-unified-view-disclosure").click();
+    await two.locator(".persea-unified-view-popover").waitFor({ state: "visible" });
+    const inside = await two.locator(".persea-unified-view-popover").boundingBox();
+    await page.mouse.move(inside.x + 3, inside.y + 3);
+    await page.mouse.down();
+    await page.mouse.move(inside.x - 60, inside.y + 60, { steps: 4 });
+    assert.equal(await page.locator(".persea-quick-shell[data-pane-drag]").count(), 0, "the popover drags nothing");
+    await page.mouse.up();
+    assert.equal(await two.locator(".persea-unified-view-popover").isVisible(), true);
+    await page.keyboard.press("Escape");
+
+    // A drag by the bar, and what it shows on the way.
+    const dragBar = async (n, onto, zone) => {
+      await page.mouse.move(...await freeBar(page, n));
+      await page.mouse.down();
+      const box = await (await paneOf(page, onto)).boundingBox();
+      const [rx, ry] = { left: [0.08, 0.5], bottom: [0.5, 0.92], center: [0.5, 0.5] }[zone];
+      await page.mouse.move(box.x + box.width * rx, box.y + box.height * ry, { steps: 6 });
+      return [box.x + box.width * rx, box.y + box.height * ry];
+    };
+    const [px, py] = await dragBar(3, 1, "left");
+    assert.deepEqual(await ghost(page), ["3 \u00b7 project", "Left of 1"]);
+    const pill = await page.locator(`${DRAWER} .persea-quick-shell__ghost`).boundingBox();
+    assert.ok(Math.abs(pill.x - px - 12) <= 1 && Math.abs(pill.y - py - 14) <= 1, `it follows the pointer ${JSON.stringify(pill)}`);
+    const marks = await page.locator(`${DRAWER} .persea-quick-shell__pane:not([hidden])`).evaluateAll((nodes) => nodes.map((node) => [getComputedStyle(node).opacity, getComputedStyle(node, "::before").borderTopStyle]));
+    assert.deepEqual(marks.map(([opacity]) => Number(opacity)).sort(), [0.62, 1, 1], "the pane that moves is dimmed");
+    assert.deepEqual(marks.map(([, line]) => line === "dashed"), marks.map(([opacity]) => Number(opacity) === 1), "the others can take it");
+    // At the corner of the window the pill stays inside.
+    await page.mouse.move(1597, 997);
+    const corner = await page.locator(`${DRAWER} .persea-quick-shell__ghost`).boundingBox();
+    assert.ok(corner.x + corner.width <= 1600 && corner.y + corner.height <= 1000, JSON.stringify(corner));
+    // In a window smaller than the pill, its beginning shows.
+    await page.evaluate(() => { for (const side of ["innerWidth", "innerHeight"]) Object.defineProperty(window, side, { configurable: true, get: () => 20 }); });
+    await page.mouse.move(1500, 900);
+    const tiny = await page.locator(`${DRAWER} .persea-quick-shell__ghost`).boundingBox();
+    assert.deepEqual([tiny.x, tiny.y], [6, 6], "never off the start of the window");
+    await page.evaluate(() => { delete window.innerWidth; delete window.innerHeight; });
+    await page.mouse.move(px, py);
+    await page.mouse.up();
+    assert.equal(await ghost(page), null, "nothing is left of it");
+    await expectLayout(page, "row(3 1* 2)", "moved by its bar, which selects nothing");
+    await dragBar(3, 2, "center");
+    assert.equal((await ghost(page))[1], "Swap with 2");
+    await page.mouse.up();
+    await expectLayout(page, "row(2 1* 3)", "swapped");
+
+    // The shells on screen have a line in the strip. The active one has its fill too.
+    const strip = () => page.locator(TABS).evaluateAll((nodes) => nodes.map((node) => {
+      const line = getComputedStyle(node, "::after");
+      return [line.content !== "none" && line.borderBottomWidth === "2px" && line.borderBottomStyle === "solid", node.parentElement.dataset.active === "true"].map(Number).join("");
+    }));
+    assert.deepEqual(await strip(), ["11", "10", "10", "00"], "lines for 1, 2 and 3");
+    const fill = await page.locator(TABS).evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node.parentElement).backgroundColor));
+    assert.ok(fill[0] !== fill[1] && fill[1] === fill[2], `only the active one is filled ${fill}`);
+
+    // Dropped on the strip, a pane leaves the screen and its shell runs on.
+    const order = () => page.locator(TABS).evaluateAll((nodes) => nodes.map((node) => node.dataset.shellId));
+    const sorted = await order();
+    assert.equal(new Set(sorted).size, 4);
+    for (const [source, n, after] of [[() => freeBar(page, 3), 3, "row(2 1*)"], [async () => middle(await labelOf(page, 1)), 1, "2*"]]) {
+      await page.mouse.move(...await source());
+      await page.mouse.down();
+      await page.mouse.move(...await middle(tab(page, 4)), { steps: 6 });
+      assert.deepEqual([(await ghost(page))[1], await page.locator(DROP).isVisible(), await page.locator(".persea-quick-shell__header[data-park]").count()], ["Back to the tabs", false, 1]);
+      // A pointer that slips off by a few pixels still means the tabs.
+      const strip = await page.locator(`${DRAWER} .persea-quick-shell__header`).boundingBox();
+      const [stripX] = await middle(tab(page, 4));
+      await page.mouse.move(stripX, strip.y + strip.height + 3);
+      assert.equal((await ghost(page))[1], "Back to the tabs", "at the lower edge of the strip");
+      await page.mouse.move(stripX, strip.y + strip.height + 40);
+      assert.notEqual((await ghost(page))[1], "Back to the tabs", "but not in a pane");
+      await page.mouse.move(stripX, strip.y + strip.height + 3);
+      assert.notEqual((await ghost(page))[1], "Back to the tabs", "nor on the way up from it");
+      await page.mouse.move(...await middle(tab(page, 4)));
+      await page.mouse.up();
+      await expectLayout(page, after, `${n} is parked`);
+      assert.equal((await shellState(origin, n)).liveAttachments, 1, `shell ${n} keeps running`);
+      assert.equal(await page.locator(".persea-quick-shell__header[data-park]").count(), 0);
+    }
+    assert.deepEqual(await order(), sorted, "and every tab keeps its place");
+    assert.deepEqual(await strip(), ["00", "11", "00", "00"], "one line is left");
+    for (const n of [1, 2, 3]) assert.equal(await attachments(origin, n), 1, `shell ${n} never reattached`);
+    await expectNoResize(origin, "the bar");
+  } finally {
+    await context.close();
+  }
+}
+
 // Only zones with room are offered, and Escape ends a drag but not the drawer.
 async function zonesAndEscape(browser, fixture, watched) {
   const { origin } = fixture;
   await seed(fixture, 3);
-  const { context, page } = await openDrawer(browser, watched, origin, { attach: [3, 2, 1], prefs: { dock: "right", rightPct: 45 } });
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [3, 2, 1], prefs: { dock: "right", rightPct: 40 } });
   try {
-    // 576px wide: no room for two side by side.
+    // 512px wide: no room for two side by side.
     await dragOver(page, tab(page, 2), 1, "left");
-    assert.deepEqual(await page.locator(DROP).evaluate((node) => [node.dataset.zone, node.dataset.legal]), ["center", "top bottom center"], "side by side is not offered");
+    assert.deepEqual(await page.locator(DROP).evaluate((node) => [node.dataset.zone, node.dataset.legal]), ["left", "top bottom center"], "side by side is not offered");
     assert.deepEqual(await page.locator(`${DROP} .persea-quick-shell__drop-guide`).evaluateAll((nodes) => nodes.filter((node) => node.getClientRects().length > 0).map((node) => node.dataset.dockZone)), ["top", "bottom", "center"]);
-    assert.equal(await page.locator(DROP).textContent(), "In place of 1");
+    await page.keyboard.press("Escape");
     await page.mouse.up();
+    for (const edge of ["left", "right"]) await expectNoDrop(page, tab(page, 2), 1, edge, "Too narrow \u2014 widen the drawer");
+    await drop(page, tab(page, 2), 1, "center");
     await expectLayout(page, "2*", "the center shows the shell instead");
     await tab(page, 1).click();
     await drop(page, tab(page, 2), 1, "top");
@@ -435,10 +777,10 @@ async function dividers(browser, fixture, watched) {
     release = await pull("2 and 3", 0, 900);
     await release();
     const [, squeezed] = await heights();
-    assert.ok(squeezed >= 179.5 && squeezed <= 190, `it stops at the smallest pane (${squeezed})`);
+    assert.ok(squeezed >= 119.5 && squeezed <= 130, `it stops at the smallest pane (${squeezed})`);
     release = await pull("1 and 2, 3, 4", -2000, 0);
     await release();
-    assert.ok((await box(1)).width >= 319.5 && (await box(1)).width <= 330, "and at the narrowest");
+    assert.ok((await box(1)).width >= 259.5 && (await box(1)).width <= 270, "and at the narrowest");
     for (const slot of [0, 1, 2, 3]) await expectPopoverInside(page, slot, "nested");
     await page.mouse.dblclick(...await middle(seam("2 and 3")));
     const [two, three] = await heights();
@@ -486,9 +828,9 @@ async function dividers(browser, fixture, watched) {
     // the active shell is alone. It comes back as it was.
     const before = await box(1);
     const viewport = async (width, height) => { await page.setViewportSize({ width, height }); await settle(page); };
-    await viewport(1600, 620);
+    await viewport(1600, 430);
     await expectLayout(page, "column(1 row(2 3 4*))", "turned: no room for three in a column");
-    await viewport(1100, 600);
+    await viewport(800, 430);
     await expectLayout(page, "4*", "alone: no room either way");
     assert.equal(await page.locator(SPLIT).getAttribute("title"), "Not enough room for four quick shells \u2014 make the drawer larger");
     await viewport(WIDE.viewport.width, WIDE.viewport.height);
@@ -508,11 +850,13 @@ async function collapsed(browser, fixture, watched) {
   try {
     await drop(page, tab(page, 2), 1, "right");
     await expectLayout(page, "row(1 2*)", "a pair");
-    await page.setViewportSize({ width: 700, height: 400 });
+    await page.setViewportSize({ width: 600, height: 300 });
     await expectLayout(page, "2*", "no room for two");
-    await dragOver(page, tab(page, 1), 2, "left");
-    assert.deepEqual(await page.locator(DROP).evaluate((node) => [node.dataset.zone, node.dataset.legal, node.textContent]), ["center", "center", "In place of 2"]);
-    await page.mouse.up();
+    await expectNoDrop(page, tab(page, 1), 2, "left", "Too narrow \u2014 widen the drawer");
+    await expectNoDrop(page, tab(page, 1), 2, "bottom", "Too low \u2014 make the drawer taller");
+    // Nor for the shell on screen beside the other one of the pair.
+    await expectNoDrop(page, tab(page, 2), 2, "right", "Too narrow \u2014 widen the drawer");
+    await drop(page, tab(page, 1), 2, "center");
     await expectLayout(page, "1*", "the center shows the other shell");
     await page.setViewportSize(WIDE.viewport);
     await expectLayout(page, "row(1* 2)", "the pair is kept");
@@ -572,7 +916,7 @@ async function shellsLeave(browser, fixture, watched) {
     await waits("another workspace");
     await page.locator(SPLIT).click();
     await expectLayout(page, "column(3* row(1 2))", "all of them");
-    await page.setViewportSize({ width: 700, height: 500 });
+    await page.setViewportSize({ width: 600, height: 300 });
     await expectLayout(page, "3*", "too small");
     await waits("too small");
     await page.setViewportSize(WIDE.viewport);
@@ -599,16 +943,17 @@ async function launches(browser, fixture, watched) {
     await drop(page, tab(page, 3), 2, "bottom");
     await expectLayout(page, "row(1 column(2 3*))", "three");
     // A launch that fails gives its place back, wherever that is by then.
-    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreateMs: 900 });
+    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreate: true });
     await page.locator(NEW).click();
     await expectLayout(page, "row(1 column(2 4*))", "starting");
     await drop(page, await labelOf(page, 2), 1, "bottom");
     await expectLayout(page, "row(column(1 2) 4*)", "moved while it starts");
+    await postControl(origin, { releaseEphemeralCreate: true });
     await expectLayout(page, "row(column(1 2) 3*)", "the launch failed");
 
     // One that works opens in the active place, at the size of that place, and
     // leaves the operator where they went meanwhile.
-    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreateMs: 900 });
+    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreate: true });
     await (await paneOf(page, 2)).locator(".xterm-screen").click();
     await expectLayout(page, "row(column(1 2*) 3)", "shell 2 is active");
     await page.locator(NEW).click();
@@ -616,6 +961,7 @@ async function launches(browser, fixture, watched) {
     await drop(page, await labelOf(page, 3), 4, "right");
     await expectLayout(page, "column(1 row(4* 3))", "moved again");
     await (await paneOf(page, 1)).locator(".xterm-screen").click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => { const { ephemeralShells } = await readState(origin); return ephemeralShells.length === 4 && ephemeralShells.every((shell) => shell.liveAttachments === 1); }, "launched and attached");
     await expectLayout(page, "column(1* row(4 3))", "a finished launch leaves the operator where they are");
     const birth = (await readState(origin)).ephemeralCreateLog.at(-1);
@@ -800,7 +1146,7 @@ async function staleMenu(browser, fixture, watched) {
     await drop(view, tab(view, 2), 1, "right");
     await view.locator(slotLabel(0)).click();
     const add = await view.locator(`${PANE_MENU} [role="menuitem"]`, { hasText: "Add 3" }).elementHandle();
-    await view.setViewportSize({ width: 970, height: 400 });
+    await view.setViewportSize({ width: 780, height: 340 });
     await until(async () => await view.locator(PANE_MENU).count() === 0, "less room: the menu closes");
     await expectLayout(view, "row(1 2*)", "two still fit");
     await add.evaluate((node) => node.click());
@@ -892,17 +1238,23 @@ async function touch(browser, fixture, watched) {
     assert.match(await layout(page), /1\*/);
 
     // A finger on a tab or a label scrolls or taps, and drags nothing.
-    const started = await page.evaluate(() => {
-      const label = document.querySelector(".persea-quick-shell__pane[data-slot] .persea-quick-shell__pane-label");
-      const { left, top } = label.getBoundingClientRect();
-      const send = (type, node, x, y) => node.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, isPrimary: true, pointerId: 9, pointerType: "touch", button: type === "pointermove" ? -1 : 0, buttons: 1, clientX: x, clientY: y }));
-      send("pointerdown", label, left + 5, top + 5);
+    // Neither does one on the free part of a bar, where a tap makes the pane the active one.
+    const started = () => page.evaluate(() => [".persea-quick-shell__pane-label", ".persea-unified-toolbar", ".persea-unified-toolbar__controls"].map((part) => {
+      const node = document.querySelector(`.persea-quick-shell__pane[data-slot] ${part}`);
+      const { left, top } = node.getBoundingClientRect();
+      const send = (type, to, x, y) => to.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, isPrimary: true, pointerId: 9, pointerType: "touch", button: type === "pointermove" ? -1 : 0, buttons: 1, clientX: x, clientY: y }));
+      send("pointerdown", node, left + 5, top + 5);
       send("pointermove", window, left + 100, top + 200);
       const dragging = document.querySelector(".persea-quick-shell").hasAttribute("data-pane-drag");
       send("pointercancel", window, left + 100, top + 200);
       return dragging;
-    });
-    assert.equal(started, false);
+    }));
+    assert.deepEqual(await started(), [false, false, false]);
+    await page.evaluate(() => document.activeElement.blur());
+    const [idle] = (await layout(page)).match(/[1-4](?!\*)(?=[ )])/);
+    await page.touchscreen.tap(...await freeBar(page, Number(idle)));
+    await until(async () => (await layout(page)).includes(`${idle}*`) || await layout(page), "a tap on the bar");
+    assert.equal(await page.evaluate(() => document.activeElement.matches("textarea, input")), false, "and no keyboard comes up");
     await expectNoResize(origin, "touch");
   } finally {
     await context.close();
@@ -945,7 +1297,7 @@ async function themes(browser, fixture, watched) {
         [".persea-quick-shell__drop-preview", 3, "borderTopColor", undefined],
         [".persea-quick-shell__drop-guide", 3, "backgroundColor", surface],
         [".persea-quick-shell__drop-guide", 3, "backgroundColor", chrome],
-        [".persea-quick-shell__drop-label", 4.5, "color", undefined],
+        [".persea-quick-shell__ghost > span", 4.5, "color", undefined],
       ]), [], `drop zone ${zone}`);
       await page.keyboard.press("Escape");
       await page.mouse.up();
@@ -974,6 +1326,10 @@ async function themes(browser, fixture, watched) {
 
 runCases("quick-shell arrange", {
   "dragging": dragging,
+  "active tab": activeTab,
+  "default docks": defaultDocks,
+  "pane bar": paneBar,
+  "outdated drag": outdatedDrag,
   "undisturbed": undisturbed,
   "label menu": labelMenu,
   "alone": alone,
