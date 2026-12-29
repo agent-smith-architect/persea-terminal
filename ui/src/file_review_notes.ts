@@ -559,6 +559,12 @@ export function buildIndexedTextSurface(container: HTMLElement, syntheticLines =
   return Object.freeze({ text: parts.join(""), runs: Object.freeze(runs) });
 }
 
+/** What a heading says in the document: LaTeX, not also the drawing of it. */
+function headingText(heading: HTMLElement): string {
+  if (!heading.querySelector("[data-review-ignore='true']")) return heading.textContent ?? "";
+  return buildIndexedTextSurface(heading).text;
+}
+
 function findNearestHeading(container: HTMLElement, targetNode: Node): string | undefined {
   const headings = container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6");
   if (headings.length === 0) return undefined;
@@ -566,7 +572,7 @@ function findNearestHeading(container: HTMLElement, targetNode: Node): string | 
   for (const h of headings) {
     const rel = h.compareDocumentPosition(targetNode);
     if ((rel & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 || (rel & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0 || h === targetNode) {
-      const text = (h.textContent ?? "").replace(/\s+/g, " ").trim();
+      const text = headingText(h).replace(/\s+/g, " ").trim();
       if (text) best = text.slice(0, MAX_HEADING_CHARS);
     } else {
       break;
@@ -1097,7 +1103,7 @@ export function applyCustomReviewHighlights(
   const baseRanges: Range[] = [];
   const activeRanges: Range[] = [];
   // The source of a rendered formula or diagram: quoted, but not on screen.
-  const hiddenSources = container.querySelectorAll<HTMLElement>("pre[hidden]");
+  const hiddenSources = container.querySelectorAll<HTMLElement>("pre[hidden], [data-review-atomic='true'] > .persea-md-math__source");
 
   for (const [id, res] of resolved) {
     const isActive = id === activeNoteId;

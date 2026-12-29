@@ -1,6 +1,6 @@
 import "./formatted_preview.css";
 import { appendDrawing, findFences, findFormulas, indentOf, renderSafeMarkdown, type FormulaLines } from "./markdown_render";
-import { acquireMathPreviewClient } from "./math_preview";
+import { acquireMathPreviewClient, fitInlineFormulas } from "./math_preview";
 import { acquireMermaidPreviewClient } from "./mermaid_preview";
 import type { TerminalAnswer } from "./terminal_answer";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
@@ -286,15 +286,6 @@ export function openFormattedPreview(
     onClose();
   };
 
-  /** Gives an inline formula that is wider than its paragraph a row of its own. */
-  const fitInline = (): void => {
-    const sizes = [...formatted.querySelectorAll<HTMLElement>("[data-math-inline]")].map((formula) => {
-      const drawn = formula.querySelector("math")?.getBoundingClientRect().width ?? 0;
-      return { formula, isWide: !formula.closest("table") && drawn > (formula.parentElement?.clientWidth ?? 0) };
-    });
-    for (const { formula, isWide } of sizes) formula.toggleAttribute("data-math-wide", isWide);
-  };
-
   /** A line that some part of the preview starts at, or a line below its last one, and how far down that is. */
   type Height = Readonly<{ line: number; y: number }>;
   /** Where the lines `first` up to `end` of the text went, as far as they are in `part`. */
@@ -349,7 +340,7 @@ export function openFormattedPreview(
   });
   const onLayout = (): void => {
     if (formatted.hidden) return;
-    fitInline();
+    fitInlineFormulas(formatted);
     if (body.hasAttribute("data-placed")) place();
   };
   let layoutFrame = 0;

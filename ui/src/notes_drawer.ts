@@ -5269,7 +5269,7 @@ export class NotesDrawer {
     const abort = new AbortController();
     this.previewAbort = abort;
     this.mermaidHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });
-    this.mathHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });
+    this.mathHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal, fitInline: true });
     this.options.onPreviewRendered?.(this.previewEl);
   }
 

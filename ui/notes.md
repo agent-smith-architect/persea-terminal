@@ -47,8 +47,10 @@ with CLI agents by file path.
   ANSI escape stripping; dynamic code fences; strict HTTP(S) URL validation).
 - [`ui/src/markdown_render.ts`](src/markdown_render.ts) and
   [`ui/src/math_preview.ts`](src/math_preview.ts): Markdown preview shared with
-  the file browser. Display math (`\[ … \]`, `$$ … $$`) becomes native MathML
-  through a lazy worker, and stays LaTeX when it cannot be drawn faithfully.
+  the file browser. Display math (`\[ … \]`, `$$ … $$`) and inline math (`$…$`,
+  `\(…\)`) become native MathML through a lazy worker, and stay LaTeX when they
+  cannot be drawn faithfully. `$` follows the rules of Pandoc and GitHub, so that
+  prices and shell variables stay text; text from a terminal never uses it.
 - [`ui/src/notes_drawer.ts`](src/notes_drawer.ts): Workspace-scoped multi-tab
   drawer (left-dock default), native `<textarea>` + safe Markdown preview,
   SSD-friendly debounced saves (2s idle / 15s max-wait + bounded local recovery

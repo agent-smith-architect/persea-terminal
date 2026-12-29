@@ -11,6 +11,8 @@ export type MarkdownRenderOptions = Readonly<{
   resolveImageSrc?: (rawSrc: string) => string | undefined;
   /** Internal 1-based source line offset for nested block rendering (e.g. blockquotes). */
   lineOffset?: number;
+  /** Internal count of the formulas that a file may still have, shared with its nested blocks. */
+  formulas?: { left: number };
   /**
    * The text was read off a terminal this many columns wide. The program that
    * printed it has wrapped the rows and drawn what it could: a bullet as `•`, a
@@ -18,6 +20,13 @@ export type MarkdownRenderOptions = Readonly<{
    */
   terminal?: number;
 }>;
+
+/**
+ * How many formulas of a document are drawn, repeated ones included. The rest
+ * stays LaTeX, and in a sentence of a file plain text: each formula is several
+ * elements, and the page would freeze on the 32,000 that fit into 128 KB.
+ */
+export const MAX_FORMULAS = 1_024;
 
 function markSourceLines(el: HTMLElement, startLine: number, endLine: number): void {
   el.setAttribute("data-src-line-start", String(startLine));
@@ -140,6 +149,41 @@ const TEX_COMMAND_RE = new RegExp(`\\\\(?:${[
   "cdots?|[lvd]?dots[cbmio]?|times|div|pm|mp|ast|star|circ|bullet|o(?:plus|minus|times|dot)|dagger|prime|angle|triangle|square",
   "left|right|middle|[bB]igg?[lrm]?|[lr](?:angle|floor|ceil|brace|brack|vert|Vert)|[vV]ert|begin|end|q?quad|pmod|bmod|mod",
 ].join("|")})(?![A-Za-z])`, "g");
+
+/**
+ * The `$` that may open a formula in a file. One in `US$` or `\$` does not, nor
+ * does one before a blank, a quote or a closing bracket, as in `Price ($)`, nor
+ * `$/kg`, nor the end of an alternative in a regular expression, as in `(a)$|(b)$`.
+ */
+const DOLLAR_OPEN_RE = /(?<![A-Za-z0-9\\$]|[A-Za-z0-9]_)\$(?![\s$"'\u2019\u201d\u00bb)}*/]|\|\^|(?<=(?:[)\]}+?.^]|[\w)\].}]\*)\$)\|)/g;
+/** The `$` that may close one: not that of a second price, as in `$5-$10`, or variable, as in `$HOME/$PATH`, `$A:${B}` and `$A/$_B`. */
+const DOLLAR_CLOSE_RE = /(?<![\s\\/:"])\$(?!_?[A-Za-z0-9]|[${])/y;
+/** What only text between two prices or variables has: words that join others, words side by side, or a price with its unit. */
+const DOLLAR_TEXT_RE = new RegExp([
+  "(?<=[\\s(])(?:and|or|the|are|for|from|with|than|but)\\s",
+  "(?<=[\\s(])(?:is|to|of|in|at|on|by|as|if|per|vs\\.?)\\s+[\"'(*\\w]",
+  "[A-Za-z]{3}[,;:]?\\s+[A-Za-z]{3}",
+  "^\\d[\\d.,]*[KMB]?\\s+[A-Za-z]{3}",
+].join("|"), "i");
+/** A letter, digit or command, or one operator or raised star alone, as in `p $<$ 0.05` and `$^{**}$`. */
+const DOLLAR_CONTENT_RE = /[\p{L}\p{N}]|^[<>=+\u00b1\u00d7\u2264\u2265-]$|^\^(?:\*+|\{\*+\})$/u;
+/** An address, or the start of another formula. */
+const NOT_IN_FORMULA_RE = /:\/\/|(?<!\\)\\\(/;
+/** `x^2`, `a_{ij}`: enough for `\( … \)` in a file, where commands of a shell stand in code. Not `see a_b`. */
+const SCRIPT_RE = /^(?!.*[A-Za-z]{2}\s+\w).*[\w)\]}][\^_](?:\{|[A-Za-z0-9](?![A-Za-z0-9]))/s;
+
+/** An amount, unless it is a factor or a base: `5` and `5:`, but not `2x` or `2^n`. */
+const AMOUNT_RE = /^\d[\d.,:]*[KMB]?(?![\w^\\([{])/;
+
+/** Whether every bracket has its partner. `[0, 1)` counts as a pair. */
+function isBalanced(tex: string): boolean {
+  let depth = 0;
+  for (const char of tex) {
+    if (char === "(" || char === "[") depth++;
+    else if ((char === ")" || char === "]") && --depth < 0) return false;
+  }
+  return depth === 0;
+}
 
 /**
  * Recognises display math that stands on its own lines: `\[ … \]` or `$$ … $$`.
@@ -334,6 +378,26 @@ type Block = Readonly<{ start: number; end: number } & (
 )>;
 
 /**
+ * The lines from `from` up to `to` of a file that go on with a formula from above,
+ * each with the line that one starts on. The `+ y$` below `$x` starts no list. A
+ * price above a list needs more than a `$` further down to become a formula.
+ */
+function findWrappedMath(lines: readonly string[], from: number, to: number): ReadonlyMap<number, number> {
+  const wrapped = new Map<number, number>();
+  const rows = lines.slice(from, to);
+  const text = rows.join(" ");
+  const lineOf = lineFinder({ text, rows, line: from });
+  for (const [start, end] of findFileFormulas(text, findCodeEnds(text))) {
+    const first = lineOf(start);
+    const last = lineOf(end - 1);
+    const tex = text.slice(start + 1, end - 1);
+    if (first === last || (!hasCommand(tex) && (/[A-Za-z]{3}/.test(tex) || AMOUNT_RE.test(tex)))) continue;
+    for (let line = first + 1; line <= last; line++) wrapped.set(line, first);
+  }
+  return wrapped;
+}
+
+/**
  * Splits text into its blocks. The renderer draws them, and `findFormulas` looks
  * through them, so both always agree on what is a formula and what is code.
  * `terminal` is described at `MarkdownRenderOptions`.
@@ -344,15 +408,24 @@ function* scanBlocks(text: string, terminal: number | undefined): Generator<Bloc
   const source: Source = { lines, fences };
   const marks = terminal === undefined ? FILE_MARKS : TERMINAL_MARKS;
   const width = terminal === undefined ? 0 : wrapWidth(lines, terminal);
+  /** The cells of a row, of which the rule under the header of its table has `columns`. */
+  const cellsOf = (line: string, columns: number): string[] => splitTableRow(line, terminal === undefined ? columns : undefined);
   const flow = (line: number, rows: readonly string[]): Flow =>
     ({ line, rows, text: terminal === undefined ? rows.join(" ") : joinRows(rows, width) });
   let i = 0;
   /** End of the run of plain text that `i` is in; stale once `i` reaches it. */
   let textEnd = 0;
+  /** The wrapped formulas of that run, once a line in it looks like the start of another block. */
+  let wrapped: ReadonlyMap<number, number> | undefined;
+  const isWrappedMath = (line: number): boolean => {
+    if (terminal !== undefined) return false;
+    wrapped ??= findWrappedMath(lines, i, textEnd);
+    return (wrapped.get(line) ?? -1) >= i;
+  };
   /** The first line at or after `from` that no longer belongs to the paragraph at `i`. */
   const paragraphEnd = (from: number): number => {
     let end = from;
-    while (end < textEnd && !marks.endsText.test(lines[end]!)) end++;
+    while (end < textEnd && (!marks.endsText.test(lines[end]!) || isWrappedMath(end))) end++;
     return end;
   };
 
@@ -410,6 +483,7 @@ function* scanBlocks(text: string, terminal: number | undefined): Generator<Bloc
     if (i >= textEnd && !isTable) {
       const run = scanTextRun(source, i);
       textEnd = run.end;
+      wrapped = undefined;
       const mayBeLaidOut = terminal !== undefined && !run.drawing && !marks.bullet.test(line) && !marks.number.test(line);
       const rowsEnd = mayBeLaidOut ? paragraphEnd(i) : i;
       const laidOut = isLaidOut(lines.slice(i, rowsEnd), width);
@@ -430,7 +504,7 @@ function* scanBlocks(text: string, terminal: number | undefined): Generator<Bloc
 
     // Pipe table (header + separator row)
     if (isTable) {
-      const columns = splitTableRow(line).length;
+      const columns = cellsOf(line, splitTableRow(lines[i + 1]!).length).length;
       i += 2;
       while (i < lines.length && lines[i]!.trim() !== "" && lines[i]!.includes("|") && !endsTable(source, i, columns)) i++;
       textEnd = i;
@@ -485,7 +559,7 @@ export function findFormulas(text: string, columns: number): FormulaLines[] {
   const search = (flow: Flow): void => {
     if (!flow.text.includes("\\(")) return;
     const lineOf = lineFinder(flow);
-    for (const [start, end] of inlineSpans(flow.text, true)) {
+    for (const [start, end] of inlineSpans(flow.text, "terminal").spans) {
       if (flow.text.startsWith("\\(", start)) found.push({ first: lineOf(start), last: lineOf(end - 1) });
     }
   };
@@ -603,13 +677,16 @@ export function renderSafeMarkdown(
     : (docOrOptions ?? {});
   const doc = opts.doc ?? document;
   const lineOffset = opts.lineOffset ?? 0;
+  const formulas = opts.formulas ?? { left: opts.terminal === undefined ? MAX_FORMULAS : Infinity };
   const frag = doc.createDocumentFragment();
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const mark = (el: HTMLElement, start: number, end: number): void => markSourceLines(el, lineOffset + start + 1, lineOffset + end);
   const inline = (parent: HTMLElement, flow: Flow): void => {
     const lineOf = lineFinder(flow);
-    appendInline(parent, flow.text, doc, opts.onRelativeLink, opts.resolveImageSrc, opts.terminal === undefined ? undefined
-      : (formula, start, end) => mark(formula, lineOf(start), lineOf(end - 1) + 1));
+    const isTerminal = opts.terminal !== undefined;
+    // Review notes read a file block by block. A formula with lines of its own would be one, and cut its sentence in three.
+    appendInline(parent, flow.text, isTerminal ? "terminal" : "file", doc, formulas, opts.onRelativeLink, opts.resolveImageSrc, isTerminal
+      ? (formula, start, end) => mark(formula, lineOf(start), lineOf(end - 1) + 1) : undefined);
   };
 
   for (const block of scanBlocks(source, opts.terminal)) {
@@ -658,6 +735,7 @@ export function renderSafeMarkdown(
       }
       case "math": {
         const math = createMathBlock(doc, block.tex, lines.slice(start, end).join("\n"));
+        formulas.left -= 1;
         mark(math, start, end);
         frag.append(math);
         break;
@@ -676,7 +754,7 @@ export function renderSafeMarkdown(
       case "quote": {
         const bq = doc.createElement("blockquote");
         mark(bq, start, end);
-        bq.append(renderSafeMarkdown(block.quoted, { ...opts, lineOffset: lineOffset + start }));
+        bq.append(renderSafeMarkdown(block.quoted, { ...opts, formulas, lineOffset: lineOffset + start }));
         frag.append(bq);
         break;
       }
@@ -686,7 +764,7 @@ export function renderSafeMarkdown(
         const row = (line: number, tag: "th" | "td"): HTMLElement => {
           const tr = doc.createElement("tr");
           mark(tr, line, line + 1);
-          for (const text of splitTableRow(lines[line]!)) {
+          for (const text of splitTableRow(lines[line]!, opts.terminal === undefined ? block.columns : undefined)) {
             const cell = doc.createElement(tag);
             inline(cell, { text, rows: [text], line });
             tr.append(cell);
@@ -734,19 +812,76 @@ function trimClosingMarks(heading: string): string {
   return heading.slice(0, end).trimEnd() || heading[0]!;
 }
 
-/** Splits on the pipes between cells, not on those in code spans or after `\`. */
-function splitTableRow(raw: string): string[] {
-  const row = raw.trim();
-  const cells = [""];
-  let lastToken = "";
-  for (const [token] of row.matchAll(/`[^`]+`|\\\||[^|`\\]+|[^]/g)) {
-    if (token === "|") cells.push("");
-    else cells[cells.length - 1] += token.replace(/\\\|/g, "|");
-    lastToken = token;
+const hasCommand = (tex: string): boolean => tex.includes("\\") && tex.search(TEX_COMMAND_RE) >= 0;
+
+/**
+ * The pipes of a formula that would each end a cell, and how surely they are its
+ * own: 3 beside a command, as in `|\delta|/2`; 2 in brackets or in pairs, as in
+ * `P(A | B)` and `|x|`; 1 in `a | b` and 0 in `5 | 6`, which may as well be the
+ * ends of two cells. With one left over at an end, as in `5|`, it is no formula.
+ */
+function pipesOf(tex: string): Readonly<{ count: number; certainty: number }> | undefined {
+  let count = 0;
+  let depth = 0;
+  let loose = 0;
+  for (const [token] of tex.matchAll(/\\(?:left|right|middle|[bB]igg?[lrm]?)\s*\||\\[^]|[([{)\]}|]/g)) {
+    if (token.endsWith("|") && token !== "\\|") count++;
+    if (token === "|" && depth === 0) loose++;
+    else if ("([{".includes(token)) depth++;
+    else if (")]}".includes(token)) depth--;
   }
-  if (row.startsWith("|")) cells.shift();
-  if (lastToken === "|" && cells.length > 1) cells.pop();
-  return cells.map((cell) => cell.trim());
+  if (loose % 2 === 1 && /^\||\|$/.test(tex) && !/\\[lr]angle/.test(tex)) return undefined;
+  if (hasCommand(tex)) return { count, certainty: 3 };
+  if (!/[A-Za-z]/.test(tex)) return { count, certainty: 0 };
+  return { count, certainty: loose === 0 || (loose % 2 === 0 && !/\s\|\s/.test(tex)) ? 2 : 1 };
+}
+
+/**
+ * The formulas in a table row of a file, without those that are two dollar signs
+ * in different cells. The number of `columns` tells them apart: pipes count as part
+ * of a formula, the surest first, for as long as the row has too many cells.
+ */
+function findRowFormulas(row: string, columns: number, countCells: (outline: string) => number): ReadonlyMap<number, number> {
+  const piped: Array<Readonly<{ start: number; end: number; count: number; certainty: number }>> = [];
+  const formulas = findFileFormulas(row, findCodeEnds(row), (tex, start, end) => {
+    const pipes = tex.includes("|") ? pipesOf(tex) : { count: 0, certainty: 0 };
+    if (pipes && pipes.count > 0) piped.push({ start, end, ...pipes });
+    return pipes !== undefined;
+  });
+  if (piped.length === 0) return formulas;
+  for (const { start } of piped) formulas.delete(start);
+  let surplus = countCells(blankFormulas(row, formulas)) - columns;
+  const isShort = surplus <= 0;
+  for (const { start, end, count, certainty } of piped.sort((a, b) => b.certainty - a.certainty)) {
+    if (certainty < 3 && (isShort || (certainty < 2 && count > surplus))) continue;
+    formulas.set(start, end);
+    surplus -= count;
+  }
+  return new Map([...formulas].sort(([a], [b]) => a - b));
+}
+
+/**
+ * Splits on the pipes between cells, not on those in code spans or after `\`.
+ * In a file, whose table has `columns`, those in a formula do not count either.
+ */
+function splitTableRow(raw: string, columns?: number): string[] {
+  const row = raw.trim();
+  const split = (outline: string): string[] => {
+    const cells = [""];
+    let lastToken = "";
+    for (const { 0: token, index } of outline.matchAll(/`[^`]+`|\\\||[^|`\\]+|[^]/g)) {
+      const text = row.slice(index, index + token.length);
+      if (token === "|") cells.push("");
+      // In a formula, `\|` is a double bar.
+      else cells[cells.length - 1] += /^[`\\]/.test(token) ? text.replace(/\\\|/g, "|") : text;
+      lastToken = token;
+    }
+    if (row.startsWith("|")) cells.shift();
+    if (lastToken === "|" && cells.length > 1) cells.pop();
+    return cells.map((cell) => cell.trim());
+  };
+  if (columns === undefined || !/\$|\\\(/.test(row)) return split(row);
+  return split(blankFormulas(row, findRowFormulas(row, columns, (outline) => split(outline).length)));
 }
 
 function isSafeRelativeFileHref(href: string): boolean {
@@ -773,18 +908,105 @@ function forwardFinder(text: string, re: RegExp): (from: number) => number {
 }
 
 /**
- * The `[start, end)` of every code span, image, link, strong and emphasised
- * text, and of every `\( … \)` formula if `withMath`. One pass over the text: a
- * single regular expression would search the rest of it again at each `[` that
- * starts no link, and stall on long lines.
+ * Where code in a line of a file ends, by the backticks that may start it: after
+ * the next run of as many, so that ``` ``a `b` c`` ``` is one piece of code.
  */
-function inlineSpans(text: string, withMath: boolean): Array<readonly [number, number]> {
+function findCodeEnds(text: string): ReadonlyMap<number, number> {
+  const ends = new Map<number, number>();
+  /** The start of the nearest run to the right, by its length. */
+  const runs = new Map<number, number>();
+  for (const { 0: { length }, index } of [...text.matchAll(/`+/g)].reverse()) {
+    const close = runs.get(length);
+    if (close !== undefined) ends.set(index, close + length);
+    runs.set(length, index);
+  }
+  return ends;
+}
+
+/**
+ * The end of every formula in a line of a file, by its start: `$ … $`, as Pandoc
+ * and GitHub read it, and `\( … \)`. The first `$` that could close a formula
+ * decides: if it cannot, or `accepts` refuses the formula, the one before it is a
+ * dollar sign.
+ */
+function findFileFormulas(text: string, codeEnds: ReadonlyMap<number, number>, accepts?: (tex: string, start: number, end: number) => boolean): Map<number, number> {
+  const formulas = new Map<number, number>();
+  if (!/\$|\\\(/.test(text)) return formulas;
+  const nextTick = forwardFinder(text, /`/g);
+  const nextOpen = forwardFinder(text, DOLLAR_OPEN_RE);
+  const nextDollar = forwardFinder(text, /(?<!\\)\$/g);
+  const nextMathEnd = forwardFinder(text, /(?<!\\)\\\)/g);
+  const nextNoMath = forwardFinder(text, /[`"]|(?<!\\)(?:\$|\\\()/g);
+  const nextCommand = forwardFinder(text, TEX_COMMAND_RE);
+
+  const dollarEnd = (at: number): number => {
+    if (nextOpen(at) !== at) return 0;
+    const end = nextDollar(at + 1);
+    DOLLAR_CLOSE_RE.lastIndex = end;
+    if (nextTick(at + 1) < end || !DOLLAR_CLOSE_RE.test(text)) return 0;
+    const tex = text.slice(at + 1, end);
+    if (NOT_IN_FORMULA_RE.test(tex) || LINK_RE.test(tex) || !DOLLAR_CONTENT_RE.test(tex)) return 0;
+    // `$DIR$(pwd)` runs a command, but `$f$(x)` is a formula.
+    if (text[end + 1] === "(" && !/^[A-Za-z]$|[\\^]/.test(tex)) return 0;
+    if (nextCommand(at + 1) >= end && (!isBalanced(tex) || DOLLAR_TEXT_RE.test(tex))) return 0;
+    return !accepts || accepts(tex, at, end + 1) ? end + 1 : 0;
+  };
+  const parenthesisEnd = (at: number): number => {
+    if (text[at + 1] !== "(" || text[at - 1] === "\\") return 0;
+    const end = nextMathEnd(at + 2);
+    if (end === text.length || nextNoMath(at + 2) < end) return 0;
+    const tex = text.slice(at + 2, end);
+    if (nextCommand(at + 2) >= end && !SCRIPT_RE.test(tex)) return 0;
+    return !accepts || accepts(tex, at, end + 2) ? end + 2 : 0;
+  };
+
+  const marks = /[`$\\]/g;
+  for (let match = marks.exec(text); match; match = marks.exec(text)) {
+    const at = match.index;
+    if (match[0] === "`") {
+      marks.lastIndex = codeEnds.get(at) ?? at + 1;
+      continue;
+    }
+    const end = match[0] === "$" ? dollarEnd(at) : parenthesisEnd(at);
+    if (end === 0) continue;
+    formulas.set(at, end);
+    marks.lastIndex = end;
+  }
+  return formulas;
+}
+
+/** `text` with letters in place of its formulas, so that no `*`, `]` or `|` in them has a meaning. */
+function blankFormulas(text: string, formulas: ReadonlyMap<number, number>): string {
+  let outline = "";
+  let last = 0;
+  for (const [start, end] of formulas) {
+    outline += text.slice(last, start) + "x".repeat(end - start);
+    last = end;
+  }
+  return outline + text.slice(last);
+}
+
+/** Where text comes from: a terminal, a file, or a link or emphasised words in a file, which hold only formulas and code. */
+type InlineScope = "terminal" | "file" | "label";
+const INLINE_MARKS: Readonly<Record<InlineScope, RegExp>> = { terminal: /[`![*_\\]/g, file: /[`![*_\\$]/g, label: /[`\\$]/g };
+
+/**
+ * The `[start, end)` of every code span, image, link, strong and emphasised
+ * text, and formula. In a file also of `\$`, a dollar sign that is no formula.
+ * One pass over the text: a single regular expression would search the rest of
+ * it again at each `[` that starts no link, and stall on long lines. `outline` is
+ * the text with its formulas blanked, where the first `](` of a link ends its label.
+ */
+function inlineSpans(text: string, scope: InlineScope): Readonly<{ spans: ReadonlyArray<readonly [number, number]>; outline: string }> {
+  const codeEnds = scope === "terminal" ? undefined : findCodeEnds(text);
+  const formulas = codeEnds && findFileFormulas(text, codeEnds);
+  const outline = formulas?.size ? blankFormulas(text, formulas) : text;
   const nextTick = forwardFinder(text, /[`\n]/g);
-  const nextOpen = forwardFinder(text, /\[/g);
-  const nextBracket = forwardFinder(text, /\]/g);
+  const nextOpen = forwardFinder(outline, /\[/g);
+  const nextBracket = forwardFinder(outline, /\]/g);
   const nextURLEnd = forwardFinder(text, /[)\s]/g);
-  const nextStar = forwardFinder(text, /[*\n]/g);
-  const nextUnderscore = forwardFinder(text, /[_\n]/g);
+  const nextStar = forwardFinder(outline, /[*\n]/g);
+  const nextUnderscore = forwardFinder(outline, /[_\n]/g);
   const nextMathEnd = forwardFinder(text, /(?<!\\)\\\)/g);
   const nextDisplayEnd = forwardFinder(text, /(?<!\\)\\\]/g);
   const nextDollars = forwardFinder(text, /\$\$/g);
@@ -811,6 +1033,10 @@ function inlineSpans(text: string, withMath: boolean): Array<readonly [number, n
   };
   const spanEnd = (at: number): number => {
     const mark = text[at]!;
+    if (formulas && (mark === "$" || mark === "\\")) {
+      return formulas.get(at) ?? (mark === "\\" && text[at + 1] === "$" && text[at - 1] !== "\\" ? at + 2 : 0);
+    }
+    if (codeEnds && mark === "`") return codeEnds.get(at) ?? 0;
     if (mark === "\\") {
       if (text[at + 1] !== "(" || text[at - 1] === "\\") return 0;
       const end = nextMathEnd(at + 2);
@@ -835,41 +1061,61 @@ function inlineSpans(text: string, withMath: boolean): Array<readonly [number, n
   };
 
   const spans: Array<readonly [number, number]> = [];
-  const marks = withMath ? /[`![*_\\]/g : /[`![*_]/g;
+  const marks = new RegExp(INLINE_MARKS[scope]);
   for (let match = marks.exec(text); match; match = marks.exec(text)) {
     const end = spanEnd(match.index);
     if (end === 0) continue;
     spans.push([match.index, end]);
     marks.lastIndex = end;
   }
-  return spans;
+  return { spans, outline };
 }
 
 function appendInline(
   parent: HTMLElement,
   text: string,
+  scope: InlineScope,
   doc: Document,
+  formulas: { left: number },
   onRelativeLink?: (href: string) => void,
   resolveImageSrc?: (rawSrc: string) => string | undefined,
-  /** Called with every inline formula and its place in `text`. Without it there are none. */
+  /** Called with every inline formula and its place in `text`. */
   onFormula?: (formula: HTMLElement, start: number, end: number) => void,
 ): void {
+  /** Fills in the words of a link or of emphasised text. */
+  const appendWords = (el: HTMLElement, words: string): void => {
+    if (scope === "file") appendInline(el, words, "label", doc, formulas);
+    else el.append(doc.createTextNode(words));
+  };
+  const { spans, outline } = inlineSpans(text, scope);
   let last = 0;
-  for (const [start, end] of inlineSpans(text, onFormula !== undefined)) {
+  for (const [start, end] of spans) {
+    const token = text.slice(start, end);
+    const isFormula = token.startsWith("\\(") || (token.startsWith("$") && scope !== "terminal");
+    if (isFormula && formulas.left <= 0) continue;
     if (start > last) {
       parent.append(doc.createTextNode(text.slice(last, start)));
     }
-    const token = text.slice(start, end);
-    if (token.startsWith("\\(")) {
-      const formula = createMathBlock(doc, token.slice(2, -2).trim(), token, true);
+    if (token === "\\$") {
+      // The text goes on with the dollar sign.
+      last = start + 1;
+      continue;
+    }
+    if (isFormula) {
+      formulas.left -= 1;
+      const marks = token.startsWith("$") ? 1 : 2;
+      const formula = createMathBlock(doc, token.slice(marks, -marks).trim(), token, true);
       onFormula?.(formula, start, end);
       parent.append(formula);
     } else if (token.startsWith("`") && token.endsWith("`")) {
       const code = doc.createElement("code");
-      code.textContent = token.slice(1, -1);
+      const ticks = /^`+/.exec(token)![0].length;
+      const words = token.slice(ticks, -ticks);
+      // Blanks that only keep a backtick in the code apart from those around it.
+      code.textContent = ticks > 1 && /^ .* $/.test(words) && words.trim() !== "" ? words.slice(1, -1) : words;
       parent.append(code);
     } else if (token.startsWith("![")) {
-      const splitIdx = token.indexOf("](");
+      const splitIdx = outline.indexOf("](", start) - start;
       const alt = token.slice(2, splitIdx).trim();
       const rawSrc = token.slice(splitIdx + 2, -1);
       const resolved = resolveImageSrc?.(rawSrc);
@@ -906,7 +1152,7 @@ function appendInline(
         }
       }
     } else if (token.startsWith("[")) {
-      const splitIdx = token.indexOf("](");
+      const splitIdx = outline.indexOf("](", start) - start;
       const label = token.slice(1, splitIdx);
       const href = token.slice(splitIdx + 2, -1);
       const safe = parseSafeHttpUrl(href);
@@ -915,26 +1161,26 @@ function appendInline(
         a.href = safe;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = label;
+        appendWords(a, label);
         parent.append(a);
       } else if (onRelativeLink && isSafeRelativeFileHref(href)) {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.className = "persea-md-rel-link";
-        btn.textContent = label;
+        appendWords(btn, label);
         btn.title = href;
         btn.addEventListener("click", () => onRelativeLink(href));
         parent.append(btn);
       } else {
-        parent.append(doc.createTextNode(token));
+        appendWords(parent, token);
       }
     } else if ((token.startsWith("**") && token.endsWith("**")) || (token.startsWith("__") && token.endsWith("__"))) {
       const strong = doc.createElement("strong");
-      strong.textContent = token.slice(2, -2);
+      appendWords(strong, token.slice(2, -2));
       parent.append(strong);
     } else if (token.startsWith("*") && token.endsWith("*")) {
       const em = doc.createElement("em");
-      em.textContent = token.slice(1, -1);
+      appendWords(em, token.slice(1, -1));
       parent.append(em);
     } else {
       parent.append(doc.createTextNode(token));
