@@ -37,7 +37,7 @@ const RICH = [
 const PLAIN = "# Plain\n\nIt costs $5 to $10, and `$$` is a shell's pid. Set $HOME/$PATH, not \\$x\\$ or `$x$`.\n\n| Price ($) | Cost ($) |\n|---|---|\n| $5 | 6$ |\n\n```sh\necho $$\n```";
 
 /** Formulas inside sentences, by the element that holds each. */
-const LONG_INLINE = "f_k=\\min_j(a_j+\\mathbf{1}_{j=k})/(a_k+1)+p_k\\mathbb E f_k+\\Delta u_{j,1}\\Delta u_{j,2}/v_j";
+const LONG_INLINE = "f_k=\\min_j(a_j+\\mathbf{1}_{j=k})/(a_k+1)+p_k\\mathbb E[f_k]+\\Delta u_{j,1}\\Delta u_{j,2}/v_j+\\sum_{r=1}^m c_r x_r";
 const SENTENCE = "The rate $R^2$ of $y_{ij}=a_i+b_j$ costs $5 to $10.";
 const INLINE = [
   "# Effect of $\\theta$",
