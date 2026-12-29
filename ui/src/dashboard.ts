@@ -214,6 +214,7 @@ export function parseHistoryChoice(value: string | null): HistoryChoice {
 import { parseAliasRecord, saveAlias, type DashboardAlias } from "./alias_client";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
+import { composerSync } from "./composer_sync_port";
 export { csrfToken, aliasRequest } from "./alias_client";
 export type { DashboardAlias } from "./alias_client";
 export type UnifiedSessionProjection =
@@ -425,6 +426,21 @@ function parseAgentActivity(value: unknown, label: string): SessionAgentActivity
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The one way a page reads the session list, so that every page hears when the
+ * server's Composer state changed on another device.
+ */
+export async function readInventory(fetcher: FetchLike, options: Readonly<{ signal?: AbortSignal; refused?: string }> = {}): Promise<DashboardInventory> {
+  const { signal, refused } = options;
+  const response = await fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin", ...(signal ? { signal } : {}) });
+  if (!response.ok) throw new Error(refused ?? `Session refresh failed (${response.status}).`);
+  const value: unknown = await response.json();
+  const inventory = parseInventory(value);
+  const { composer_etag: etag } = value as { composer_etag?: unknown };
+  if (typeof etag === "string") composerSync()?.hint(etag);
+  return inventory;
 }
 
 export function parseInventory(value: unknown): DashboardInventory {
@@ -1345,9 +1361,7 @@ export class Dashboard {
     if (!shouldPollHiddenAgentNotifications(this.agentPrefs, window)) return;
     this.hiddenNotifInFlight = true;
     try {
-      const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
-      if (!response.ok || this.destroyed) return;
-      const parsed = parseInventory(await response.json());
+      const parsed = await readInventory(this.fetcher);
       if (this.destroyed) return;
       this.inventory = parsed;
       this.syncAgentsNavAttention();
@@ -2448,9 +2462,7 @@ export class Dashboard {
           reason === "manual" || reason === "mutation" || (reason === "background" && !this.agentsPanel.hidden),
         );
       } else {
-        const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
-        if (!response.ok) throw new Error(`Session refresh failed (${response.status}).`);
-        inventory = parseInventory(await response.json());
+        inventory = await readInventory(this.fetcher);
       }
       if (serial !== this.requestSerial || this.destroyed) return;
       this.workspaceInventory = inventory; this.lastUpdated = Date.now(); this.refreshError = ""; this.refreshFailures = 0;

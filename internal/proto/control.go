@@ -116,6 +116,30 @@ func ValidSessionCreateSize(cols, rows int) bool {
 	return cols*rows <= SessionCreateMaxCells
 }
 
+// EphemeralSessionPrefix starts the tmux name of every broker-created ephemeral
+// session; a nonce of EphemeralNonceHexLength lowercase hex digits follows.
+const (
+	EphemeralSessionPrefix  = "persea-ephem-"
+	EphemeralNonceHexLength = 16
+)
+
+// ReservedEphemeralSessionName reports whether a tmux session name has the shape
+// reserved for ephemeral sessions. It looks at the name only: such a session can
+// outlive the setting that created it, and is then listed like any other.
+func ReservedEphemeralSessionName(name string) bool {
+	nonce, found := strings.CutPrefix(name, EphemeralSessionPrefix)
+	if !found || len(nonce) != EphemeralNonceHexLength {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // EphemeralWorkspaceScopeMaxLen is the length of the longest valid scope tag.
 const EphemeralWorkspaceScopeMaxLen = len("scratch:") + 64
 

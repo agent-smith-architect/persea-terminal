@@ -168,6 +168,12 @@ func decodeStrict(b []byte, dst any) error {
 	return nil
 }
 
+func (d *durableFile) close() {
+	if fs, ok := d.fs.(rootAliasFS); ok {
+		_ = fs.root.Close()
+	}
+}
+
 var errStoreOversized = errors.New("store is oversized")
 
 // write publishes b atomically. errStoreOversized is returned before any I/O
@@ -213,17 +219,91 @@ func (d *durableFile) write(b []byte) error {
 		return err
 	}
 	ok = true
+	return d.syncDir("published")
+}
+
+// checkOwned refuses anything but a regular owner-only file of this process's
+// user, before the store unlinks it.
+func (d *durableFile) checkOwned(name string) error {
+	info, err := d.fs.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return fmt.Errorf("%s leftover must be a regular owner-only file", d.label)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("%s leftover has wrong owner", d.label)
+	}
+	return nil
+}
+
+// syncDir makes a change of the directory durable. A failure is a fault: what
+// was published or removed is there, its durability is unproven.
+func (d *durableFile) syncDir(change string) error {
 	dir, err := d.fs.Open(".")
 	if err != nil {
-		d.fault = fmt.Errorf("%w: published %s directory open failed: %v", d.unavailable, d.label, err)
+		d.fault = fmt.Errorf("%w: %s %s directory open failed: %v", d.unavailable, change, d.label, err)
 		return d.fault
 	}
 	defer dir.Close()
 	if err = d.dirSync(dir); err != nil {
-		d.fault = fmt.Errorf("%w: published %s directory sync failed: %v", d.unavailable, d.label, err)
+		d.fault = fmt.Errorf("%w: %s %s directory sync failed: %v", d.unavailable, change, d.label, err)
 		return d.fault
 	}
 	return nil
+}
+
+// removeLeftovers unlinks the temp files of writes that a crash cut short. They
+// hold the same text as the store itself. Runs before the first write.
+func (d *durableFile) removeLeftovers() error {
+	dir, err := d.fs.Open(".")
+	if err != nil {
+		return fmt.Errorf("%w: %v", d.unavailable, err)
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return fmt.Errorf("%w: %v", d.unavailable, err)
+	}
+	var refused error
+	removed := false
+	for _, name := range names {
+		nonce, isTemp := strings.CutPrefix(name, "."+d.base+".")
+		nonce, isTemp2 := strings.CutSuffix(nonce, ".tmp")
+		if raw, err := hex.DecodeString(nonce); !isTemp || !isTemp2 || err != nil || len(raw) != 8 {
+			continue
+		}
+		if err := d.checkOwned(name); err != nil {
+			refused = errors.Join(refused, err)
+			continue
+		}
+		if err := d.fs.Remove(name); err != nil {
+			refused = errors.Join(refused, err)
+			continue
+		}
+		removed = true
+	}
+	if removed {
+		return errors.Join(refused, d.syncDir("cleaned"))
+	}
+	return refused
+}
+
+// remove unlinks the store's file and its leftovers for good.
+func (d *durableFile) remove() error {
+	leftovers := d.removeLeftovers()
+	err := d.checkOwned(d.base)
+	if errors.Is(err, os.ErrNotExist) {
+		return leftovers
+	}
+	if err == nil {
+		err = d.fs.Remove(d.base)
+	}
+	if err == nil {
+		err = d.syncDir("removed")
+	}
+	return errors.Join(leftovers, err)
 }
 
 var errRequestTooLarge = errors.New("request too large")

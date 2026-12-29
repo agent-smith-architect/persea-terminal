@@ -19,8 +19,6 @@ import (
 )
 
 const (
-	ephemeralSessionPrefix   = "persea-ephem-"
-	ephemeralNonceHexLength  = 16
 	ephemeralMarkerOption    = "@persea_ephemeral"
 	ephemeralCreatedAtOption = "@persea_ephemeral_created_at"
 	ephemeralWorkspaceOption = "@persea_ephemeral_workspace"
@@ -46,25 +44,15 @@ var idleShellCommands = map[string]bool{
 }
 
 func isEphemeralSessionName(name string) bool {
-	nonce := strings.TrimPrefix(name, ephemeralSessionPrefix)
-	if nonce == name || len(nonce) != ephemeralNonceHexLength {
-		return false
-	}
-	for i := 0; i < len(nonce); i++ {
-		c := nonce[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return proto.ReservedEphemeralSessionName(name)
 }
 
 func newEphemeralSessionName() (string, error) {
-	var b [ephemeralNonceHexLength / 2]byte
+	var b [proto.EphemeralNonceHexLength / 2]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return ephemeralSessionPrefix + hex.EncodeToString(b[:]), nil
+	return proto.EphemeralSessionPrefix + hex.EncodeToString(b[:]), nil
 }
 
 // ephemeralFormatGuard returns a pure tmux C format predicate evaluated by
@@ -222,7 +210,7 @@ func listServerEphemeralSessions(server config.TmuxServer) (proto.Authority, []e
 	rowSent := sent + "R"
 	colSent := sent + "C"
 	endSent := sent + "E"
-	ephemFilter := "#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}}"
+	ephemFilter := "#{&&:#{m:" + proto.EphemeralSessionPrefix + strings.Repeat("[0-9a-f]", proto.EphemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}}"
 	format := rowSent + "#{session_id}\t#{session_name}\t#{session_created}\t#{" + ephemeralMarkerOption + "}\t#{" + ephemeralCreatedAtOption + "}\t#{pane_pid}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{window_width}\t#{window_height}" +
 		colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{" + ephemeralWorkspaceOption + "}" + endSent
 	out, err := tmuxOutput(server, "list-sessions", "-F", format, "-f", ephemFilter)

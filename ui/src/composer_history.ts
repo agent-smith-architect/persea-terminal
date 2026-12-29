@@ -1,9 +1,12 @@
 import {
+  MAX_COMPOSER_SHARED_TEXT_BYTES,
+  NOT_SYNCED,
   clearInsertedDraft,
   expireComposerDrafts,
   holdComposerInsert,
-  isRevision,
+  jsonBytes,
   listComposerInserts,
+  parseComposerSync,
   readStoredJson,
   releaseComposerInsert,
   removeStored,
@@ -11,9 +14,11 @@ import {
   storedKeys,
   writeStored,
   type ComposerDraftBackends,
+  type ComposerInsertSync,
   type ComposerPendingInsert,
   type ComposerStorage,
 } from "./composer_draft_store";
+import { composerSync, type ComposerListedDraft, type ComposerTextStamp } from "./composer_sync_port";
 
 // One key per prompt. Tabs share no list that one could write back without
 // another one's change, and a deletion marks the prompt's own key.
@@ -23,9 +28,6 @@ export const COMPOSER_HISTORY_V1_KEY = "persea-terminal.composer.history.v1";
 export const COMPOSER_HISTORY_MAX_ENTRIES = 200;
 export const COMPOSER_HISTORY_MAX_DELETED = 1024;
 export const COMPOSER_HISTORY_MAX_AGE_MS = 72 * 60 * 60 * 1000;
-// Of a sent prompt, which is in the terminal. The others can be the only copy:
-// they may take the whole budget.
-export const COMPOSER_HISTORY_MAX_ENTRY_CHARS = 65_536;
 // Holds every Insert that the terminal accepts, 256 KiB. JSON makes up to two
 // characters, so four stored bytes, of one byte: a quote, a line break. The rest
 // is for the longest scope and the other fields.
@@ -51,11 +53,13 @@ export type ComposerHistoryEntry = Readonly<{
   text: string;
   insertedAt: number;
   state: ComposerHistoryState;
-  // What a server copy of the list needs. A new state drops them.
-  storeGen?: string;
-  seenRev?: number;
+  // The server copy has it in this state, or does not take it. A new state has
+  // to be sent again.
   synced?: boolean;
-}>;
+  refused?: boolean;
+  // A draft that only the server copy lists. It was never inserted.
+  draft?: ComposerListedDraft;
+}> & ComposerInsertSync;
 
 export type ComposerHistoryCounts = Readonly<{
   session: number;
@@ -103,7 +107,7 @@ function notifyHistoryListeners(): void {
   }
 }
 
-const listed = (entries: ComposerHistoryCache["entries"]): string => JSON.stringify(entries?.map(({ id, state }) => [id, state]));
+const listed = (entries: ComposerHistoryCache["entries"]): string => JSON.stringify(entries?.map(({ id, state, draft }) => [id, state, draft?.shown]));
 
 function rereadStorage(): void {
   const before = listed(defaultCache.entries);
@@ -184,15 +188,14 @@ const isId = (value: unknown): value is string => typeof value === "string" && v
 
 function parseEntry(raw: unknown, nowMs: number): ComposerHistoryEntry | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const { id, scope, text, insertedAt, state, storeGen, seenRev, synced } = raw as Partial<Record<keyof ComposerHistoryEntry, unknown>>;
+  const { id, scope, text, insertedAt, state, storeGen, seenRev, baseRev, unacked, refused, synced } = raw as Partial<Record<keyof ComposerHistoryEntry, unknown>>;
   if (!isId(id) || normalizeScope(scope as string) === "" || typeof text !== "string" || text.trim() === ""
     || !isFreshTimestamp(insertedAt, nowMs)) return undefined;
   return Object.freeze({
     id, scope: scope as string, text, insertedAt,
     // An unknown state gets the one that asks for a look at the terminal.
     state: state === "sent" || state === "not_sent" ? state : "uncertain",
-    ...(isId(storeGen) ? { storeGen } : {}),
-    ...(isRevision(seenRev) ? { seenRev } : {}),
+    ...parseComposerSync({ storeGen, seenRev, baseRev, unacked, refused }),
     ...(typeof synced === "boolean" ? { synced } : {}),
   });
 }
@@ -214,11 +217,12 @@ function certainty(entry: ComposerHistoryEntry | null | undefined): number {
 // Another tab can have deleted the prompt or learned its outcome since: that
 // stays. Returns what storage holds afterwards, undefined when it refused.
 function writeEntry(
-  store: ComposerStorage | undefined, id: string, entry: ComposerHistoryEntry | null, nowMs: number,
+  store: ComposerStorage | undefined, id: string, entry: ComposerHistoryEntry | null, nowMs: number, stamp?: ComposerTextStamp,
 ): ComposerHistoryEntry | null | undefined {
   const stored = readEntry(store, id, nowMs);
   if (stored !== undefined && certainty(stored) >= certainty(entry)) return stored;
-  return writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify(entry ?? { deletedAt: nowMs })) ? entry : undefined;
+  // With a stamp, the server copy still has to hear of the deletion.
+  return writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify(entry ?? { deletedAt: nowMs, ...stamp })) ? entry : undefined;
 }
 
 function importPreviousVersion(store: ComposerStorage, nowMs: number): void {
@@ -242,24 +246,27 @@ function importPreviousVersion(store: ComposerStorage, nowMs: number): void {
   }
 }
 
-// One entry per text and session, the newest. Sent prompts make room first.
+// One entry per text and session, the newest. Sent prompts make room first. A
+// draft that a server copy lists takes no storage here and can be reached
+// nowhere else, so it neither counts nor makes room.
 function selectEntries(entries: ComposerHistoryEntry[]): ComposerHistoryEntry[] {
   const texts = new Set<string>();
   const unique = entries
     .sort((a, b) => b.insertedAt - a.insertedAt || CERTAINTY[b.state] - CERTAINTY[a.state])
-    .filter(({ scope, text }) => {
-      const key = `${scope}\u0000${text}`;
+    .filter(({ scope, text, draft }) => {
+      const key = `${draft ? "draft" : ""}\u0000${scope}\u0000${text}`;
       return !texts.has(key) && texts.add(key);
     });
   const kept = new Set<ComposerHistoryEntry>();
   let total = 0;
-  for (const entry of [...unique.filter(({ state }) => state !== "sent"), ...unique.filter(({ state }) => state === "sent")]) {
+  const prompts = unique.filter(({ draft }) => !draft);
+  for (const entry of [...prompts.filter(({ state }) => state !== "sent"), ...prompts.filter(({ state }) => state === "sent")]) {
     const bytes = serializedBytes(entry);
     if (kept.size >= COMPOSER_HISTORY_MAX_ENTRIES || total + bytes > COMPOSER_HISTORY_MAX_STORAGE_BYTES) continue;
     kept.add(entry);
     total += bytes;
   }
-  return unique.filter((entry) => kept.has(entry));
+  return unique.filter((entry) => entry.draft || kept.has(entry));
 }
 
 function listEntries({ stored, unsaved }: ComposerHistoryCache, nowMs: number): readonly ComposerHistoryEntry[] {
@@ -307,6 +314,126 @@ function loadEntries({ nowMs = Date.now(), storage, cache = defaultCache }: Hist
   return cache.entries;
 }
 
+// What a server copy lists. It stays in memory: storage gets only what was
+// written in this browser.
+let remote: readonly ComposerHistoryEntry[] = [];
+let merged: Readonly<{ local: readonly ComposerHistoryEntry[]; remote: readonly ComposerHistoryEntry[]; entries: readonly ComposerHistoryEntry[] }> | undefined;
+
+// Every prompt that is known, before one of the same text hides another.
+function everyEntry(local: readonly ComposerHistoryEntry[], { stored, unsaved }: ComposerHistoryCache): ComposerHistoryEntry[] {
+  const entries = new Map(local.map((entry) => [entry.id, entry]));
+  for (const entry of remote) {
+    const own = unsaved.has(entry.id) ? unsaved.get(entry.id) : stored?.get(entry.id);
+    if (own === null) continue;
+    // The session can have been restarted since: the server follows it.
+    entries.set(entry.id, own && certainty(own) > certainty(entry) ? { ...own, scope: entry.scope } : entry);
+  }
+  return [...entries.values()];
+}
+
+function visibleEntries(options: HistoryOptions, useCached = false): readonly ComposerHistoryEntry[] {
+  const local = loadEntries(options, useCached);
+  if (options.storage !== undefined || options.cache !== undefined || remote.length === 0) return local;
+  if (merged?.local !== local || merged.remote !== remote) merged = { local, remote, entries: Object.freeze(selectEntries(everyEntry(local, defaultCache))) };
+  return merged.entries;
+}
+
+/**
+ * Lists what a server copy has now. A prompt that it confirmed before and has
+ * no longer was deleted or expired there, and goes here too. `replaced`: it was
+ * started anew or went back, so nothing that it confirmed counts any more.
+ */
+export function followServerPrompts(entries: readonly ComposerHistoryEntry[], { storeGen, seenRev }: ComposerTextStamp, replaced = false): void {
+  const before = listed(visibleEntries({}, true));
+  const { stored } = defaultCache;
+  const store = resolveStorage();
+  const ids = new Set(entries.map(({ id }) => id));
+  for (const [id, entry] of stored ?? []) {
+    if (!entry?.synced || (entry.storeGen === storeGen && (ids.has(id) || (!replaced && (entry.seenRev ?? 0) > seenRev)))) continue;
+    stored!.delete(id);
+    removeStored(store, COMPOSER_HISTORY_PREFIX + id);
+    defaultCache.entries = undefined;
+  }
+  remote = entries;
+  if (listed(visibleEntries({}, true)) !== before) notifyHistoryListeners();
+}
+
+/** What this server copy still has to hear: prompts, and the ones that were deleted. `ids` are all that are stored. */
+export function listUnsyncedPrompts(storeGen: string): Readonly<{
+  prompts: readonly ComposerHistoryEntry[]; deleted: readonly string[]; ids: ReadonlySet<string>;
+}> {
+  const nowMs = Date.now();
+  const store = resolveStorage();
+  const prompts = new Map<string, ComposerHistoryEntry>();
+  const deleted = new Set<string>();
+  const ids = new Set<string>();
+  const add = (entry: ComposerHistoryEntry | undefined): void => {
+    if (!entry) return;
+    ids.add(entry.id);
+    if (!entry.synced && !entry.refused && entry.storeGen === storeGen) prompts.set(entry.id, entry);
+  };
+  for (const key of storedKeys(store, COMPOSER_HISTORY_PREFIX)) {
+    const value = readStoredJson(store, key) as Readonly<{ deletedAt?: unknown; storeGen?: unknown }> | undefined;
+    if (isFreshTimestamp(value?.deletedAt, nowMs)) {
+      if (value!.storeGen === storeGen) deleted.add(key.slice(COMPOSER_HISTORY_PREFIX.length));
+    } else add(parseEntry(value, nowMs));
+  }
+  for (const [id, entry] of defaultCache.unsaved) {
+    if (entry) add(entry);
+    else {
+      prompts.delete(id);
+      deleted.add(id);
+    }
+  }
+  return { prompts: [...prompts.values()].sort((a, b) => a.insertedAt - b.insertedAt), deleted: [...deleted], ids };
+}
+
+type SentPrompt = Readonly<{ id: string; state: ComposerHistoryState }>;
+
+// Notes in storage what the server copy made of a prompt, unless its state is
+// another one by now.
+function markEntry(store: ComposerStorage | undefined, { id, state }: SentPrompt, marks: Partial<ComposerHistoryEntry>): void {
+  const entry = readEntry(store, id, Date.now());
+  if (!entry || entry.state !== state) return;
+  const { scope, text, insertedAt } = entry;
+  const marked: ComposerHistoryEntry = Object.freeze({ id, scope, text, insertedAt, state, ...marks });
+  if (!writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify(marked)) || !defaultCache.stored?.has(id)) return;
+  defaultCache.stored.set(id, marked);
+  defaultCache.entries = undefined;
+}
+
+/** The server copy does not take this prompt. It stays here, also after a reload. */
+export function refuseServerPrompt(prompt: SentPrompt, { storeGen, seenRev }: ComposerTextStamp): void {
+  markEntry(resolveStorage(), prompt, { storeGen, seenRev, refused: true });
+}
+
+/**
+ * For a server copy that went back to an older state. What it still had to get
+ * was written for a state that is gone: it stays here, unmarked.
+ */
+export function forgetServerPrompts({ storeGen, seenRev }: ComposerTextStamp): void {
+  const store = resolveStorage();
+  for (const key of storedKeys(store, COMPOSER_HISTORY_PREFIX)) {
+    const value = readStoredJson(store, key) as Partial<ComposerHistoryEntry> & Readonly<{ deletedAt?: number }> | undefined;
+    if (value?.storeGen !== storeGen) continue;
+    const settled = value.deletedAt !== undefined || value.synced || value.refused;
+    writeStored(store, key, JSON.stringify({ ...value, ...(settled ? { seenRev: Math.min(value.seenRev ?? 0, seenRev) } : NOT_SYNCED) }));
+  }
+  const { unsaved } = defaultCache;
+  for (const [id, entry] of unsaved) if (entry?.storeGen === storeGen) unsaved.set(id, Object.freeze({ ...entry, ...NOT_SYNCED }));
+  rereadStorage();
+}
+
+/** The server copy has these: prompts in the state that was sent, and deletions. */
+export function confirmServerPrompts(sent: readonly SentPrompt[], deleted: readonly string[], { storeGen, seenRev }: ComposerTextStamp): void {
+  const store = resolveStorage();
+  for (const prompt of sent) markEntry(store, prompt, { storeGen, seenRev, synced: true });
+  for (const id of deleted) {
+    const value = readStoredJson(store, COMPOSER_HISTORY_PREFIX + id) as { deletedAt?: unknown } | undefined;
+    if (value?.deletedAt !== undefined) writeStored(store, COMPOSER_HISTORY_PREFIX + id, JSON.stringify({ deletedAt: value.deletedAt }));
+  }
+}
+
 function historyChanged(options: HistoryOptions): readonly ComposerHistoryEntry[] {
   const entries = loadEntries(options);
   if ((options.cache ?? defaultCache) === defaultCache) notifyHistoryListeners();
@@ -343,6 +470,8 @@ type RecordOptions = HistoryOptions & Readonly<{
   // The Insert's own id, so that recording it again updates one entry.
   id?: string;
   insertedAt?: number;
+  // What a server copy needs. By default the text was written now.
+  sync?: ComposerInsertSync;
 }>;
 
 // stored: the list holds the text in storage, or has no reason to. Otherwise
@@ -364,14 +493,20 @@ function addEntry(
   if (known === null) return { stored: true };
   if (known && certainty(known) > CERTAINTY[state]) return { entry: known, stored: known === stored };
   const same = (item: ComposerHistoryEntry): boolean => item.id === id || (item.scope === normalizedScope && item.text === text);
-  const entry: ComposerHistoryEntry = Object.freeze({ id, scope: normalizedScope, text, insertedAt, state });
-  if (state === "sent" && text.length > COMPOSER_HISTORY_MAX_ENTRY_CHARS) {
+  const sync: ComposerInsertSync = options.sync ?? composerSync()?.stamp() ?? {};
+  const entry: ComposerHistoryEntry = Object.freeze({
+    id, scope: normalizedScope, text, insertedAt, state, ...parseComposerSync(sync),
+  });
+  // It is in the terminal, so it is listed only if every device can have it. The
+  // others can be the only copy: they may take the whole budget.
+  if (state === "sent" && jsonBytes(text) > MAX_COMPOSER_SHARED_TEXT_BYTES) {
     // Too long to list, but it was sent: it must not stay listed as anything else.
     deleteEntries(loadEntries(options).filter((item) => same(item) && item.insertedAt <= insertedAt), options);
     return { stored: true };
   }
   if (writeEntry(store, id, entry, nowMs) === undefined) cache.unsaved.set(id, entry);
   else cache.unsaved.delete(id);
+  if (sync.storeGen !== undefined) composerSync()?.promptsChanged();
   // A newer entry can have the same text, or the limits drop this one, which
   // loses nothing when it was sent.
   const holder = historyChanged(options).find(same);
@@ -382,14 +517,21 @@ function deleteEntries(entries: readonly ComposerHistoryEntry[], options: Histor
   if (entries.length === 0) return;
   const { nowMs = Date.now(), cache = defaultCache } = options;
   const store = resolveStorage(options.storage);
-  for (const { id } of entries) {
+  for (const { id, storeGen, seenRev = 0 } of entries) {
     releaseComposerInsert(id, insertBackends(options));
     cache.unsaved.delete(id);
-    if (writeEntry(store, id, null, nowMs) === null) continue;
+    if (writeEntry(store, id, null, nowMs, storeGen === undefined ? undefined : { storeGen, seenRev }) === null) continue;
     cache.unsaved.set(id, null);
     removeStored(store, COMPOSER_HISTORY_PREFIX + id);
   }
   historyChanged(options);
+  composerSync()?.promptsChanged();
+}
+
+// Those of the default list include what a server copy has.
+function knownEntries(options: HistoryOptions = {}): readonly ComposerHistoryEntry[] {
+  const local = loadEntries(options);
+  return options.storage === undefined && options.cache === undefined ? everyEntry(local, defaultCache) : local;
 }
 
 /**
@@ -421,7 +563,8 @@ export function recordUnsentComposerPrompt(
 
 /** Lists an Insert with its outcome. Its held copy, and the draft it left, go only once the entry is stored. */
 export function finishComposerInsert(insert: ComposerPendingInsert, state: ComposerHistoryState, options: HistoryOptions = {}): boolean {
-  const { stored } = addEntry(insert.text, insert.scope, state, { ...options, id: insert.id, insertedAt: insert.startedAt });
+  const { id, startedAt, storeGen, seenRev, baseRev, unacked } = insert;
+  const { stored } = addEntry(insert.text, insert.scope, state, { ...options, id, insertedAt: startedAt, sync: { storeGen, seenRev, baseRev, unacked } });
   if (stored || state === "sent") clearInsertedDraft(insert, insertBackends(options));
   if (stored) releaseComposerInsert(insert.id, insertBackends(options));
   else if (state !== "uncertain") holdComposerInsert({ ...insert, outcome: state }, insertBackends(options));
@@ -453,19 +596,23 @@ export function hasUnstoredComposerPrompt(
 export function listComposerHistory(
   options: HistoryOptions & Readonly<{ scope?: string | null; filter?: ComposerHistoryFilter }> = {},
 ): readonly ComposerHistoryEntry[] {
-  const all = loadEntries(options, true);
-  if (options.filter === "all") return all;
   const normalizedScope = normalizeScope(options.scope);
+  const all = visibleEntries(options, true);
+  // The draft that a session has in its own box is not listed there.
+  const listable = all.some(({ draft, scope }) => draft?.shown && scope === normalizedScope)
+    ? Object.freeze(all.filter(({ draft, scope }) => !draft?.shown || scope !== normalizedScope))
+    : all;
+  if (options.filter === "all") return listable;
   if (normalizedScope === "") return Object.freeze([]);
-  return Object.freeze(all.filter((entry) => entry.scope === normalizedScope));
+  return Object.freeze(listable.filter((entry) => entry.scope === normalizedScope));
 }
 
 export function countComposerHistory(
   scope: string | null | undefined,
   options?: HistoryOptions,
 ): ComposerHistoryCounts {
-  const all = loadEntries(options, true);
   const normalizedScope = normalizeScope(scope);
+  const all = listComposerHistory({ ...options, scope, filter: "all" });
   let sessionCount = 0;
   if (normalizedScope !== "") {
     for (const entry of all) {
@@ -476,16 +623,24 @@ export function countComposerHistory(
 }
 
 export function removeComposerHistoryEntry(id: string, options?: HistoryOptions): boolean {
-  const entries = loadEntries(options).filter((entry) => entry.id === id);
-  deleteEntries(entries, options);
-  return entries.length > 0;
+  const known = knownEntries(options);
+  const entry = known.find((item) => item.id === id);
+  if (entry?.draft) composerSync()?.removeDraft(entry.draft, entry.scope);
+  // With those that it hides: they would show up in its place.
+  else if (entry) deleteEntries(known.filter((item) => item.id === id || (!item.draft && item.scope === entry.scope && item.text === entry.text)), options);
+  return entry !== undefined;
 }
 
+/**
+ * Deletes the prompts that the list shows, or those of them in `only`. The
+ * operator has not seen what it leaves out for lack of room, or as an older copy
+ * of the same text: that stays, and is listed next.
+ */
 export function clearComposerHistory(
-  options: HistoryOptions & Readonly<{ scope?: string | null; filter?: ComposerHistoryFilter }> = {},
+  options: HistoryOptions & Readonly<{ scope?: string | null; filter?: ComposerHistoryFilter; only?: ReadonlySet<string> }> = {},
 ): number {
-  const normalizedScope = normalizeScope(options.scope);
-  const entries = loadEntries(options).filter((entry) => options.filter !== "session" || entry.scope === normalizedScope);
+  // A draft was never inserted: it is no prompt to clear.
+  const entries = listComposerHistory({ ...options, filter: options.filter ?? "all" }).filter(({ id, draft }) => !draft && (options.only?.has(id) ?? true));
   deleteEntries(entries, options);
   return entries.length;
 }

@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,71 +97,62 @@ func remainingTokens(s *Server) float64 {
 	return s.limiter.tokens
 }
 
-// The cold six-pane workspace load, request by request, as the product
-// really performs it: document + three static assets (+ optional
-// favicon) + the workspace-record slot + ONE shared inventory snapshot + six
-// × (adoption, initial upgrade answered lease_held, the takeover helper's
-// CSRF-refresh GET of /api/inventory, takeover, replacement upgrade). The
-// CSRF refresh is a charged secured request (ui/src/csrf_refresh.ts precedes
-// every handle/takeover POST with it) and is accounted per pane, apart from
-// the single workspace snapshot.
-func coldWorkspaceLoad(withFavicon bool) [][2]string {
-	requests := [][2]string{
-		{http.MethodGet, "/workspace?engine=unified-dev"},
-		{http.MethodGet, "/xterm.css"},
-		{http.MethodGet, "/app.css"},
-		{http.MethodGet, "/app.js"},
+// Every request of the coldest six-pane workspace load. The browser suite
+// ui/test/run_composer_sync_browser.cjs holds the same list against what the
+// product really asks, so that it cannot go stale here.
+func coldWorkspaceLoad(t *testing.T, expiredCSRF bool) [][2]string {
+	t.Helper()
+	raw, err := os.ReadFile("../../ui/test/fixtures/cold_workspace_load.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if withFavicon {
-		requests = append(requests, [2]string{http.MethodGet, "/favicon.ico"})
+	var recorded struct {
+		Requests [][3]any `json:"requests"`
 	}
-	// Include the durable workspace record GET and one shared, single-flight
-	// workspace inventory snapshot.
-	requests = append(requests, [2]string{http.MethodGet, "/api/workspaces"}, [2]string{http.MethodGet, "/api/inventory"})
-	for pane := 0; pane < 6; pane++ {
-		requests = append(requests,
-			[2]string{http.MethodPost, "/api/session-adoptions"},
-			[2]string{http.MethodGet, "/ws"},
-			// refreshCSRFToken before the takeover POST: a charged GET per pane.
-			[2]string{http.MethodGet, "/api/inventory"},
-			[2]string{http.MethodPost, "/api/control-takeovers"},
-			[2]string{http.MethodGet, "/ws"},
-		)
+	if err := json.Unmarshal(raw, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	var requests [][2]string
+	for _, request := range recorded.Requests {
+		method, path, count := request[0].(string), request[1].(string), int(request[2].(float64))
+		if path == "/api/csrf" && !expiredCSRF {
+			continue
+		}
+		for range count {
+			requests = append(requests, [2]string{method, path})
+		}
 	}
 	return requests
 }
 
-// Cold inventory request budgeting: with the operator burst
-// at its configured value and no refill, the coldest six-pane load produces zero 429
-// and leaves EXACTLY three tokens in the favicon form (37 charged) and four
-// without it (36 charged). A burst of 36 makes the favicon form refuse its
-// last request — that mutant is the RED receipt for the margin.
+// With the operator burst at its configured value and no refill, the coldest
+// six-pane load is never refused, and exactly one request is left when the
+// page's CSRF cookie has expired as well. What the Composer has queued to save
+// is not in the list: it waits five seconds, by which time the bucket is full
+// again, and is retried when it is refused.
 func TestColdWorkspaceLoadFitsOperatorBurstWithoutRefill(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		withFavicon bool
+		expiredCSRF bool
 		charged     int
-		minLeft     float64
+		left        float64
 	}{
-		{name: "favicon form", withFavicon: true, charged: 37, minLeft: 3},
-		{name: "no favicon", withFavicon: false, charged: 36, minLeft: 4},
+		{name: "current cookie", expiredCSRF: false, charged: 38, left: 2},
+		{name: "expired cookie", expiredCSRF: true, charged: 39, left: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := frozenClockServer()
-			requests := coldWorkspaceLoad(tc.withFavicon)
+			requests := coldWorkspaceLoad(t, tc.expiredCSRF)
 			if len(requests) != tc.charged {
-				t.Fatalf("modeled sequence has %d requests, want %d", len(requests), tc.charged)
+				t.Fatalf("recorded load has %d requests, want %d", len(requests), tc.charged)
 			}
 			for i, request := range requests {
 				if code := chargeSecured(t, s, request[0], request[1]); code != http.StatusNoContent {
 					t.Fatalf("request %d %s %s: status=%d (tokens left before it: %v)", i+1, request[0], request[1], code, remainingTokens(s))
 				}
 			}
-			if left := remainingTokens(s); left != tc.minLeft {
-				t.Fatalf("tokens left after the cold load: %v, want exactly %v", left, tc.minLeft)
-			}
-			if operatorBurst-float64(tc.charged) != remainingTokens(s) {
-				t.Fatalf("every request must be charged exactly once: burst=%v charged=%d left=%v", operatorBurst, tc.charged, remainingTokens(s))
+			if left := remainingTokens(s); left != tc.left {
+				t.Fatalf("tokens left after the cold load: %v, want exactly %v", left, tc.left)
 			}
 		})
 	}

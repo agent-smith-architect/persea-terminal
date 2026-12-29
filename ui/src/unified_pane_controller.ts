@@ -19,7 +19,7 @@
 import { csrfToken, csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
 import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { adoptFailureMessage, authorityFromDraftScope, parseInventory, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { adoptFailureMessage, authorityFromDraftScope, readInventory, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { InputResultCode, InputResumeOutcome } from "./input_results";
 import type { SnippetServicePort } from "./snippet_client";
@@ -145,9 +145,7 @@ export async function takeoverEndpoint(
 // every identity re-mint reads the current inventory, exactly as before the
 // extraction. A workspace supplies its own single-flight resolver instead.
 export async function fetchInventory(signal: AbortSignal): Promise<DashboardInventory> {
-  const response = await boundedFetch("/api/inventory", { cache: "no-store", credentials: "same-origin", signal });
-  if (!response.ok) throw new Error("inventory unavailable");
-  return parseInventory(await response.json());
+  return readInventory(boundedFetch, { signal, refused: "inventory unavailable" });
 }
 
 // --- Pinned identity.

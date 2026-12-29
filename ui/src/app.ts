@@ -35,6 +35,8 @@ import { migrateTerminalFontOverride, scratchFontContext, terminalFontScope, wor
 import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
+import { startComposerSync } from "./composer_sync";
+import { composerSync } from "./composer_sync_port";
 import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
@@ -1594,6 +1596,11 @@ async function bootCurrentRoute(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  if (!composerSync()) {
+    const { composerRetentionDays: days, composerEtag: etag } = readDocumentCapabilities(document);
+    // First: what is written from here on is marked for the server's copy.
+    if (days > 0) startComposerSync({ days, etag });
+  }
   pruneComposerHistory();
   // One document-level popstate owner across /, /terminal, and /workspace so
   // browser Back and Forward always dispose the outgoing mount cleanly before

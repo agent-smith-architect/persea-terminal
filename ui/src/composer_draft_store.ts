@@ -1,11 +1,14 @@
+import { composerSync, type ComposerTextStamp } from "./composer_sync_port";
 import { normalizeComposedText } from "./dictation_insertion";
 
 // What the Composer keeps in this browser for one session: its draft, how far
 // that draft's older copies are obsolete, and Inserts without an outcome. Each
 // has a key of its own, so no tab rewrites what another one stored.
+const COMPOSER_PREFIX = "persea-terminal.composer.";
 const DRAFT_PREFIX = "persea-terminal.composer.draft.v2.";
 const GENERATION_PREFIX = "persea-terminal.composer.draft.generation.v2.";
 const PENDING_PREFIX = "persea-terminal.composer.pending.v2.";
+const REMOVAL_PREFIX = "persea-terminal.composer.removal.v2.";
 export const COMPOSER_DRAFT_INDEX_KEY = "persea-terminal.composer.draft.index.v2";
 // Read only. A tab that still runs the previous version writes and prunes these.
 const V1_DRAFT_PREFIX = "persea-terminal.composer.draft.v1.";
@@ -33,13 +36,20 @@ export type ComposerDraftBackends = Readonly<{
 
 /** What a server copy of the draft needs. Kept from one save to the next. */
 export type ComposerDraftSync = Readonly<{
+  // The session's record there, and the revision of its draft that this text
+  // was, or was written on from.
   recordId?: string;
   baseRev?: number;
+  // What the browser had seen when the text was written.
   seenRev?: number;
   storeGen?: string;
+  // The operation that carries this text, and earlier ones without an answer.
   opId?: string;
   unacked?: readonly string[];
+  // The server does not have this text yet.
   dirty?: boolean;
+  // It does not take this text. Only an edit makes it another one to try.
+  refused?: boolean;
 }>;
 
 /** An empty `text` is an explicit clear: the draft was sent, cleared or deleted. */
@@ -63,7 +73,13 @@ export type ComposerPendingInsert = Readonly<{
   draftAt?: number;
   // Known, but there was no room to list it.
   outcome?: "sent" | "not_sent";
-}>;
+}> & ComposerInsertSync;
+
+/** For a server copy: the draft there that this Insert was written in, and may clear. */
+export type ComposerInsertSync = Pick<ComposerDraftSync, "storeGen" | "seenRev" | "baseRev" | "unacked">;
+
+/** Another session's draft that the operator removed, until a server copy knows. */
+export type ComposerDraftRemoval = Readonly<{ recordId: string; rev: number; scope: string; opId: string; storeGen: string; at: number }>;
 
 export type WriteDraftResult = Readonly<{
   stored: boolean;
@@ -98,8 +114,18 @@ export function serializedBytes(value: unknown): number {
   return storageBytes(JSON.stringify(value));
 }
 
+/** The most that a server copy takes of one text, as JSON in UTF-8. */
+export const MAX_COMPOSER_SHARED_TEXT_BYTES = 128 * 1024;
+export const jsonBytes = (value: unknown): number => textEncoder.encode(JSON.stringify(value)).byteLength;
+
 // Room for a record's other fields.
 const RECORD_OVERHEAD_BYTES = 1024;
+const MAX_UNACKED = 8;
+
+/** The fields of a draft that no server copy has. */
+export const NOT_SYNCED: ComposerDraftSync = Object.freeze({
+  recordId: undefined, baseRev: undefined, seenRev: undefined, storeGen: undefined, opId: undefined, unacked: undefined, dirty: undefined, refused: undefined,
+});
 
 /** Whether a draft of this text can be stored. */
 export function composerDraftFitsStorage(text: string, maxEntryBytes = MAX_COMPOSER_DRAFT_ENTRY_BYTES): boolean {
@@ -182,16 +208,17 @@ function isFresh(at: unknown, { now, maxAgeMs }: Backends): at is number {
 const isId = (value: unknown): value is string => typeof value === "string" && value !== "" && value.length <= 128;
 export const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
-function parseSync(value: Partial<Record<keyof ComposerDraftSync, unknown>>): ComposerDraftSync {
-  const { recordId, baseRev, seenRev, storeGen, opId, unacked, dirty } = value;
+export function parseComposerSync(value: Partial<Record<keyof ComposerDraftSync, unknown>>): ComposerDraftSync {
+  const { recordId, baseRev, seenRev, storeGen, opId, unacked, dirty, refused } = value;
   return {
     ...(isId(recordId) ? { recordId } : {}),
     ...(isRevision(baseRev) ? { baseRev } : {}),
     ...(isRevision(seenRev) ? { seenRev } : {}),
     ...(isId(storeGen) ? { storeGen } : {}),
     ...(isId(opId) ? { opId } : {}),
-    ...(Array.isArray(unacked) ? { unacked: unacked.filter(isId).slice(-8) } : {}),
+    ...(Array.isArray(unacked) ? { unacked: unacked.filter(isId).slice(-MAX_UNACKED) } : {}),
     ...(typeof dirty === "boolean" ? { dirty } : {}),
+    ...(refused === true ? { refused } : {}),
   };
 }
 
@@ -201,7 +228,7 @@ function readDraft(store: ComposerStorage | undefined, key: string, backends: Ba
     || (value.mode !== "prose" && value.mode !== "code")
     || (value.size !== "compact" && value.size !== "expanded")) return undefined;
   const { text, mode, size, savedAt, seenAt } = value;
-  return { ...parseSync(value), text, mode, size, savedAt, ...(typeof seenAt === "number" ? { seenAt } : {}) };
+  return { ...parseComposerSync(value), text, mode, size, savedAt, ...(typeof seenAt === "number" ? { seenAt } : {}) };
 }
 
 function readGeneration(store: ComposerStorage | undefined, scope: string): Generation {
@@ -318,10 +345,38 @@ export function saveComposerDraft(
   options?: ComposerDraftBackends,
 ): WriteDraftResult {
   const backends = resolveBackends(options);
-  const { primary, fallback, maxEntryBytes } = backends;
-  if (!composerDraftFitsStorage(draft.text, maxEntryBytes)) return { stored: false, durable: false };
+  if (!composerDraftFitsStorage(draft.text, backends.maxEntryBytes)) return { stored: false, durable: false };
+  const current = readOwnDraft(scope, backends);
+  const result = storeDraft(scope, withChange(current, draft, composerSync()?.stamp()), backends);
+  if (result.stored && current?.text !== draft.text) composerSync()?.draftChanged(scope);
+  return result;
+}
+
+function readOwnDraft(scope: string, backends: Backends): ComposerDraftRecord | undefined {
   const key = DRAFT_PREFIX + scope;
-  const current = readDraft(primary, key, backends) ?? readDraft(fallback, key, backends);
+  return readDraft(backends.primary, key, backends) ?? readDraft(backends.fallback, key, backends);
+}
+
+// Other text is a new change for a server copy. The operation of the text
+// before it can still arrive, so it is remembered.
+function withChange(current: ComposerDraftRecord | undefined, draft: ComposerDraftRecord, stamp?: ComposerTextStamp): ComposerDraftRecord {
+  const merged = { ...current, ...draft };
+  // A draft that lost its place in storage, stored again: nobody wrote it now.
+  if (current?.text === draft.text || (!current && draft.dirty === false)) return merged;
+  if (!stamp && current?.storeGen === undefined) return merged;
+  const { recordId, baseRev, opId, unacked = [], refused, ...rest } = merged;
+  // The server copy was started anew: it has no draft that this one follows.
+  if (stamp && stamp.storeGen !== current?.storeGen) return { ...rest, ...stamp, dirty: true };
+  return {
+    ...rest, recordId, baseRev, dirty: true,
+    seenRev: Math.max(merged.seenRev ?? 0, stamp?.seenRev ?? 0),
+    unacked: [...unacked, ...(opId === undefined ? [] : [opId])].slice(-MAX_UNACKED),
+  };
+}
+
+function storeDraft(scope: string, draft: ComposerDraftRecord, backends: Backends): WriteDraftResult {
+  const { primary, fallback } = backends;
+  const key = DRAFT_PREFIX + scope;
   if (draft.text === "") {
     // First, so that no copy can bring the text back whatever happens next.
     if (!raiseGeneration(primary, scope, draft.savedAt, true)) {
@@ -331,7 +386,109 @@ export function saveComposerDraft(
     removeStored(fallback, key);
     for (const store of [primary, fallback]) removeStored(store, V1_DRAFT_PREFIX + scope);
   }
-  return writeDraft(scope, { ...current, ...draft }, backends);
+  return writeDraft(scope, draft, backends);
+}
+
+/** Changes what a server copy needs, not the draft. An undefined field is removed. */
+export function updateComposerDraftSync(scope: string, sync: ComposerDraftSync, options?: ComposerDraftBackends): void {
+  const backends = resolveBackends(options);
+  const current = readOwnDraft(scope, backends);
+  if (current) writeDraft(scope, { ...current, ...sync }, backends);
+}
+
+/**
+ * Stores the draft that a server copy has, as another tab would: the box of the
+ * session follows it. False when it does not fit in this browser.
+ */
+export function storeServerDraft(
+  scope: string, text: string, sync: ComposerTextStamp & Readonly<{ recordId: string; baseRev: number }>, options?: ComposerDraftBackends,
+): boolean {
+  const backends = resolveBackends(options);
+  const current = readOwnDraft(scope, backends);
+  return composerDraftFitsStorage(text, backends.maxEntryBytes) && storeDraft(scope, {
+    mode: current?.mode ?? "code", size: current?.size ?? "compact", text,
+    savedAt: Math.max(backends.now, (current?.savedAt ?? 0) + 1), seenAt: current?.savedAt ?? 0,
+    ...sync, dirty: false,
+  }, backends).stored;
+}
+
+/** The sessions with a draft that this server copy does not have yet, and may take. */
+export function listUnsyncedComposerDrafts(storeGen: string, options?: ComposerDraftBackends): string[] {
+  const backends = resolveBackends(options);
+  const scopes = new Set<string>();
+  for (const store of [backends.primary, backends.fallback]) {
+    for (const key of storedKeys(store, DRAFT_PREFIX)) {
+      const draft = readDraft(store, key, backends);
+      if (draft?.dirty && !draft.refused && draft.storeGen === storeGen) scopes.add(key.slice(DRAFT_PREFIX.length));
+    }
+  }
+  return [...scopes];
+}
+
+/**
+ * The newest revision of this server copy that anything here is marked with. A
+ * copy that answers with an older one was put back from a backup.
+ */
+export function newestSeenRevision(storeGen: string, options?: ComposerDraftBackends): number {
+  const { primary, fallback } = resolveBackends(options);
+  let newest = 0;
+  for (const store of [primary, fallback]) {
+    for (const key of storedKeys(store, COMPOSER_PREFIX)) {
+      const value = readStoredJson(store, key) as ComposerDraftSync | undefined;
+      if (value?.storeGen === storeGen && isRevision(value.seenRev)) newest = Math.max(newest, value.seenRev);
+    }
+  }
+  return newest;
+}
+
+/**
+ * For a server copy that went back to an older state. It no longer has what it
+ * confirmed since, and what is still unsent was written for a state that is
+ * gone: both stay here, unmarked, until somebody edits them.
+ */
+export function forgetServerDrafts({ storeGen, seenRev }: ComposerTextStamp, options?: ComposerDraftBackends): void {
+  const backends = resolveBackends(options);
+  for (const store of [backends.primary, backends.fallback]) {
+    for (const key of storedKeys(store, DRAFT_PREFIX)) {
+      const draft = readDraft(store, key, backends);
+      if (draft?.storeGen === storeGen && (draft.dirty || (draft.seenRev ?? 0) > seenRev)) writeStored(store, key, JSON.stringify({ ...draft, ...NOT_SYNCED }));
+    }
+  }
+  for (const insert of listComposerInserts(options)) if (insert.storeGen === storeGen) holdComposerInsert({ ...insert, ...NOT_SYNCED }, options);
+  for (const { recordId } of listDraftRemovals(storeGen, options)) releaseDraftRemoval(recordId, options);
+}
+
+/** Keeps a removal until the server copy has it: the page can go before. */
+export function holdDraftRemoval(removal: ComposerDraftRemoval, options?: ComposerDraftBackends): void {
+  const { primary, fallback } = resolveBackends(options);
+  const [key, value] = [REMOVAL_PREFIX + removal.recordId, JSON.stringify(removal)];
+  if (!writeStored(primary, key, value)) writeStored(fallback, key, value);
+}
+
+export function releaseDraftRemoval(recordId: string, options?: ComposerDraftBackends): void {
+  const { primary, fallback } = resolveBackends(options);
+  for (const store of [primary, fallback]) removeStored(store, REMOVAL_PREFIX + recordId);
+}
+
+export function listDraftRemovals(storeGen: string, options?: ComposerDraftBackends): ComposerDraftRemoval[] {
+  const backends = resolveBackends(options);
+  return [backends.primary, backends.fallback].flatMap((store) => storedKeys(store, REMOVAL_PREFIX).flatMap((key) => {
+    const value = readStoredJson(store, key) as Partial<ComposerDraftRemoval> | undefined;
+    if (!isId(value?.recordId) || !isRevision(value.rev) || typeof value.scope !== "string" || !isId(value.opId)
+      || value.storeGen !== storeGen || !isFresh(value.at, backends)) return [];
+    const { recordId, rev, scope, opId, at } = value;
+    return [{ recordId, rev, scope, opId, storeGen, at }];
+  }));
+}
+
+/** The mark of an Insert of what the session's box has now. */
+export function composerInsertSync(scope: string, options?: ComposerDraftBackends): ComposerInsertSync {
+  const stamp = composerSync()?.stamp();
+  if (!stamp) return {};
+  const draft = readOwnDraft(scope, resolveBackends(options));
+  if (draft?.storeGen !== stamp.storeGen) return stamp;
+  const { baseRev, unacked = [], opId } = draft;
+  return { ...stamp, ...(baseRev === undefined ? {} : { baseRev }), unacked: [...unacked, ...(opId === undefined ? [] : [opId])].slice(-MAX_UNACKED) };
 }
 
 /**
@@ -355,8 +512,9 @@ export function readComposerDraft(scope: string, options?: ComposerDraftBackends
     durable = store === primary;
   }
   if (newest && newest !== own) {
-    // The copy has the text, the record here what a server copy needs.
-    const draft = { ...own, ...newest };
+    // The copy comes with its own marks. The previous version has none, and
+    // moving its text is no edit: it takes none of the draft that it replaces.
+    const draft = own?.text === newest.text ? { ...own, ...newest } : newest;
     const displaced = own && own.text !== "" && own.text !== draft.text ? { displaced: own.text } : {};
     if (!writeDraft(scope, draft, backends).durable) return { draft, durable, generation: at, ...displaced };
     raiseGeneration(primary, scope, draft.savedAt, draft.text === "");
@@ -369,11 +527,11 @@ export function readComposerDraft(scope: string, options?: ComposerDraftBackends
 
 /** Keeps an Insert until its outcome is stored elsewhere. False when there is no room. */
 export function holdComposerInsert(insert: ComposerPendingInsert, options?: ComposerDraftBackends): boolean {
-  const { id, scope, text, startedAt, draftAt, outcome } = insert;
+  const { id, scope, text, startedAt, draftAt, outcome, storeGen, seenRev, baseRev, unacked } = insert;
   const backends = resolveBackends(options);
   const { primary, fallback } = backends;
   const key = PENDING_PREFIX + id;
-  const value = JSON.stringify({ id, scope, text, startedAt, draftAt, outcome });
+  const value = JSON.stringify({ id, scope, text, startedAt, draftAt, outcome, storeGen, seenRev, baseRev, unacked });
   const holder = [primary, fallback].find((store) => readStoredJson(store, key) !== undefined);
   if (holder) {
     writeStored(holder, key, value);
@@ -405,7 +563,7 @@ export function clearInsertedDraft(insert: ComposerPendingInsert, options?: Comp
   const { draft } = readComposerDraft(insert.scope, options);
   if (!draft || draft.text === "" || !isInsertedDraft(draft, insert)) return;
   saveComposerDraft(insert.scope, {
-    ...draft, text: "", savedAt: Math.max(resolveBackends(options).now, draft.savedAt + 1), seenAt: draft.savedAt,
+    text: "", mode: draft.mode, size: draft.size, savedAt: Math.max(resolveBackends(options).now, draft.savedAt + 1), seenAt: draft.savedAt,
   }, options);
 }
 
@@ -423,8 +581,11 @@ export function listComposerInserts(options?: ComposerDraftBackends): ComposerPe
       const value = readStoredJson(store, key) as Partial<ComposerPendingInsert> | undefined;
       if (!isId(value?.id) || typeof value.scope !== "string" || typeof value.text !== "string"
         || !isFresh(value.startedAt, backends)) continue;
-      const { id, scope, text, startedAt, draftAt, outcome } = value;
-      held.push({ id, scope, text, startedAt, ...(typeof draftAt === "number" ? { draftAt } : {}), ...(outcome === "sent" || outcome === "not_sent" ? { outcome } : {}) });
+      const { id, scope, text, startedAt, draftAt, outcome, storeGen, seenRev, baseRev, unacked } = value;
+      held.push({
+        id, scope, text, startedAt, ...(typeof draftAt === "number" ? { draftAt } : {}), ...(outcome === "sent" || outcome === "not_sent" ? { outcome } : {}),
+        ...parseComposerSync({ storeGen, seenRev, baseRev, unacked }),
+      });
     }
   }
   return held.sort((a, b) => a.startedAt - b.startedAt);
@@ -434,7 +595,7 @@ export function listComposerInserts(options?: ComposerDraftBackends): ComposerPe
 export function expireComposerDrafts(options?: ComposerDraftBackends): void {
   const backends = resolveBackends(options);
   for (const store of [backends.primary, backends.fallback]) {
-    for (const prefix of [DRAFT_PREFIX, V1_DRAFT_PREFIX, GENERATION_PREFIX, PENDING_PREFIX]) {
+    for (const prefix of [DRAFT_PREFIX, V1_DRAFT_PREFIX, GENERATION_PREFIX, PENDING_PREFIX, REMOVAL_PREFIX]) {
       for (const key of storedKeys(store, prefix)) {
         const value = readStoredJson(store, key) as { savedAt?: unknown; at?: unknown; startedAt?: unknown } | undefined;
         if (!isFresh(value?.savedAt ?? value?.at ?? value?.startedAt, backends)) removeStored(store, key);

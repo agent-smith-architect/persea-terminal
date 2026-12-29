@@ -56,6 +56,56 @@ func TestLoadFrontOptionalStorePaths(t *testing.T) {
 	}
 }
 
+func TestLoadFrontComposerRetention(t *testing.T) {
+	const base = `{"realms":[{"name":"r","socket":"/tmp/b.sock","broker_uid":0}],"alias_store_path":"/tmp/aliases.json"`
+	const prefs = `,"preferences_store_path":"/srv/state/preferences.json"`
+	for name, want := range map[string]struct {
+		extra string
+		days  int
+	}{
+		"absent":                         {prefs, 0},
+		"explicitly off":                 {prefs + `,"composer_retention_days":0`, 0},
+		"off without a preferences path": {`,"composer_retention_days":0`, 0},
+		"shortest":                       {prefs + `,"composer_retention_days":1`, 1},
+		"longest":                        {prefs + `,"composer_retention_days":90`, 90},
+	} {
+		c, err := LoadFront(write(t, base+want.extra+`}`))
+		if err != nil || c.ComposerRetentionDays != want.days {
+			t.Fatalf("%s: days=%d %v", name, c.ComposerRetentionDays, err)
+		}
+	}
+	c, err := LoadFront(write(t, base+prefs+`}`))
+	if err != nil || c.ComposerStatePath() != "/srv/state/composer-state.json" {
+		t.Fatalf("derived path %q %v", c.ComposerStatePath(), err)
+	}
+	if (Front{}).ComposerStatePath() != "" {
+		t.Fatal("a path was derived without a preferences store")
+	}
+	for name, extra := range map[string]string{
+		"negative":             prefs + `,"composer_retention_days":-1`,
+		"too long":             prefs + `,"composer_retention_days":91`,
+		"fraction":             prefs + `,"composer_retention_days":1.5`,
+		"text":                 prefs + `,"composer_retention_days":"30"`,
+		"null":                 prefs + `,"composer_retention_days":null`,
+		"null, other case":     prefs + `,"Composer_Retention_Days": null`,
+		"no preferences store": `,"composer_retention_days":30`,
+		// Off removes that file at start, so the collision is refused then too.
+		"preferences collide":       `,"preferences_store_path":"/srv/state/composer-state.json"`,
+		"snippets collide":          prefs + `,"snippet_store_path":"/srv/state/composer-state.json"`,
+		"workspaces collide":        prefs + `,"workspace_store_path":"/srv/state/composer-state.json"`,
+		"snippets collide, enabled": prefs + `,"composer_retention_days":30,"snippet_store_path":"/srv/state/composer-state.json"`,
+		"keyboard collides":         `,"preferences_store_path":"/tmp/preferences.json","keyboard_preferences_store_path":"/tmp/composer-state.json"`,
+	} {
+		if _, err := LoadFront(write(t, base+extra+`}`)); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+	aliases := `{"realms":[{"name":"r","socket":"/tmp/b.sock","broker_uid":0}],"alias_store_path":"/srv/state/composer-state.json"` + prefs + `}`
+	if _, err := LoadFront(write(t, aliases)); err == nil || !strings.Contains(err.Error(), "alias_store_path") {
+		t.Fatalf("aliases collide: %v", err)
+	}
+}
+
 func TestLoadBrokerReviewsAndMagikaValidation(t *testing.T) {
 	// Valid broker config with reviews enabled & non-overlapping review_dir.
 	valid := `{

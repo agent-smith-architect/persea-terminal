@@ -51,6 +51,7 @@ import {
   MAX_COMPOSER_DRAFT_AGE_MS,
   composerDraftFitsStorage,
   composerDraftKey,
+  composerInsertSync,
   holdComposerInsert,
   readComposerDraft,
   releaseComposerInsert,
@@ -59,6 +60,7 @@ import {
   type ComposerPendingInsert,
   type StoredComposerDraft,
 } from "./composer_draft_store";
+import { composerSync } from "./composer_sync_port";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
@@ -237,6 +239,8 @@ const HISTORY_WARNINGS: Readonly<Partial<Record<ComposerHistoryState, Readonly<{
   },
 });
 
+const ONLY_HERE = "On this device only";
+
 const COMPOSER_GUARD_CONFIRM_DELAY_MS = 400;
 const INSERT_LABEL = "Insert into terminal without running it";
 const INSERT_ENTER_LABEL = "Insert into terminal and press Enter";
@@ -349,6 +353,7 @@ export class Composer {
   private readonly historyCloseButton: HTMLButtonElement;
   private readonly historyList: HTMLUListElement;
   private readonly historyEmpty: HTMLDivElement;
+  private readonly historyFooter: HTMLDivElement;
   private readonly grip: HTMLDivElement;
   private readonly guardActions: HTMLDivElement;
   private readonly status: HTMLOutputElement;
@@ -443,6 +448,8 @@ export class Composer {
   private historyFilter: ComposerHistoryFilter = "session";
   private historyClearArmed = false;
   private historyClearArmedAt = 0;
+  // What the list showed when Clear was first clicked.
+  private historyClearIds: ReadonlySet<string> = new Set();
   private historyClearConfirmTimer: number | undefined;
   private historyCopiedId: string | undefined;
   private historyCopyResetTimer: number | undefined;
@@ -618,11 +625,11 @@ export class Composer {
     this.historyEmpty.textContent = "No prompts inserted in this session yet.";
     this.historyEmpty.hidden = true;
 
-    const historyFooter = document.createElement("div");
-    historyFooter.className = "attachment-page__composer-history-footer";
-    historyFooter.textContent = "Stored in this browser \u00b7 expires after 72h \u00b7 never auto-inserts";
+    this.historyFooter = document.createElement("div");
+    this.historyFooter.className = "attachment-page__composer-history-footer";
+    this.syncHistoryFooter();
 
-    this.historyPopover.append(historyHeader, this.historyList, this.historyEmpty, historyFooter);
+    this.historyPopover.append(historyHeader, this.historyList, this.historyEmpty, this.historyFooter);
 
     this.grip = document.createElement("div");
     this.grip.className = "attachment-page__composer-grip";
@@ -839,6 +846,14 @@ export class Composer {
         this.render();
       },
     });
+    const sync = composerSync();
+    if (sync) this.activationCleanups.push(
+      sync.subscribe(() => this.onSyncChange()),
+      sync.attach({
+        scope: () => this.currentScope, mayReplace: () => this.mayReplaceDraft(), follow: () => this.followStoredDraft(),
+        focused: () => document.activeElement === this.textarea,
+      }),
+    );
     window.addEventListener("storage", this.onWindowStorage);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.endTextareaGestures);
@@ -976,6 +991,7 @@ export class Composer {
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
     this.setOpen(this.opensByItself(), false);
     this.render();
+    composerSync()?.settle();
   }
 
   /**
@@ -1643,7 +1659,10 @@ export class Composer {
     if (!open) this.closeOverflow?.();
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
-    if (open) this.syncPaneOffsets();
+    if (open) {
+      this.syncPaneOffsets();
+      composerSync()?.opened();
+    }
     if (!open) {
       this.dictation?.reset();
       this.setHistoryOpen(false);
@@ -1756,6 +1775,7 @@ export class Composer {
       scope: this.currentScope ?? "",
       stashedDraft: this.replacedDraftUndo,
       enter: pressEnter,
+      ...(this.currentScope === undefined ? {} : composerInsertSync(this.currentScope)),
     });
     this.pendingInsert = pending;
     this.deliveryNotice = "";
@@ -1897,14 +1917,22 @@ export class Composer {
   }
 
   private listsPrompt(text: string): boolean {
-    return listComposerHistory({ scope: this.currentScope, filter: "session" }).some((entry) => entry.text === text);
+    return listComposerHistory({ scope: this.currentScope, filter: "session" }).some((entry) => !entry.draft && entry.text === text);
   }
 
   // A draft that something else replaces waits in Recent prompts, unless that
-  // has the text already. False when only this tab holds it.
-  private listUnsent(text: string): boolean {
+  // has the text already. False when only this tab holds it. `moved`: this
+  // browser had it before, and moving it does not make it new for the server.
+  private listUnsent(text: string, moved = false): boolean {
+    const scope = this.currentScope;
     if (text.trim() === "" || this.listsPrompt(text)) return true;
-    return this.currentScope !== undefined && this.recordHistory(() => recordUnsentComposerPrompt(text, this.currentScope));
+    if (scope === undefined) return false;
+    const old = moved || (composerSync() !== undefined && this.isOldDraft(readComposerDraft(scope).draft, text));
+    return this.recordHistory(() => recordUnsentComposerPrompt(text, scope, old ? { sync: {} } : undefined));
+  }
+
+  private isOldDraft(draft: ComposerDraftRecord | undefined, text: string): boolean {
+    return draft?.text === text && draft.storeGen !== composerSync()?.stamp().storeGen;
   }
 
   // The draft has this text again. It leaves the list once that is stored.
@@ -1953,6 +1981,7 @@ export class Composer {
     const storageHint = this.storageDegraded && this.textValue.length > 0 && this.contentState !== "sent"
       ? "Draft held in this tab only"
       : hasUnstoredComposerPrompt(this.currentScope) ? "Recent prompts has text held in this tab only" : "";
+    const syncHint = this.currentScope !== undefined && this.textValue.length > 0 && composerSync()?.draftOnlyHere(this.currentScope) ? ONLY_HERE : "";
     const punctuationHint = SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
     const uploadHint = attachmentUploadBlockReason(this.attachments) ?? "";
     const failureHint = attachmentFailureStatus(this.attachments);
@@ -1966,7 +1995,7 @@ export class Composer {
       stateStatus = formatComposerInsertSummary(verb, this.lastSentTextLength, this.lastSentImages);
     }
     const pendingHint = this.pendingInsert && this.contentState !== "sent" ? "Waiting for the last Insert to reach the terminal" : "";
-    this.status.value = [this.deliveryNotice, stateStatus, pendingHint, uploadHint, failureHint, restoreHint, punctuationHint, storageHint].filter(Boolean).join(" \u00b7 ");
+    this.status.value = [this.deliveryNotice, stateStatus, pendingHint, uploadHint, failureHint, restoreHint, punctuationHint, storageHint, syncHint].filter(Boolean).join(" \u00b7 ");
     // A phrase or its Undo can introduce or remove the sole punctuation
     // hint. Keep its original footprint until the editor is remeasured.
     if (!this.holdDictationHeight || this.status.value !== punctuationHint) {
@@ -2455,6 +2484,7 @@ export class Composer {
     if (!force && !this.draftDirty && !this.draftWasEvicted()) {
       return !this.storageDegraded;
     }
+    const edited = force || this.draftDirty;
     const wasDegraded = this.storageDegraded;
     const text = this.text();
     if (text.length === 0) {
@@ -2474,7 +2504,9 @@ export class Composer {
     if (unseen) this.noteStoredDraft(unseen);
     this.draftDeferred = false;
     const savedAt = this.nextSavedAt();
-    const result = saveComposerDraft(this.currentScope, { text, mode: this.mode, size: this.size, savedAt, seenAt: this.seenDraftAt });
+    const result = saveComposerDraft(this.currentScope, {
+      text, mode: this.mode, size: this.size, savedAt, seenAt: this.seenDraftAt, ...(edited ? {} : { dirty: false }),
+    });
     if (result.stored) {
       this.draftDirty = false;
       this.lastSyncedDraftAt = savedAt;
@@ -2505,7 +2537,7 @@ export class Composer {
     const stored = readComposerDraft(scope);
     // What a newer draft of the previous version replaced. This tab's own text
     // is its caller's to keep.
-    if (stored.displaced !== undefined && stored.displaced !== this.lastSyncedText) this.listUnsent(stored.displaced);
+    if (stored.displaced !== undefined && stored.displaced !== this.lastSyncedText) this.listUnsent(stored.displaced, true);
     return stored;
   }
 
@@ -2592,7 +2624,9 @@ export class Composer {
   }
 
   private followDeferredDraft(): void {
-    if (this.draftDeferred && this.mayReplaceDraft()) this.followStoredDraft();
+    if ((!this.draftDeferred && !composerSync()?.waiting) || !this.mayReplaceDraft()) return;
+    if (this.draftDeferred) this.followStoredDraft();
+    if (composerSync()?.waiting) composerSync()!.settle();
   }
 
   // A draft that another tab stored and this box has not shown. Its event can
@@ -2914,7 +2948,7 @@ export class Composer {
       if (this.historyBrowseIndex === -1) {
         if (this.textarea.value.length !== 0) return;
         // Text that may have run already is only in the list, with its warning.
-        const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: "session" }).filter((entry) => entry.state !== "uncertain");
+        const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: "session" }).filter((entry) => entry.state !== "uncertain" && !entry.draft);
         if (entries.length === 0) return;
         event.preventDefault();
         this.historyBrowseEntries = entries;
@@ -2984,6 +3018,7 @@ export class Composer {
     this.historyPopover.hidden = !nextOpen;
     this.historyButton.setAttribute("aria-expanded", nextOpen ? "true" : "false");
     if (nextOpen) {
+      composerSync()?.opened();
       const counts = countComposerHistory(this.currentScope);
       this.historyFilter = counts.session > 0 ? "session" : "all";
       this.renderHistoryPopover();
@@ -3060,8 +3095,13 @@ export class Composer {
     this.syncHistoryClearButton();
   }
 
+  // Clear is for prompts. The draft of another session goes only by itself.
+  private clearableEntries(entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter })): readonly ComposerHistoryEntry[] {
+    return entries.filter((entry) => !entry.draft);
+  }
+
   private syncHistoryClearButton(entryCount?: number): void {
-    const count = entryCount ?? listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter }).length;
+    const count = entryCount ?? this.clearableEntries().length;
     this.historyClearButton.hidden = count === 0;
     this.historyClearButton.disabled = count === 0;
     this.historyClearButton.dataset.confirm = this.historyClearArmed ? "true" : "false";
@@ -3087,13 +3127,14 @@ export class Composer {
       this.render();
       return;
     }
+    this.syncHistoryFooter();
     this.historySessionCount.textContent = String(counts.session);
     this.historyAllCount.textContent = String(counts.all);
     this.historySessionTab.setAttribute("aria-pressed", this.historyFilter === "session" ? "true" : "false");
     this.historyAllTab.setAttribute("aria-pressed", this.historyFilter === "all" ? "true" : "false");
 
     const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter, nowMs });
-    this.syncHistoryClearButton(entries.length);
+    this.syncHistoryClearButton(this.clearableEntries(entries).length);
     if (entries.length === 0) {
       this.historyList.hidden = true;
       this.historyList.replaceChildren();
@@ -3108,6 +3149,14 @@ export class Composer {
     this.historyList.scrollTop = prevScrollTop;
   }
 
+  private syncHistoryFooter(): void {
+    const kept = composerSync()?.status();
+    const footer = !kept ? "Stored in this browser \u00b7 expires after 72h \u00b7 never auto-inserts"
+      : kept.failing ? "Not synced \u00b7 kept in this browser"
+        : `Saved on this server for ${kept.days} ${kept.days === 1 ? "day" : "days"} \u00b7 never auto-inserts`;
+    if (this.historyFooter.textContent !== footer) this.historyFooter.textContent = footer;
+  }
+
   private renderHistoryRow(entry: ComposerHistoryEntry, index: number, currentScope: string, nowMs: number): HTMLLIElement {
     const item = document.createElement("li");
     item.className = "attachment-page__composer-history-item";
@@ -3118,7 +3167,9 @@ export class Composer {
     const loadButton = document.createElement("button");
     loadButton.type = "button";
     loadButton.className = "attachment-page__composer-history-load";
-    const warning = HISTORY_WARNINGS[entry.state];
+    const warning = entry.draft
+      ? { badge: "Draft", title: entry.draft.name ? `Not inserted yet, in ${entry.draft.name}` : "Not inserted yet", label: "draft" }
+      : HISTORY_WARNINGS[entry.state];
     loadButton.setAttribute("aria-label", `Load prompt${warning ? ` (${warning.label})` : ""}: ${formatComposerHistoryPreview(entry.text, 120)}`);
     loadButton.title = "Load into composer (never auto-inserts)";
 
@@ -3141,6 +3192,7 @@ export class Composer {
     };
     if (warning) addBadge(warning.badge).title = warning.title;
     if (this.historyFilter === "all" && entry.scope !== currentScope) addBadge("Other session");
+    if (composerSync()?.promptOnlyHere(entry)) addBadge(ONLY_HERE).title = "The server does not have this text";
 
     loadButton.append(preview, meta);
     this.historyActivationCleanups.push(bindTapActivation(
@@ -3309,12 +3361,13 @@ export class Composer {
 
   private readonly onHistoryClear = (event: Event): void => {
     if (!event.isTrusted || this.destroyed) return;
-    const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter });
+    const entries = this.clearableEntries();
     if (entries.length === 0) return;
     const now = Date.now();
     if (!this.historyClearArmed) {
       this.historyClearArmed = true;
       this.historyClearArmedAt = now;
+      this.historyClearIds = new Set(entries.map(({ id }) => id));
       if (this.historyClearConfirmTimer !== undefined) window.clearTimeout(this.historyClearConfirmTimer);
       this.historyClearConfirmTimer = window.setTimeout(() => {
         this.historyClearConfirmTimer = undefined;
@@ -3331,7 +3384,8 @@ export class Composer {
     this.disarmHistoryClear();
     this.mutatingHistory = true;
     try {
-      clearComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter });
+      // Not a prompt that another device added since the first click.
+      clearComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter, only: this.historyClearIds });
     } finally {
       this.mutatingHistory = false;
     }
@@ -3378,6 +3432,12 @@ export class Composer {
     if (this.historyOpen) this.renderHistoryPopover();
     this.render();
   };
+
+  private onSyncChange(): void {
+    if (this.destroyed) return;
+    if (this.historyOpen) this.renderHistoryPopover();
+    this.render();
+  }
 
   private readonly onWindowStorage = (event: StorageEvent): void => {
     if (this.currentScope !== undefined && (event.key === null || event.key === composerDraftKey(this.currentScope))) this.followStoredDraft();

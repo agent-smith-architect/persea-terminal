@@ -1,0 +1,22 @@
+{
+  "about": "Every request of the coldest six-pane workspace load: recorded by run_composer_sync_browser.cjs, with the adoptions of a first visit and the takeovers of one that finds every pane in use. The front door's budget is tested against it in workspace_route_test.go. /api/csrf is needed only when the page's cookie has expired.",
+  "requests": [
+    ["GET", "/workspace", 1],
+    ["GET", "/xterm.css", 1],
+    ["GET", "/app.css", 1],
+    ["GET", "/app.js", 1],
+    ["GET", "/liveness-worker.js", 1],
+    ["GET", "/icon-192.png", 1],
+    ["GET", "/manifest.webmanifest", 1],
+    ["GET", "/fonts/", 2],
+    ["GET", "/api/workspaces", 1],
+    ["GET", "/api/inventory", 1],
+    ["GET", "/api/preferences", 1],
+    ["GET", "/api/keyboard-preferences", 1],
+    ["GET", "/api/composer-state", 1],
+    ["POST", "/api/session-adoptions", 6],
+    ["GET", "/ws", 12],
+    ["POST", "/api/control-takeovers", 6],
+    ["GET", "/api/csrf", 1]
+  ]
+}

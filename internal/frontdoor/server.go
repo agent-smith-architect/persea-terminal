@@ -120,6 +120,9 @@ type Server struct {
 	dashboardPreferences    *dashboardPreferencesStore
 	dashboardPreferencesErr error
 	favoritesDegraded       atomic.Bool
+	composer                *composerStore
+	composerErr             error
+	composerDegraded        atomic.Bool
 	// inventoryTurn numbers inventory requests as they start. Their side
 	// effects (alias and favorite reconciliation, sessionNames) run under
 	// inventoryEffectsMu, and only for a request newer than the last one that
@@ -130,7 +133,8 @@ type Server struct {
 	inventoryEffectsTurn uint64
 	// inventoryClock orders realm fetches: each takes a tick as it starts and
 	// one as it ends. realmListsApplied holds, per realm, the end of the last
-	// fetch whose view was applied (under inventoryEffectsMu).
+	// fetch whose view was applied, or the tick of a later Keep (under
+	// inventoryEffectsMu).
 	inventoryClock    atomic.Uint64
 	realmListsApplied map[string]uint64
 	// sessionNames maps each session of the inventories (authorityKey) to its
@@ -547,6 +551,9 @@ func (s *Server) logUnavailableStores() {
 	if s.dashboardPreferencesErr != nil {
 		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "dashboard_preferences", s.dashboardPreferencesErr.Error())
 	}
+	if s.composerErr != nil {
+		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "composer_state", s.composerErr.Error())
+	}
 	if s.snippetErr != nil {
 		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "snippets", s.snippetErr.Error())
 	}
@@ -643,6 +650,7 @@ func newServer(cfg config.Front, staticDir, listen string) *Server {
 	s.upgrader = websocket.Upgrader{ReadBufferSize: websocketBufferBytes, WriteBufferSize: websocketBufferBytes, Subprotocols: []string{AttachmentProtocol}, EnableCompression: true, CheckOrigin: func(*http.Request) bool { return true }}
 	s.keyboardPreferences, s.keyboardPreferencesErr = keyboardPreferences, keyboardPreferencesErr
 	s.dashboardPreferences, s.dashboardPreferencesErr = openDashboardPreferencesStore(cfg.PreferencesStorePath)
+	s.composer, s.composerErr = openComposerStore(cfg, time.Now)
 	s.clipboardImages, s.clipboardImageErr = openClipboardImageStore(cfg.SnippetStorePath, cfg.ImageUploadMaxBytes)
 	s.clipboardPreferences, s.clipboardPreferencesErr = openClipboardPreferencesStore(cfg.SnippetStorePath)
 	s.sessionMetadata, s.sessionMetadataErr = openSessionMetadataStore(cfg.AliasStorePath)
@@ -700,6 +708,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
 	mux.HandleFunc("PUT /api/dashboard-preferences", s.dashboardPreferencesAPI)
+	mux.HandleFunc("GET /api/composer-state", s.getComposerState)
+	mux.HandleFunc("POST /api/composer-state", s.postComposerState)
 	mux.HandleFunc("GET /api/snippets", s.listSnippets)
 	mux.HandleFunc("POST /api/snippets", s.createSnippet)
 	mux.HandleFunc("POST /api/snippets/text", s.createSnippetText)
@@ -769,6 +779,14 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		meta := `<meta name="persea-speech-to-text" content="` + html.EscapeString(string(data)) + `">`
 		body = bytes.Replace(body, []byte("</head>"), []byte(meta+"</head>"), 1)
 		w.Header().Set("Permissions-Policy", permissionsPolicyPrefix+"(self)")
+	}
+	// Without this tag the page keeps drafts in the browser and sends nothing.
+	if s.composer.usable() && (r.URL.Path == "/" || r.URL.Path == "/terminal" || r.URL.Path == "/workspace") {
+		// The state is what text written from here on follows, before the page
+		// has read it.
+		metaTag := []byte(`<meta name="persea-composer-retention-days" content="` + strconv.Itoa(s.cfg.ComposerRetentionDays) + `">` +
+			`<meta name="persea-composer-etag" content="` + html.EscapeString(s.composer.etag()) + `">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
 	}
 	if s.cfg.FilePreviewURL != "" {
 		metaTag := []byte(`<meta name="persea-file-preview-url" content="` + html.EscapeString(s.cfg.FilePreviewURL) + `">`)
@@ -1162,6 +1180,9 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 	if revision, ok := s.inventoryEffects(turn, operator, live, complete, fetched); ok {
 		response["favorites_revision"] = revision
 	}
+	if etag := s.composer.etag(); etag != "" {
+		response["composer_etag"] = etag
+	}
 	records := s.aliases.list()
 	for _, record := range records {
 		for _, v := range all {
@@ -1177,7 +1198,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 }
 
 // inventoryEffects records what an inventory observed — alias and favorite
-// reconciliation and the session names — unless a newer inventory already
+// reconciliation, Composer state and the session names — unless a newer inventory already
 // did, and returns the operator's favorites revision.
 func (s *Server) inventoryEffects(turn uint64, operator string, live []aliasSession, complete map[string]bool, fetched map[string]realmFetch) (uint64, bool) {
 	s.inventoryEffectsMu.Lock()
@@ -1220,6 +1241,7 @@ func (s *Server) inventoryEffects(turn uint64, operator string, live []aliasSess
 		frontLogf("component=frontdoor event=alias_store_recovered")
 	}
 	s.rememberSessionNames(live, complete)
+	s.reconcileComposer(live, complete)
 	return s.reconcileFavorites(operator, live, complete)
 }
 

@@ -7,6 +7,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 ### Added
 
 - **Opt-in [speech-to-text dictation](ui/dictation.md) in Composer and Notes.** Audio stays local to the configured host unless the operator enables remote transcription and you confirm it in the browser. Composer only edits the draft.
+- **Composer drafts and Recent prompts can follow you to every device.** Write on the laptop and go on from the phone; a draft also survives a restart of tmux, and comes back in the new session of the same name. If two devices change the same draft, the one being written stays and the other goes to Recent prompts. Drafts of other sessions are listed under **All** with a **Draft** badge.
+
+  This is off until the operator sets [`composer_retention_days`](deploy/README.md#composer-drafts-on-the-server) (1 to 90) in the host manifest, because the server then stores the text unencrypted for that long. Text from before stays in its browser, marked **On this device only**, until you edit it. When the server cannot be reached, the Composer keeps everything in the browser and says so.
 - **Attached files open in the file preview.** Click a file in the composer, or its path in the terminal once inserted. The preview shows the name the file was attached under and how long it will be kept. If the server has already removed the file, the composer marks it as expired too, and Retry attaches it again.
 - **Attached text can be edited**, before or after its path is inserted: open it and choose Edit. Saving replaces the text at the same path and does not extend its life. If the file changed in the meantime, Persea asks before replacing it, and unsaved text is dropped only when you choose Discard. Text over 2 MB can be previewed and downloaded but not edited.
 
@@ -66,7 +69,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - An ended agent no longer opens a different session that reuses its terminal's name. Ended agents that ran in a quick shell say so.
 - The Dashboard's terminal filter includes agents in quick shells, and the full-page Dashboard offers **Open workspace** for them.
 
-**Rolling back:** 0.1.113 refuses to load a clipboard with more than 64 MB of large text. Delete large items or let them expire first; see `deploy/README.md`. Once you save agent commands, earlier releases cannot read the shared preferences: remove `agent_commands` from `preferences.json` first; see `deploy/README.md`.
+**Rolling back:** 0.1.113 refuses to load a clipboard with more than 64 MB of large text. Delete large items or let them expire first; see `deploy/README.md`. Once you save agent commands, earlier releases cannot read the shared preferences: remove `agent_commands` from `preferences.json` first; see `deploy/README.md`. If you turned on `composer_retention_days`, a packaged rollback restores the earlier configuration, but the earlier release neither uses nor expires `composer-state.json`: remove that file. For a manual downgrade, also remove the field from the host manifest, because earlier releases refuse it.
 
 ## 0.1.113 — 2026-12-23
 

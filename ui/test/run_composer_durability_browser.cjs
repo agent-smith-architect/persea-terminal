@@ -592,7 +592,8 @@ async function movedWhileWritten({ open }) {
   assert.deepEqual(await history(page), [["moved", "listed before", "sent"], ["moved", "added meanwhile", "sent"]]);
   assert.equal(await page.evaluate((key) => localStorage.getItem(key), V1_HISTORY), null);
 
-  // Its newer draft is read. What a server copy of ours needs stays.
+  // Its newer draft is read. It was never meant for a server, so it takes over
+  // nothing that says it was.
   const sync = { recordId: "r1", baseRev: 3, seenRev: 4, storeGen: "g1", opId: "o1", unacked: ["o0"], dirty: true };
   await page.evaluate(([v2, v1, fields]) => {
     const draft = { mode: "code", size: "compact" };
@@ -602,7 +603,7 @@ async function movedWhileWritten({ open }) {
   await page.reload();
   assert.equal(await box(page), "from the old tab");
   const { text, mode, size, savedAt, seenAt, ...rest } = await record(page, "moved");
-  assert.deepEqual([text, rest], ["from the old tab", sync]);
+  assert.deepEqual([text, rest], ["from the old tab", {}], "without the marks of the other");
   assert.deepEqual((await history(page)).at(-1), ["moved", "from this version", "not_sent"], "the replaced draft is listed");
   await page.evaluate((key) => localStorage.setItem(`${key}odd`, JSON.stringify({ id: "odd", scope: "moved", text: "odd", insertedAt: Date.now(), state: "sent", seenRev: -1 })), HISTORY);
   assert.equal(await page.evaluate(() => { prompts.prune(); return prompts.count("moved").session; }), 4, "an entry with a bad revision is still a prompt");
