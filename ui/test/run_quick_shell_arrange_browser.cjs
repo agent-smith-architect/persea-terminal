@@ -943,16 +943,17 @@ async function launches(browser, fixture, watched) {
     await drop(page, tab(page, 3), 2, "bottom");
     await expectLayout(page, "row(1 column(2 3*))", "three");
     // A launch that fails gives its place back, wherever that is by then.
-    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreateMs: 2500 });
+    await postControl(origin, { ephemeralCreateError: "unavailable", holdEphemeralCreate: true });
     await page.locator(NEW).click();
     await expectLayout(page, "row(1 column(2 4*))", "starting");
     await drop(page, await labelOf(page, 2), 1, "bottom");
     await expectLayout(page, "row(column(1 2) 4*)", "moved while it starts");
+    await postControl(origin, { releaseEphemeralCreate: true });
     await expectLayout(page, "row(column(1 2) 3*)", "the launch failed");
 
     // One that works opens in the active place, at the size of that place, and
     // leaves the operator where they went meanwhile.
-    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreateMs: 2500 });
+    await postControl(origin, { ephemeralCreateError: "", holdEphemeralCreate: true });
     await (await paneOf(page, 2)).locator(".xterm-screen").click();
     await expectLayout(page, "row(column(1 2*) 3)", "shell 2 is active");
     await page.locator(NEW).click();
@@ -960,6 +961,7 @@ async function launches(browser, fixture, watched) {
     await drop(page, await labelOf(page, 3), 4, "right");
     await expectLayout(page, "column(1 row(4* 3))", "moved again");
     await (await paneOf(page, 1)).locator(".xterm-screen").click();
+    await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => { const { ephemeralShells } = await readState(origin); return ephemeralShells.length === 4 && ephemeralShells.every((shell) => shell.liveAttachments === 1); }, "launched and attached");
     await expectLayout(page, "column(1* row(4 3))", "a finished launch leaves the operator where they are");
     const birth = (await readState(origin)).ephemeralCreateLog.at(-1);
