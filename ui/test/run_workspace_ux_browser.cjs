@@ -206,12 +206,12 @@ async function main() {
       await page.waitForFunction(() => Number(document.querySelector(".ws-divider")?.getAttribute("aria-valuenow")) === 55);
       const afterDeviceResize = await page.evaluate((wsId) => ({
         stored: localStorage.getItem(`persea-ws-weights-v1:${wsId}`),
-        saveLayoutHidden: document.querySelector(".ws-workspace-save-layout")?.hidden,
+        saveStateHidden: document.querySelector(".ws-workspace-save-state")?.hidden,
       }), opsRecord.workspace_id);
       assert.ok(afterDeviceResize.stored && afterDeviceResize.stored.includes("[55,45]"),
         `desktop divider commit must persist per-device weights in localStorage (got ${afterDeviceResize.stored})`);
-      assert.equal(afterDeviceResize.saveLayoutHidden, true,
-        "local divider weight adjustment must stay quiet with no nagging Save layout button");
+      assert.equal(afterDeviceResize.saveStateHidden, true,
+        "local divider weight adjustment must stay quiet with no server save state");
       const snapAfterDeviceResize = await snap();
       assert.equal(snapAfterDeviceResize.counters.workspaceWrites, writesBeforeDeviceResize,
         "desktop divider adjustment outside Edit mode must issue zero PUT");
@@ -534,7 +534,7 @@ async function main() {
       await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
       assert.equal(await page.locator(".ws-workspace-edit").isDisabled(), false, "✎ must remain enabled after closing while saving");
-      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), true, "header Save layout must NOT flash while Edit auto-save is in flight");
+      assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0, "manual Save layout button is absent under autosave");
       assert.equal(await page.locator(".ws-workspace-save-state").textContent(), "Saving…", "header save state must show Saving… while background PUT is held");
       // Now release PUT #1 -> queue coalesces all 5 mid-flight edits into exactly ONE follow-up PUT #2!
       await control({ releaseWorkspaceWrite: true });
@@ -1207,18 +1207,19 @@ async function main() {
         await page.mouse.up();
       };
 
-      // 12a. Drag ws01 cell grip to center of ws02 -> swaps ws01 and ws02 live with ZERO reconnect!
+      // 12a. Drag ws01 cell grip to center of ws02 -> swaps ws01 and ws02 live with ZERO reconnect AND auto-saves!
       await dragToZone(page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__drag-grip'), "ws02", 0.5, 0.5);
       await page.waitForFunction(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws02,ws01");
-      const afterSwapSnap = await snap();
-      assert.equal(afterSwapSnap.counters.workspaceWrites, writes0, "live docking must NOT write to server until Save layout");
+      const afterSwapSnap = await waitFixture("dock swap auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.name === "DockDesk");
+        return w?.tree?.children?.map((c) => c.session?.name).join(",") === "ws02,ws01";
+      });
       assert.equal(liveIds(afterSwapSnap).get("ws01"), ids0.get("ws01"), "docking swap must preserve ws01 socket");
       assert.equal(liveIds(afterSwapSnap).get("ws02"), ids0.get("ws02"), "docking swap must preserve ws02 socket");
       assert.ok(afterSwapSnap.attachments.every((a) => a.resizes === 0) && afterSwapSnap.counters.refits === 0,
         "docking swap must emit zero RESIZE_REQUEST and zero refits");
-      assert.equal(await page.locator(".ws-workspace-save-layout").isVisible(), true, "Save layout must appear after structural dock");
-      assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo must appear after structural dock");
-      assert.equal(await page.locator(".ws-workspace-revert-layout").isVisible(), true, "Revert must appear after structural dock");
+      assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0, "no manual Save layout button under autosave");
+      assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo stays visible after swap auto-saves");
 
       // 12b. Open transient Alt+Shift+F6 pane overlay and drag ws02 pill to bottom zone of ws01 -> stacks vertically (column) with ZERO reconnect!
       await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
@@ -1226,17 +1227,22 @@ async function main() {
       await page.locator('.ws-pane-picker[data-ws-picker-mode="overlay"]').waitFor({ state: "visible" });
       await dragToZone(page.locator('.ws-pane-pill[data-ws-session="ws02"]'), "ws01", 0.5, 0.88);
       await page.waitForFunction(() => document.querySelector(".ws-root > .ws-split")?.classList.contains("ws-split--column") === true);
-      const afterPillDock = await snap();
+      const afterPillDock = await waitFixture("pill dock column auto-saved", (d) =>
+        d.workspaces.find((x) => x.name === "DockDesk")?.tree?.direction === "column");
       assert.equal(liveIds(afterPillDock).get("ws01"), ids0.get("ws01"), "header pill dock must preserve ws01 socket");
       assert.equal(liveIds(afterPillDock).get("ws02"), ids0.get("ws02"), "header pill dock must preserve ws02 socket");
       assert.ok(afterPillDock.attachments.every((a) => a.resizes === 0), "header pill dock must emit zero RESIZE_REQUEST");
 
-      // 12c. Undo restores horizontal swapped row cleanly!
+      // 12c. Undo restores horizontal swapped row cleanly AND auto-saves the restored layout!
       await page.locator(".ws-workspace-undo-layout").click();
       await page.waitForFunction(() => document.querySelector(".ws-root > .ws-split")?.classList.contains("ws-split--row") === true
         && [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws02,ws01");
+      await waitFixture("Undo restored row auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.name === "DockDesk");
+        return w?.tree?.direction === "row" && w?.tree?.children?.map((c) => c.session?.name).join(",") === "ws02,ws01";
+      });
 
-      // 12d. Switcher Split Right + Split Below inside workspace pane!
+      // 12d. Switcher Split Right + Split Below inside workspace pane auto-save cleanly!
       await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
       const splitRightBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws03"]');
       await splitRightBtn.waitFor({ state: "visible" });
@@ -1251,28 +1257,20 @@ async function main() {
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4
         && !!document.querySelector('.ws-cell[data-ws-session="ws04"]'));
 
-      const afterSplitsSnap = await snap();
-      assert.equal(liveIds(afterSplitsSnap).get("ws01"), ids0.get("ws01"), "Switcher splits must preserve ws01 socket");
-      assert.equal(liveIds(afterSplitsSnap).get("ws02"), ids0.get("ws02"), "Switcher splits must preserve ws02 socket");
-      assert.ok(afterSplitsSnap.attachments.every((a) => a.resizes === 0) && afterSplitsSnap.counters.refits === 0,
+      // 12e. Auto-save persists the 4-pane tree automatically with zero reconnect!
+      const countTreeLeaves = (node) => (node.kind === "leaf" ? 1 : node.children.reduce((acc, c) => acc + countTreeLeaves(c), 0));
+      const afterSaveSnap = await waitFixture("Switcher splits auto-saved 4 panes", (d) =>
+        countTreeLeaves(d.workspaces.find((x) => x.name === "DockDesk").tree) === 4);
+      assert.equal(liveIds(afterSaveSnap).get("ws01"), ids0.get("ws01"), "Switcher splits must preserve ws01 socket");
+      assert.equal(liveIds(afterSaveSnap).get("ws02"), ids0.get("ws02"), "Switcher splits must preserve ws02 socket");
+      assert.ok(afterSaveSnap.attachments.every((a) => a.resizes === 0) && afterSaveSnap.counters.refits === 0,
         "Switcher splits must emit zero RESIZE_REQUEST and zero refits");
-
-      // 12e. Save layout persists the 4-pane tree in 1 PUT with zero reconnect!
-      const idsBeforeSave = liveIds(afterSplitsSnap);
-      await page.locator(".ws-workspace-save-layout").click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-save-layout")?.hidden === true);
-      const afterSaveSnap = await snap();
-      assert.equal(afterSaveSnap.counters.workspaceWrites, writes0 + 1, "Save layout must issue exactly 1 PUT");
-      for (const name of ["ws01", "ws02", "ws03", "ws04"]) {
-        assert.equal(liveIds(afterSaveSnap).get(name), idsBeforeSave.get(name), `Save layout must preserve ${name} socket`);
-      }
 
       // 12f. Bounded hidden tombstones: uncheck ws04 in Edit -> socket stays parked AND auto-saves,
       //      Undo resurrects EXACT SAME ws04 socket (zero reconnect) AND auto-saves!
       //      Then uncheck ws04 + add ws05, ws06, ws07 -> total live sockets NEVER exceed PANE_CAP (6),
       //      burst coalesces to <= 2 PUTs, and Revert + Done restores 4 panes without exceeding 6 live sockets!
       const ws04IdBeforePark = liveIds(afterSaveSnap).get("ws04");
-      const countTreeLeaves = (node) => (node.kind === "leaf" ? 1 : node.children.reduce((acc, c) => acc + countTreeLeaves(c), 0));
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
       await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
@@ -1353,7 +1351,10 @@ async function main() {
         `depth-exceeding top/bottom zones must be excluded from legalZones (got ${JSON.stringify(observedDrag)})`);
       assert.equal(observedDrag.activeZone, "center",
         `hovering over depth-exceeding top edge must fall back to legal center swap instead of illegal top split (got ${JSON.stringify(observedDrag)})`);
-      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), true, "Escape-cancelled drag must leave layout clean");
+      const writesBeforeCancelDrag = (await snap()).counters.workspaceWrites;
+      assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0);
+      await page.waitForTimeout(300);
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeCancelDrag, "Escape-cancelled drag must issue zero PUTs");
       assert.equal(await page.evaluate(() => [...document.querySelectorAll(".ws-root [style]")].filter((el) => !el.closest(".persea-unified-terminal")).length), 0,
         "workspace docking chrome must leave zero inline [style] attributes");
 
@@ -3533,7 +3534,7 @@ async function main() {
         hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
         ws01W: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.getBoundingClientRect().width ?? 0,
         ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')).fontSize,
-        dirtySaveVisible: !document.querySelector(".ws-workspace-save-layout")?.hidden,
+        saveStateVisible: !document.querySelector(".ws-workspace-save-state")?.hidden,
       }));
 
       // Open Quick Shell via header button -> spawns ephemeral tmux session inheriting ws01 source_binding + path.
@@ -3546,7 +3547,7 @@ async function main() {
         hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
         ws01W: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.getBoundingClientRect().width ?? 0,
         ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')).fontSize,
-        dirtySaveVisible: !document.querySelector(".ws-workspace-save-layout")?.hidden,
+        saveStateVisible: !document.querySelector(".ws-workspace-save-state")?.hidden,
         mountedInCell: document.querySelectorAll(".ws-cell .persea-quick-shell").length,
         tabLabelText: document.querySelector(".persea-quick-shell__tab-label")?.textContent || "",
         dock: document.querySelector(".persea-quick-shell")?.dataset.dock,
@@ -3554,7 +3555,7 @@ async function main() {
       assert.equal(afterOpen.hostH, beforeOpen.hostH, "Quick Shell overlay must not shrink workspace layout host");
       assert.equal(afterOpen.ws01W, beforeOpen.ws01W, "Quick Shell overlay must not resize workspace pane width");
       assert.equal(afterOpen.ws01Font, beforeOpen.ws01Font, "Quick Shell overlay must not refit sibling pane font");
-      assert.equal(afterOpen.dirtySaveVisible, false, "Quick Shell must never dirty saved workspace layout");
+      assert.equal(afterOpen.saveStateVisible, false, "Quick Shell must never dirty saved workspace layout");
       assert.equal(afterOpen.mountedInCell, 0, "Quick Shell drawer must mount top-layer on body, never inside .ws-cell");
       assert.equal(afterOpen.dock, "bottom", "Quick Shell should default to bottom dock");
       assert.ok(afterOpen.tabLabelText.includes("active-repo"), `Quick Shell tab should display inherited active-pane directory (got ${afterOpen.tabLabelText})`);
@@ -5129,24 +5130,20 @@ async function main() {
       assert.equal(afterStaleListSave.workspaceWriteLog[0].status, 200);
       await page.locator(".ws-editor__done").click();
 
-      // (f) Outside-Edit unsaved live layout -> opening Edit shows banner; Done with no edits sends ZERO PUT;
-      //     reopening Edit and clicking "Save now" saves it!
+      // (f) Outside-Edit split automatically persists to the server and survives reload;
+      //     opening Edit and clicking Done with no edits sends ZERO extra PUTs!
+      await control({ clearWorkspaceWriteLog: true });
       await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
-      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws05"]').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split below with ws05"]').click();
       await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 4);
+      await waitFixture("Outside-Edit split auto-saved 4-pane layout", (d) =>
+        countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 4);
       await control({ clearWorkspaceWriteLog: true });
       await page.locator(".ws-workspace-edit").click();
-      await page.locator(".ws-editor__unsaved-banner:not([hidden])").waitFor({ state: "visible" });
       await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
       await page.waitForTimeout(300);
-      assert.equal((await snap()).workspaceWriteLog.length, 0, "Done with no edits must send zero PUT even when unsaved live layout banner was shown");
-      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), false, "header Save layout must remain visible after untouched Done");
-      await page.locator(".ws-workspace-edit").click();
-      await page.locator(".ws-editor__unsaved-save").click();
-      await waitFixture("Save now banner button persisted 4-pane live layout", (d) =>
-        countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 4);
-      await page.locator(".ws-editor__done").click();
+      assert.equal((await snap()).workspaceWriteLog.length, 0, "Done with no edits must send zero PUT");
 
       // (h) Post-ship P1 #1 + P2 #3 regressions:
       //     1. Opening the workspace switcher (passive api.list refresh) must NEVER advance
@@ -5186,8 +5183,8 @@ async function main() {
       await page.locator(".ws-editor__done").click();
 
       // (i) Post-ship P1 #2 regression:
-      //     Outside-Edit Save layout while an Edit rename is still in flight must build from
-      //     queue.desiredSnapshot so the pending Edit rename is preserved, not silently reverted!
+      //     Outside-Edit swap while an Edit rename is still in flight must build from
+      //     queue.desiredSnapshot and auto-save both without reverting the rename!
       await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
       await page.locator(".ws-workspace-edit").click();
       const pendingRenameInput = page.locator('input[name="workspace_name"]');
@@ -5196,7 +5193,7 @@ async function main() {
       await waitFixture("Edit rename PUT held in flight", (d) => d.heldWorkspaceWrites === 1);
       await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
-      // While the rename PUT is STILL held in flight, swap ws01 & ws02 outside Edit (Alt+Shift+F6 -> S) and click Save layout!
+      // While the rename PUT is STILL held in flight, swap ws01 & ws02 outside Edit (Alt+Shift+F6 -> S)!
       const orderBeforeSwap = await page.evaluate(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession));
       await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
       await page.keyboard.press("Alt+Shift+F6");
@@ -5206,22 +5203,93 @@ async function main() {
         orderBeforeSwap[0],
       );
       const expectedFirstAfterSwap = await page.evaluate(() => document.querySelector(".ws-cell")?.dataset.wsSession);
-      await page.locator(".ws-workspace-save-layout").click();
       await control({ releaseWorkspaceWrite: true });
-      const afterPendingSaveLayout = await waitFixture("Save layout preserved in-flight Edit rename + swapped layout", (d) => {
+      const afterPendingSaveLayout = await waitFixture("Outside-Edit autosave preserved in-flight Edit rename + swapped layout", (d) => {
         const w = d.workspaces.find((x) => x.workspace_id === alphaId);
         return w?.name === "Alpha Pending" && leafNames(w.tree)[0] === expectedFirstAfterSwap;
       });
       assert.ok(afterPendingSaveLayout.workspaceWriteLog.every((e) => e.status === 200),
-        `Save layout during in-flight Edit rename must finish with zero 409s (got ${JSON.stringify(afterPendingSaveLayout.workspaceWriteLog)})`);
-      // Restore name "Alpha" before touch context check (g)
+        `Autosave during in-flight Edit rename must finish with zero 409s (got ${JSON.stringify(afterPendingSaveLayout.workspaceWriteLog)})`);
+
+      // (j) Pending PUT A + newer edit B + immediate reload -> sessionStorage recovery
+      //     reconciles cleanly against the server and saves B!
+      await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
       await page.locator(".ws-workspace-edit").click();
       await page.locator('input[name="workspace_name"]').fill("Alpha");
+      await page.locator('input[name="workspace_name"]').press("Enter");
+      await waitFixture("PUT A (rename back to Alpha) held in flight", (d) => d.heldWorkspaceWrites === 1);
       await page.locator(".ws-editor__done").click();
-      await waitFixture("Alpha restored to original name", (d) => {
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      // Queue newer structural edit B (split right with ws06) while PUT A is held, then reload immediately!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws06"]').click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 5);
+      // Release PUT A once the reloaded document starts its boot GET /api/workspaces:
+      // by then, pagehide has deterministically written sessionStorage while PUT A
+      // was still held, and releasing PUT A before fulfilling GET /api/workspaces
+      // guarantees the server holds A when reload recovery reconciles and saves B!
+      await page.route((url) => url.pathname === "/api/workspaces", async (route) => {
+        if (route.request().method() === "GET") {
+          await control({ releaseWorkspaceWrite: true });
+          await waitFixture("PUT A committed before reload list", (d) => d.heldWorkspaceWrites === 0 && d.workspaces.find((x) => x.workspace_id === alphaId)?.name === "Alpha");
+        }
+        await route.continue();
+      }, { times: 1 });
+      await page.reload();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 5);
+      await waitFixture("Unload recovery persisted edit B (5 panes) after reload", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w?.name === "Alpha" && countLeaves(w.tree) === 5 && leafNames(w.tree).includes("ws06");
+      });
+      // Remove ws06 so downstream check (k) starts on clean 4-pane Alpha.
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws06"] input').uncheck();
+      await page.locator(".ws-editor__done").click();
+      await waitFixture("Alpha restored to 4 panes", (d) => {
         const w = d.workspaces.find((x) => x.workspace_id === alphaId);
         return w?.name === "Alpha" && countLeaves(w.tree) === 4;
       });
+
+      // (k) Save switch re-keys synchronously: splitting while the Save switch PUT is held
+      //     must NEVER discard the new split when the switch ack lands!
+      await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-session-switcher__row[aria-label="Switch to ws06"]').click();
+      await page.locator(".ws-workspace-save-switch:not([hidden])").waitFor({ state: "visible" });
+      await page.locator(".ws-workspace-save-switch").click();
+      await waitFixture("Save switch PUT held in flight", (d) => d.heldWorkspaceWrites === 1);
+      // Pane re-keyed synchronously to ws06 -> immediately split right with ws02 while switch PUT is held!
+      await page.locator('.ws-cell[data-ws-session="ws06"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws06"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws02"]').click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 5);
+      await control({ releaseWorkspaceWrite: true });
+      await waitFixture("Save switch + concurrent split both persisted (5 panes)", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w && countLeaves(w.tree) === 5 && leafNames(w.tree).includes("ws06") && leafNames(w.tree).includes("ws02");
+      });
+      assert.equal(await page.locator(".ws-cell").count(), 5, "delayed switch ack must never erase newer concurrent split");
+      // Undo once to restore 4 panes cleanly; then adopt a remote edit via workspace tab round-trip
+      // and verify Undo is cleared so Undo can never overwrite another device's pane!
+      await page.locator(".ws-workspace-undo-layout").click();
+      await waitFixture("Undo after concurrent split restored 4 panes", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w && countLeaves(w.tree) === 4;
+      });
+      assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo still has pre-switch step before remote adoption");
+      const alphaBeforeRemoteAdopt = (await snap()).workspaces.find((w) => w.workspace_id === alphaId);
+      const remoteAdoptTree = {
+        kind: "split", direction: "row", weights: [25, 25, 25, 25],
+        children: [leaf("ws01"), leaf("ws02"), leaf("ws04"), leaf("ws05")],
+      };
+      await control({ workspace: { name: "Alpha", tree: remoteAdoptTree } });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta");
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Alpha"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 4);
+      assert.ok((await snap()).workspaces.find((w) => w.workspace_id === alphaId).revision > alphaBeforeRemoteAdopt.revision);
+      assert.equal(await page.locator(".ws-workspace-undo-layout").isHidden(), true,
+        "Adopting a remote layout must clear Undo so Undo cannot overwrite another device's panes");
 
       assert.deepEqual(autoErrors, [], `Auto-Save Workspace Edit errors: ${JSON.stringify(autoErrors)}`);
       await ctx.close();

@@ -100,14 +100,21 @@ trusted **Open workspace** click.
   a workspace pane's Session Switcher, each eligible session also offers
   **Split right** (`◫`) and **Split below** (`⬓`) buttons (shown per legal
   direction) to split directly without opening the editor.
-- **One live working tree with Undo, Revert & bounded tombstones:** live
-  docking, switcher splits, and **Edit workspace** operate on one live working
-  tree. Unsaved structural changes reveal **Save layout**, **Undo**, and
-  **Revert** in the header without losing sockets on surviving panes. Removed
-  panes are parked in bounded hidden tombstones (strictly enforcing
-  `visible + connecting + parked <= 6`) so accidental removal followed by
-  **Undo** or **Cancel** resurrects the exact live socket with zero reconnect;
-  saving, reverting, switching workspaces, or hitting the 6-pane budget retires
+- **One live working tree with automatic persistence, Undo & bounded tombstones:**
+  live docking, keyboard swaps, switcher splits, Dashboard **+ Add pane**, and
+  **Edit workspace** operate on one live working tree and automatically save
+  structural edits on saved workspaces (250 ms coalesced single-flight PUTs
+  with `keepalive: true` and the standard 10 s request deadline, preserving
+  server divider proportions on surviving splits so device-local divider sizes
+  never leak). **Undo** stays available in the header after a save acknowledges
+  and saves the restored layout back automatically; adopting a remote layout
+  clears Undo history so Undo can never overwrite another device's edits.
+  Tab-scoped `sessionStorage` unload recovery protects edits still queued behind
+  an in-flight save across immediate reloads using the existing 409 conflict
+  rules. Removed panes are parked in bounded hidden tombstones (strictly
+  enforcing `visible + connecting + parked <= 6`) so accidental removal
+  followed by **Undo** resurrects the exact live socket with zero reconnect;
+  switching workspaces, closing Edit, or hitting the 6-pane budget retires
   tombstones cleanly.
 - **In-pane Reader Split (same-session dual-view):** toggle **Reader split**
   from **Quick actions** or press `Alt+Shift+F6` then `R` to open a read-only,
@@ -255,11 +262,11 @@ trusted **Open workspace** click.
     cannot be chosen: a new revision would discard those edits. Neither can this
     workspace while a save conflict is open. A choice that disappears from the
     list stays selected as **no longer available**, and Keep asks for another.
-  - A saved workspace without unsaved layout changes is saved with the new pane.
-    The split is made in the saved layout, so divider sizes of this device stay on
-    this device. With unsaved changes the pane is only added to the open layout.
-    An open **Edit workspace** changes none of this. A maximized pane goes back to
-    the grid, so the new pane is in sight.
+  - A saved workspace is saved immediately with the new pane, building on top of
+    any pending autosave. The split is made in the saved layout, so divider
+    sizes of this device stay on this device. An open **Edit workspace** changes
+    none of this. A maximized pane goes back to the grid, so the new pane is in
+    sight.
   - The terminal of a standalone split is the one that was there when Keep was
     pressed. After a switch to another session nothing is split.
   - **Optional: session alias & agent** (or **Optional: tmux session alias**
@@ -391,19 +398,21 @@ it, and as a docked drawer on coarse touch devices):
   panes with `←` / `→` buttons, edit pane labels live with instant validation,
   open **Split or replace…** on a pane card for targeted splits or replacements, expand
   **Description & tags** to update workspace metadata inline, drag or nudge
-  dividers, and apply starter presets. Press `Enter` in an editor text input to
-  save or `Escape` to cancel. Editor tiles show live session labels (current
-  aliases and tmux names) from the latest inventory.
+  dividers, and apply starter presets. Changes save automatically (valid edits
+  survive **Done**, `Escape`, and implicit closure; **Revert** inside Edit
+  restores the state from when Edit opened). Editor tiles show live session
+  labels (current aliases and tmux names) from the latest inventory.
 - **Switched-pane reconciliation:** switching a pane's session through its
   in-pane identity menu updates only that live pane without mutating the saved
-  workspace. On a saved workspace, a **Save switch** button in the header lets
-  you persist the switched pane back to the saved workspace in one click; inside
-  **Edit workspace**, each switched pane also exposes a **Use current** button.
-  Reconciliation tracks exact `(paneKey, switchedSession)` pairs so consecutive
-  switches or multi-pane edits never overwrite the wrong leaf.
-- **Save guard:** while a save request is in flight, **Cancel** is disabled so
-  an in-flight save cannot race a local discard. If the server reports a
-  revision conflict (`409`), the draft stays intact for review.
+  workspace. On a saved workspace, a **Save switch** button in the header
+  re-keys the pane synchronously in place (one Undo step) and saves immediately;
+  inside **Edit workspace**, each switched pane also exposes a **Use current**
+  button that re-checks the pane's current live session at click time.
+- **Save guard:** single-flight coalescing ensures at most one PUT is in flight
+  per workspace, monotonic `If-Match` revisions never advance passively while a
+  queue is busy, returning to a foreground tab refreshes remote changes when
+  idle, and any genuine `409` conflict pauses with **Keep mine** / **Use
+  theirs** review.
 
 ## Phone posture
 

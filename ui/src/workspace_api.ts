@@ -20,11 +20,6 @@ export type WorkspaceMetadataInput = Readonly<{
   tags?: readonly string[];
 }>;
 
-export type WorkspaceUpdateOptions = Readonly<{
-  signal?: AbortSignal;
-  keepalive?: boolean;
-}>;
-
 export type WorkspaceList = Readonly<{ version: 1; items: readonly WorkspaceRecord[] }>;
 export type WorkspaceAPIErrorCode = "unavailable" | "not_found" | "conflict" | "rate_limited" | "capacity" | "invalid";
 
@@ -232,16 +227,12 @@ export class WorkspaceAPI {
     name: string,
     tree: WorkspaceNode,
     signalOrMeta?: AbortSignal | WorkspaceMetadataInput,
-    signalOrOptions?: AbortSignal | WorkspaceUpdateOptions,
+    signal?: AbortSignal,
   ): Promise<WorkspaceRecord> {
     const isSignal = signalOrMeta !== undefined && typeof (signalOrMeta as AbortSignal).aborted === "boolean";
     const meta = isSignal ? undefined : (signalOrMeta as WorkspaceMetadataInput | undefined);
-    const secondIsSignal = signalOrOptions !== undefined && typeof (signalOrOptions as AbortSignal).aborted === "boolean";
-    const sig = isSignal
-      ? (signalOrMeta as AbortSignal)
-      : (secondIsSignal ? (signalOrOptions as AbortSignal) : (signalOrOptions as WorkspaceUpdateOptions | undefined)?.signal);
-    const keepalive = !secondIsSignal && (signalOrOptions as WorkspaceUpdateOptions | undefined)?.keepalive === true;
-    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, meta, sig, keepalive);
+    const sig = isSignal ? (signalOrMeta as AbortSignal) : signal;
+    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, meta, sig);
   }
 
   async delete(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, signal?: AbortSignal): Promise<void> {
@@ -261,23 +252,24 @@ export class WorkspaceAPI {
     revision: number | undefined,
     meta?: WorkspaceMetadataInput,
     signal?: AbortSignal,
-    keepalive = false,
   ): Promise<WorkspaceRecord> {
     const body = mutationBody(name, tree, meta);
     const tokenOrPromise = csrfTokenOrRefresh(signal, this.fetcher);
     const token = typeof tokenOrPromise === "string" ? tokenOrPromise : await tokenOrPromise;
+    // Workspace PUTs are bounded well below the 64 KiB keepalive cap (~18 KiB max),
+    // so always pass keepalive: true through this.fetcher (boundedFetch) — giving
+    // every save both pagehide survivability AND the 10 s deadline on stalled links.
     const fetchInit: RequestInit = {
       method, cache: "no-store", credentials: "same-origin",
-      ...(keepalive ? { keepalive: true } : { signal }),
+      ...(method === "PUT" ? { keepalive: true } : {}),
+      ...(signal ? { signal } : {}),
       headers: {
         "Content-Type": "application/json", "X-Persea-CSRF": token,
         ...(revision === undefined ? {} : { "If-Match": `"${revision}"` }),
       },
       body,
     };
-    const response = keepalive && this.fetcher === boundedFetch
-      ? await globalThis.fetch(url, fetchInit)
-      : await this.fetcher(url, fetchInit);
+    const response = await this.fetcher(url, fetchInit);
     if (!response.ok) throw await failure(response);
     try { return parseRecord(await response.json(), "workspace response"); } catch { throw new WorkspaceAPIError("unavailable", response.status); }
   }
