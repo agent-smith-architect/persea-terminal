@@ -246,6 +246,36 @@ class Harness {
   explicitFit(name: string): void {
     for (const pane of this.panes.values()) if (pane.cell.leaf.session.name === name) pane.explicitFit();
   }
+  verifySlotKeyDecoupling(): Readonly<{ ok: boolean; detail: string }> {
+    if (!this.view) return { ok: false, detail: "no view" };
+    const cell = this.view.allCells()[0];
+    if (!cell) return { ok: false, detail: "no cell" };
+    const originalSlotKey = cell.key;
+    const originalLeaf = cell.leaf;
+    if (cell.element.dataset.wsSlot !== originalSlotKey) {
+      return { ok: false, detail: `expected data-ws-slot=${originalSlotKey}, got ${cell.element.dataset.wsSlot}` };
+    }
+    const altSession = Object.freeze({ ...originalLeaf.session, name: "stacked-alt" });
+    cell.setActiveSession(altSession);
+    if (cell.key !== originalSlotKey || cell.element.dataset.wsSlot !== originalSlotKey) {
+      return { ok: false, detail: "setActiveSession mutated anchor slot key" };
+    }
+    if (cell.activeSession.name !== "stacked-alt" || cell.element.dataset.wsSession !== "stacked-alt") {
+      return { ok: false, detail: `setActiveSession did not update active session: ${cell.activeSession.name}/${cell.element.dataset.wsSession}` };
+    }
+    // Updating anchor leaf metadata while a different active session is shown must preserve activeSession.
+    cell.setLeaf(Object.freeze({ ...originalLeaf, aliasHint: "Anchor Alias" }));
+    if (cell.activeSession.name !== "stacked-alt" || cell.element.dataset.wsSession !== "stacked-alt") {
+      return { ok: false, detail: "setLeaf overwrote non-anchor activeSession" };
+    }
+    // Restoring activeSession back to anchor restores normal leaf tracking cleanly.
+    cell.setActiveSession(originalLeaf.session);
+    cell.setLeaf(originalLeaf);
+    if (cell.activeSession.name !== originalLeaf.session.name || cell.element.dataset.wsSession !== originalLeaf.session.name) {
+      return { ok: false, detail: "failed to restore anchor activeSession" };
+    }
+    return { ok: true, detail: originalSlotKey };
+  }
   resetSentinel(): void { sentinel.resizeRequests = 0; sentinel.portCalls = []; }
 
   audit(): unknown {

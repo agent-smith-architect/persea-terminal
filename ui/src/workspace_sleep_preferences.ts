@@ -1,7 +1,8 @@
 // Device-local workspace sleeping-pane preferences.
 //
 // Sleep intent is strictly a browser-local resource preference scoped to
-// (workspaceScope, leafKey), never written to the server workspace record:
+// (workspaceScope, slotKey), anchored on the saved leaf key and never written
+// to the server workspace record:
 // - Saved workspaces persist in localStorage keyed by workspaceId.
 // - Scratch workspaces persist in sessionStorage keyed by scratchId, and
 //   migrate cleanly into localStorage on Save As.
@@ -10,6 +11,9 @@
 
 export const WORKSPACE_SLEEP_STORAGE_KEY = "persea-workspace-sleeping-panes-v1";
 export const SCRATCH_SLEEP_STORAGE_KEY = "persea-workspace-sleeping-scratch-v1";
+
+/** Durable slot anchor key (`sessionKey(anchorLeaf.session)`) stored per workspace. */
+export type WorkspaceSlotKey = string;
 
 export type SleepScope =
   | Readonly<{ kind: "saved"; id: string }>

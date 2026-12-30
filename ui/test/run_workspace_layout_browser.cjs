@@ -342,6 +342,11 @@ async function main() {
     assert(a.sentinel.resizeObserverFires > 0, "the dummy panes' ResizeObservers never fired during the storm");
     assert(JSON.stringify(a.weights) !== initialWeights, "the storm never changed the initial weights");
 
+    // Slot-key decoupling: activeSession may change independently of anchor SlotKey without breaking CSP or mutating slot identity.
+    const slotDecouple = await page.evaluate("window.__wsHarness.verifySlotKeyDecoupling()");
+    assert(slotDecouple && slotDecouple.ok === true, `slot-key decoupling check failed: ${JSON.stringify(slotDecouple)}`);
+    check("slot key decoupling", await audit());
+
     // Positive control: exactly one explicit fit reaches the sentinel.
     await page.evaluate("window.__wsHarness.explicitFit('qt20')");
     a = await audit();

@@ -6248,6 +6248,11 @@ async function main() {
       // Desktop /?resume=1 must redirect to AlphaStart workspace.
       await page.goto(`${fixture.origin}/?resume=1`, { waitUntil: "load" });
       await page.waitForFunction(() => window.location.pathname === "/workspace" && window.location.hash.includes("AlphaStart"), undefined, { timeout: 8000 });
+      await page.waitForFunction(
+        () => Boolean(document.querySelector(".ws-cell")) || Array.from(document.querySelectorAll("button")).some((b) => /Open workspace/i.test(b.textContent || "")),
+        undefined,
+        { timeout: 8000 },
+      );
       const openWsBtn = page.locator("button", { hasText: /Open workspace/i });
       if (await openWsBtn.isVisible().catch(() => false)) {
         await openWsBtn.click();
