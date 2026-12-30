@@ -7611,6 +7611,7 @@ async function main() {
       const slotSel = (name) => `.ws-cell[data-ws-slot='${sk(name)}']`;
       const tabSel = (slotName, tabName) => `${slotSel(slotName)} .ws-cell__tab-item[data-ws-tab-key='${sk(tabName)}']`;
 
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=OpusReg`);
       await page.evaluate(({ otherId, ws01Key }) => {
         localStorage.removeItem("persea-ws-stacks-v1");
         sessionStorage.removeItem("persea-ws-stacks-scratch-v1");
@@ -7619,8 +7620,6 @@ async function main() {
           [otherId]: [ws01Key],
         }));
       }, { otherId: otherRegId, ws01Key: sk("ws01") });
-
-      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=OpusReg`);
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
 
@@ -7815,8 +7814,8 @@ async function main() {
           tree: leaf("ws01"),
         },
       });
-      await page.evaluate(() => localStorage.removeItem("persea-ws-stacks-v1"));
       await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Grid2x2`);
+      await page.evaluate(() => localStorage.removeItem("persea-ws-stacks-v1"));
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4);
       await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
@@ -7930,13 +7929,13 @@ async function main() {
         previewRows: ["WS03_SLEEP_ROW"],
         previewAnsiRows: ["WS03_SLEEP_ROW"],
       });
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AstraReg`);
       await page.evaluate(() => {
         localStorage.removeItem("persea-ws-stacks-v1");
         localStorage.removeItem("persea-workspace-sleeping-panes-v1");
         sessionStorage.removeItem("persea-ws-stacks-scratch-v1");
       });
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AstraReg`);
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
 
