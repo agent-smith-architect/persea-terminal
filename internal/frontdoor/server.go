@@ -672,6 +672,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/attachment-handles", s.attachmentHandle)
 	mux.HandleFunc("POST /api/control-takeovers", s.controlTakeover)
 	mux.HandleFunc("POST /api/sessions", s.createSession)
+	mux.HandleFunc("POST /api/sessions/rename", s.renameSession)
 	mux.HandleFunc("GET /api/ephemeral-shells", s.listEphemeralShells)
 	mux.HandleFunc("POST /api/ephemeral-shells", s.createEphemeralShell)
 	mux.HandleFunc("DELETE /api/ephemeral-shells", s.scrapEphemeralShell)

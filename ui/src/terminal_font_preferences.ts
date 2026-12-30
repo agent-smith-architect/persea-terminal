@@ -162,6 +162,21 @@ export function ephemeralFontContext(name?: string): string {
 }
 
 /**
+ * Stable per-session key across host reboots and tmux server restarts for
+ * ordinary (non-ephemeral) sessions: keyed by logical `{realm, server, name}`
+ * rather than a volatile incarnation tuple (`boot_id`, `server_pid`, `$id`).
+ */
+export function stableSessionPreferenceKey(
+  realm: string | null | undefined,
+  server: string | null | undefined,
+  name: string | null | undefined,
+): string | undefined {
+  if (!realm || !server || !name) return undefined;
+  const key = JSON.stringify([realm, server, name]);
+  return validScope(key) ? key : undefined;
+}
+
+/**
  * Builds the device-local per-view override storage key for a terminal session.
  * Standalone terminals use the bare session scope (rejecting any crafted bare
  * scope carrying the internal `@ctx:` prefix); workspace panes namespace the
@@ -217,8 +232,17 @@ type ScopedOverrideStore<TValue, TWire> = Readonly<{
   migrateScope: (
     fromScope: string | null | undefined,
     toScope: string | null | undefined,
-    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null; overwrite?: boolean }>,
   ) => boolean;
+  renameSession: (
+    fromSessionKey: string | null | undefined,
+    toSessionKey: string | null | undefined,
+    options?: Readonly<{
+      localStorage?: StorageLike | null;
+      sessionStorage?: StorageLike | null;
+      clearTargetIfSourceMissing?: boolean;
+    }>,
+  ) => number;
   pruneQuickShells: (knownDraftScopes: ReadonlySet<string>, storage?: StorageLike | null) => number;
 }>;
 
@@ -359,16 +383,91 @@ function createScopedOverrideStore<TValue, TWire>(
   const migrateScope = (
     fromScope: string | null | undefined,
     toScope: string | null | undefined,
-    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null; overwrite?: boolean }>,
   ): boolean => {
     if (!validScope(fromScope) || !validScope(toScope) || fromScope === toScope) return false;
     const existing = read(fromScope, options?.sourceStorage);
-    if (!existing) return false;
-    if (read(toScope, options?.targetStorage) === null) {
+    if (!existing) {
+      if (options?.overwrite && read(toScope, options?.targetStorage) !== null) {
+        save(toScope, null, options?.targetStorage);
+        return true;
+      }
+      return false;
+    }
+    if (options?.overwrite || read(toScope, options?.targetStorage) === null) {
       if (!save(toScope, existing, options?.targetStorage)) return false;
     }
     save(fromScope, null, options?.sourceStorage);
     return true;
+  };
+
+  const renameSession = (
+    fromSessionKey: string | null | undefined,
+    toSessionKey: string | null | undefined,
+    options?: Readonly<{
+      localStorage?: StorageLike | null;
+      sessionStorage?: StorageLike | null;
+      clearTargetIfSourceMissing?: boolean;
+    }>,
+  ): number => {
+    if (!validScope(fromSessionKey) || !validScope(toSessionKey) || fromSessionKey === toSessionKey) return 0;
+    const clearMissing = options?.clearTargetIfSourceMissing !== false;
+    let moved = 0;
+    const extractSessionKey = (scope: string, contextual: boolean): Readonly<{ prefix: string; sessionKey: string }> | undefined => {
+      if (!contextual) return Object.freeze({ prefix: "", sessionKey: scope });
+      if (!scope.startsWith(CONTEXT_SCOPE_PREFIX)) return undefined;
+      const sepIndex = scope.indexOf(CONTEXT_SCOPE_SEPARATOR, CONTEXT_SCOPE_PREFIX.length);
+      if (sepIndex <= CONTEXT_SCOPE_PREFIX.length) return undefined;
+      return Object.freeze({
+        prefix: scope.slice(0, sepIndex + CONTEXT_SCOPE_SEPARATOR.length),
+        sessionKey: scope.slice(sepIndex + CONTEXT_SCOPE_SEPARATOR.length),
+      });
+    };
+    const renameInBucket = (bucket: StorageBucket, storage?: StorageLike | null, contextual = true): void => {
+      const store = resolveStorage(bucket.kind, storage);
+      if (!store) return;
+      const entries = readBucketEntries(bucket, store);
+      if (entries.length === 0) return;
+      // Track which prefixes actually have a source entry so passive cross-tab
+      // observations (clearMissing=false) never delete settings already migrated by Tab 1.
+      const sourcePrefixes = new Set<string>();
+      for (const [scope] of entries) {
+        const parts = extractSessionKey(scope, contextual);
+        if (parts && parts.sessionKey === fromSessionKey) sourcePrefixes.add(parts.prefix);
+      }
+      let changed = false;
+      const next: StoredEntry[] = [];
+      for (const [scope, value] of entries) {
+        const parts = extractSessionKey(scope, contextual);
+        if (!parts) {
+          next.push([scope, value]);
+          continue;
+        }
+        if (parts.sessionKey === toSessionKey) {
+          if (clearMissing || sourcePrefixes.has(parts.prefix)) {
+            changed = true;
+            continue;
+          }
+          next.push([scope, value]);
+          continue;
+        }
+        if (parts.sessionKey === fromSessionKey) {
+          const candidate = `${parts.prefix}${toSessionKey}`;
+          if (validScope(candidate)) {
+            changed = true;
+            next.push([candidate, value]);
+            moved += 1;
+            continue;
+          }
+        }
+        next.push([scope, value]);
+      }
+      if (changed) writeBucketEntries(bucket, next, store);
+    };
+    renameInBucket(buckets.standalone, options?.localStorage, false);
+    renameInBucket(buckets.workspace, options?.localStorage, true);
+    renameInBucket(buckets.scratch, options?.sessionStorage, true);
+    return moved;
   };
 
   const pruneQuickShells = (knownDraftScopes: ReadonlySet<string>, storage?: StorageLike | null): number => {
@@ -386,7 +485,7 @@ function createScopedOverrideStore<TValue, TWire>(
     return writeBucketEntries(buckets.quickShell, remaining, store) ? removed : 0;
   };
 
-  return Object.freeze({ read, save, migrateContext, clearContext, pruneWorkspaces, migrateScope, pruneQuickShells });
+  return Object.freeze({ read, save, migrateContext, clearContext, pruneWorkspaces, migrateScope, renameSession, pruneQuickShells });
 }
 
 const fontStore = createScopedOverrideStore<TerminalFontOverride, StoredFontValue>(
@@ -434,11 +533,34 @@ export function readTerminalFontOverride(
   return fontStore.read(scope, storage);
 }
 
+/**
+ * Reads the stable font override for `primaryScope`, seamlessly migrating a
+ * legacy incarnation-bound override from `legacyScope` (and its paired
+ * Composer height override) when upgrading or on first access after deploy.
+ */
+export function readTerminalFontOverrideWithFallback(
+  primaryScope: string | null | undefined,
+  legacyScope: string | null | undefined,
+  storage?: StorageLike | null,
+): TerminalFontOverride | null {
+  const direct = fontStore.read(primaryScope, storage);
+  if (direct !== null) return direct;
+  if (!primaryScope || !legacyScope || primaryScope === legacyScope) return null;
+  const legacy = fontStore.read(legacyScope, storage);
+  if (legacy === null) return null;
+  migrateTerminalFontOverride(legacyScope, primaryScope, { sourceStorage: storage, targetStorage: storage });
+  return legacy;
+}
+
 export function saveTerminalFontOverride(
   scope: string | null | undefined,
   override: TerminalFontOverride | null,
   storage?: StorageLike | null,
+  legacyScope?: string | null,
 ): boolean {
+  if (legacyScope && legacyScope !== scope) {
+    fontStore.save(legacyScope, null, storage);
+  }
   return fontStore.save(scope, override, storage);
 }
 
@@ -449,12 +571,52 @@ export function readComposerHeightOverride(
   return composerHeightStore.read(scope, storage);
 }
 
+export function readComposerHeightOverrideWithFallback(
+  primaryScope: string | null | undefined,
+  legacyScope: string | null | undefined,
+  storage?: StorageLike | null,
+): ComposerHeightOverride | null {
+  const direct = composerHeightStore.read(primaryScope, storage);
+  if (direct !== null) return direct;
+  if (!primaryScope || !legacyScope || primaryScope === legacyScope) return null;
+  const legacy = composerHeightStore.read(legacyScope, storage);
+  if (legacy === null) return null;
+  composerHeightStore.migrateScope(legacyScope, primaryScope, { sourceStorage: storage, targetStorage: storage });
+  return legacy;
+}
+
 export function saveComposerHeightOverride(
   scope: string | null | undefined,
   override: ComposerHeightOverride | null,
   storage?: StorageLike | null,
+  legacyScope?: string | null,
 ): boolean {
+  if (legacyScope && legacyScope !== scope) {
+    composerHeightStore.save(legacyScope, null, storage);
+  }
   return composerHeightStore.save(scope, override, storage);
+}
+
+/**
+ * Moves per-pane font and Composer height overrides across standalone, saved
+ * workspaces, and scratch workspaces when a tmux session is renamed in place.
+ */
+export function migrateRenamedSessionFontOverrides(
+  realm: string | null | undefined,
+  server: string | null | undefined,
+  oldName: string | null | undefined,
+  newName: string | null | undefined,
+  options?: Readonly<{
+    localStorage?: StorageLike | null;
+    sessionStorage?: StorageLike | null;
+    clearTargetIfSourceMissing?: boolean;
+  }>,
+): number {
+  const fromKey = stableSessionPreferenceKey(realm, server, oldName);
+  const toKey = stableSessionPreferenceKey(realm, server, newName);
+  if (!fromKey || !toKey || fromKey === toKey) return 0;
+  composerHeightStore.renameSession(fromKey, toKey, options);
+  return fontStore.renameSession(fromKey, toKey, options);
 }
 
 export function migrateComposerHeightContext(
@@ -554,6 +716,7 @@ export function migrateTerminalFontOverride(
   options?: Readonly<{
     sourceStorage?: StorageLike | null;
     targetStorage?: StorageLike | null;
+    overwrite?: boolean;
   }>,
 ): boolean {
   composerHeightStore.migrateScope(fromScope, toScope, options);

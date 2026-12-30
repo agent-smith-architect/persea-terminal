@@ -14,6 +14,7 @@ import type { WidthRefitAttempt } from "./unified_terminal_geometry_types";
 import type { FileLinkTarget, FileOpenAnchor } from "./terminal_links";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import type { TerminalIdentityAgentOpenTarget } from "./terminal_identity_agents";
+import type { SessionRenameSuccess } from "./session_rename_client";
 
 // The slice of VisualViewport the page consumes. Injected so a harness can
 // drive keyboard open/close; production passes nothing and the page reads
@@ -67,10 +68,20 @@ export type UnifiedTerminalPageOptions = Readonly<{
   styleNonce: string;
   historyRows?: ScrollbackRows;
   scrollbackScope?: string;
+  // Stable logical session key (`JSON.stringify([realm, server, name])`) used
+  // for device-local font zoom, Composer height, and scrollback overrides so
+  // ordinary sessions keep their visual preferences across host reboots and
+  // tmux server restarts. Omitted for ephemeral Quick Shells.
+  preferenceScope?: string;
   // Optional device-local font-override namespace (e.g. a workspace or scratch
   // workspace ID) so workspace panes persist their per-terminal zoom separately
   // from standalone views and other workspaces showing the same tmux session.
   fontScopeContext?: string;
+  // Whether the session info drawer exposes the in-place tmux session rename
+  // form. Defaults to true when aliasSession/sessionSwitch is present; false
+  // for ephemeral Quick Shells (which use Keep to name themselves).
+  canRenameSession?: boolean;
+  onSessionRenamed?(result: SessionRenameSuccess): void;
   onScrollbackChanged?(rows: ScrollbackRows): void;
   reloadRecordedHistory?(): boolean;
   // Display-only session name from the URL fragment, shown in the reconnecting

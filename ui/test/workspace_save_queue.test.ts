@@ -630,6 +630,84 @@ async function run(): Promise<void> {
     equal(idleFired, 1, "onIdle fired once detached queue settled");
   }
 
+  // 18. rewriteTrees updates desired, ackedBody, and unconfirmedSentBodies so a
+  //     retrying PUT after a tmux rename never writes the old session name back.
+  {
+    const clock = new FakeClock();
+    const sentTrees: WorkspaceNode[] = [];
+    let calls = 0;
+    const renamed = leaf({ realm: "local", server: "default", name: "ws02-renamed" });
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Ops", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        calls += 1;
+        sentTrees.push(tree);
+        if (calls === 1) throw new WorkspaceAPIError("unavailable", 503);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "503 enters retrying");
+    // Session ws02 renamed -> ws02-renamed on server (rev 1 -> 2).
+    q.rewriteTrees((tree) => (tree === tree2 ? split("row", [s1, renamed]) : tree));
+    q.observeAuthoritative(makeRecord({ revision: 2, name: "Ops", tree: s1 }));
+    q.retryNow();
+    await flushMicrotasks();
+    equal(q.state.kind, "saved", "retry saved cleanly against rev 2");
+    equal(sentTrees.length, 2, "retried once");
+    equal(sentTrees[1], split("row", [s1, renamed]), "retried PUT sent renamed leaf, never old ws02");
+  }
+
+  // 19. rewriteTrees while a PUT with the pre-rename tree is IN FLIGHT advances
+  //     version so the stale ack immediately triggers a corrective follow-up PUT,
+  //     and updateConflictCurrent keeps "Use theirs" current across a rename.
+  {
+    const clock = new FakeClock();
+    const sentTrees: WorkspaceNode[] = [];
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const renamed = leaf({ realm: "local", server: "default", name: "ws02-renamed" });
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Ops", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        calls += 1;
+        sentTrees.push(tree);
+        if (calls === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+        }
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(calls, 1, "first PUT (with old ws02) in flight");
+    // Session renamed while PUT #1 is still in flight!
+    q.rewriteTrees((tree) => (tree === tree2 ? split("row", [s1, renamed]) : tree));
+    releaseFirst();
+    await flushMicrotasks();
+    equal(calls, 2, "stale ack must immediately trigger corrective follow-up PUT");
+    equal(sentTrees[1], split("row", [s1, renamed]), "corrective PUT persisted renamed leaf");
+    equal(q.state.kind, "saved", "settled saved after corrective PUT");
+
+    // Conflicted queue updates conflict.current cleanly on rename.
+    const conflictQ = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Ops", tree: s1 }), {
+      update: async () => {
+        throw new WorkspaceAPIError("conflict", 409, makeRecord({ revision: 2, name: "Ops", tree: tree2 }));
+      },
+    });
+    conflictQ.set(makeSnap("Ops", tree3), 0);
+    await flushMicrotasks();
+    assert(conflictQ.state.kind === "conflict", "entered conflict");
+    conflictQ.updateConflictCurrent(makeRecord({ revision: 3, name: "Ops", tree: split("row", [s1, renamed]) }));
+    assert(conflictQ.state.kind === "conflict" && conflictQ.state.current?.revision === 3, "conflict current updated to rev 3");
+    equal(conflictQ.state.current?.tree, split("row", [s1, renamed]), "Use theirs sees renamed tree");
+  }
+
   console.log("workspace save queue unit tests: PASS");
 }
 

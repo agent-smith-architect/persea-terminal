@@ -109,8 +109,10 @@ The dashboard sets this browser's default in `localStorage` under
 `persea-terminal.scrollback.v1`. Changing Quick actions > Scrollback saves an
 override for this terminal on this device under
 `persea-terminal.scrollback.sessions.v1`; it does not change the device default.
-The override uses the session incarnation key, including realm and server, so a
-renamed session retains its choice while a replacement session starts fresh.
+Ordinary sessions key the override by logical realm, server, and session name so
+the choice survives host reboots and tmux server restarts, and follows in-place
+renames (both via Persea's **Session info** and external `tmux rename-session`).
+Quick shells remain keyed by their ephemeral incarnation.
 The bounded store keeps the latest 128 terminal choices and contains no session
 capability or terminal content. Existing explicitly saved device defaults remain.
 

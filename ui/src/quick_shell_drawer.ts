@@ -1,7 +1,7 @@
 import "./quick_shell_drawer.css";
 import { coordinatorFor } from "./dictation_controller";
 import { boundedFetch } from "./bounded_fetch";
-import { readScrollbackRows } from "./scrollback_preferences";
+import { migrateQuickShellScrollback, readScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import type { OperatorPreferencePort } from "./operator_preferences";
 import { DEFAULT_TERMINAL_FONT, measureTerminalCell } from "./terminal_typography";
@@ -78,6 +78,7 @@ import {
   pruneQuickShellFontOverrides,
   quickShellFontContext,
   saveTerminalFontOverride,
+  stableSessionPreferenceKey,
   terminalFontScope,
 } from "./terminal_font_preferences";
 import type { ReviewComposerStageResult } from "./file_review_notes";
@@ -4842,6 +4843,7 @@ export class QuickShellDrawer {
       ...(shell.canStageImages ? { imageRealm: shell.realm } : {}),
       composerStorageScope: shell.draftScope,
       fontScopeContext: quickShellFontContext(),
+      canRenameSession: false,
       ...(shell.canStageImages ? {
         stageImage: (file, signal) => stageSessionAttachment(shell.realm, file, signal),
         stageImageForRealm: (realm, file, signal) => stageSessionAttachment(realm, file, signal),
@@ -5450,10 +5452,12 @@ export class QuickShellDrawer {
       // workspace that was opened in the meantime.
       const lostPlace = !scopeUnchanged && (destination.kind === "here" || destination.kind === "split");
       const fromFont = terminalFontScope(shell.draftScope, quickShellFontContext());
-      const toFont = terminalFontScope(session.draftScope, lostPlace ? undefined : originFontContext);
+      const promotedKey = stableSessionPreferenceKey(session.realm, session.server, session.name) ?? session.draftScope;
+      const toFont = terminalFontScope(promotedKey, lostPlace ? undefined : originFontContext);
       if (fromFont && toFont) {
-        migrateTerminalFontOverride(fromFont, toFont);
+        migrateTerminalFontOverride(fromFont, toFont, { overwrite: true });
       }
+      migrateQuickShellScrollback(shell.draftScope, session.realm, session.server, session.name);
       this.broadcastSync({ type: "promoted", senderId: this.senderId, draftScope: session.draftScope, name: session.name });
       if (scopeUnchanged) {
         const beside = destination.kind === "here" || destination.kind === "split";

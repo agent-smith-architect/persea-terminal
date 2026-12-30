@@ -2,7 +2,7 @@ import "./attachment_page.css";
 import "./app.css";
 import "./dashboard.css";
 import "./scrollback_control.css";
-import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
+import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRowsWithFallback } from "./scrollback_preferences";
 import { installTapFeedback } from "./tap_feedback";
 
 export type { AttachmentPagePort, FinalizeCause, FinalizeIntent, PortSendResult } from "./attachment_port";
@@ -27,12 +27,13 @@ import { workspaceIdOfScope } from "./ephemeral_agents";
 import { WorkspaceAPI, type WorkspaceRecord } from "./workspace_api";
 import { workspacePosture } from "./workspace_layout";
 import { leaf, leafCount, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
+import { migrateWorkspaceDeviceStateForSessionRename } from "./workspace_sleep_preferences";
 import { stablePostureEnvironment } from "./workspace_posture";
 import { bootWorkspace, generateScratchId, safeSessionStorage, workspaceSaveBlock, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
 import { dispatchAgentPatched, patchAgentSession } from "./agent_registry_client";
 import { saveAlias } from "./alias_client";
 import { finishKeep, sessionNameTaken, type KeepContext } from "./quick_shell_keep";
-import { migrateTerminalFontOverride, scratchFontContext, terminalFontScope, workspaceFontContext } from "./terminal_font_preferences";
+import { migrateTerminalFontOverride, scratchFontContext, stableSessionPreferenceKey, terminalFontScope, workspaceFontContext } from "./terminal_font_preferences";
 import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
@@ -799,7 +800,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         return;
       }
       const session = resolved.session;
-      const nextHistory = readTerminalScrollbackRows(session.draftScope, historyRows);
+      const nextPrefScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
+      const nextHistory = readTerminalScrollbackRowsWithFallback(nextPrefScope, session.draftScope, historyRows);
       const nextURL = unifiedAdoptURL(window.location.href, session, nextHistory, targetMode);
       window.history.replaceState(window.history.state, "", nextURL);
       await mountUnifiedTerminal({
@@ -858,6 +860,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       window.history.replaceState(window.history.state, "", current);
     },
     incarnationKey: draftScopeFragment,
+    ...(decodedScope && params.sourceLabel ? { preferenceScope: stableSessionPreferenceKey(decodedScope.realm, decodedScope.server, params.sourceLabel) } : {}),
     insertEditors,
     snippets,
     ...(initialIdentity ? { initialIdentity } : {}),
@@ -995,8 +998,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     prepareLocation: (session) => {
       const clean = new URL("/terminal", window.location.href);
       clean.searchParams.set("engine", "unified-dev");
+      const prefScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
       clean.hash = new URLSearchParams({
-        mode: "control", history: String(readTerminalScrollbackRows(session.draftScope)), engine: "unified-dev",
+        mode: "control", history: String(readTerminalScrollbackRowsWithFallback(prefScope, session.draftScope)), engine: "unified-dev",
         name: session.name,
         ...(session.aliases[0]?.displayAlias ? { alias: session.aliases[0].displayAlias } : {}),
         draft_scope: session.draftScope,
@@ -1010,6 +1014,31 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       currentAlias = session.aliases[0]?.displayAlias;
       currentPanePath = session.panePath;
       currentPanePathLossy = Boolean(session.panePathLossy);
+    },
+    onSessionRenamed: (result) => {
+      currentName = result.name;
+      if (result.oldName && result.oldName !== result.name) {
+        const oldKey = sessionKey({ realm: result.realm, server: result.server, name: result.oldName });
+        const newKey = sessionKey({ realm: result.realm, server: result.server, name: result.name });
+        migrateWorkspaceDeviceStateForSessionRename(oldKey, newKey, window);
+      }
+      try {
+        const current = new URL(window.location.href);
+        const fragment = new URLSearchParams(current.hash.slice(1));
+        fragment.set("name", result.name);
+        current.hash = fragment.toString();
+        window.history.replaceState(window.history.state, "", current);
+      } catch { /* best-effort URL fragment refresh */ }
+      if (mode === "control" && currentScope) {
+        writeLastSession(window.localStorage, Object.freeze({
+          realm: result.realm,
+          server: result.server,
+          name: result.name,
+          sessionId: result.sessionId,
+          draftScope: currentScope,
+          at: Date.now(),
+        }));
+      }
     },
     onSessionCommitted: (session: DashboardSession) => {
       currentPanePath = session.panePath;
@@ -1144,10 +1173,11 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         sessionId: sessionA.sessionId,
       });
       const scratchId = generateScratchId(window);
+      const prefScopeA = stableSessionPreferenceKey(sessionA.realm, sessionA.server, sessionA.name);
       const passiveTerminalURL = unifiedAdoptURL(
         window.location.href,
         sessionA,
-        readTerminalScrollbackRows(sessionA.draftScope, historyRows),
+        readTerminalScrollbackRowsWithFallback(prefScopeA, sessionA.draftScope, historyRows),
         "control",
       );
       const scratchURL = scratchWorkspaceURL(window.location.href, scratchId);
@@ -1168,9 +1198,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       lock.release();
       handedOff = true;
       if (kept) {
-        const from = terminalFontScope(sessionB.draftScope);
-        const to = terminalFontScope(sessionB.draftScope, scratchFontContext(scratchId));
-        if (from && to) migrateTerminalFontOverride(from, to);
+        const sessionBKey = stableSessionPreferenceKey(sessionB.realm, sessionB.server, sessionB.name) ?? sessionB.draftScope;
+        const from = terminalFontScope(sessionBKey);
+        const to = terminalFontScope(sessionBKey, scratchFontContext(scratchId));
+        if (from && to && !migrateTerminalFontOverride(from, to)) {
+          const legacyFrom = terminalFontScope(sessionB.draftScope);
+          if (legacyFrom && legacyFrom !== from) migrateTerminalFontOverride(legacyFrom, to);
+        }
       }
       const routeGen = ++routeBootGeneration;
       // Omit A's terminal-specific historyRows so sibling B resolves its own
@@ -1279,7 +1313,8 @@ async function mountAdoptEntry(
     activeRouteCleanup = undefined;
     disposeTap();
     early?.dispose();
-    const resolvedHistory = readTerminalScrollbackRows(session.draftScope, requestedHistory);
+    const prefScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
+    const resolvedHistory = readTerminalScrollbackRowsWithFallback(prefScope, session.draftScope, requestedHistory);
     window.history.replaceState(
       window.history.state,
       "",
@@ -1541,9 +1576,14 @@ async function bootCurrentRoute(): Promise<void> {
   const mode: AttachmentMode = requestedMode ?? "control";
   let handle = query.get("handle");
   const draftScopeFragment = query.get("draft_scope");
+  const bootDecodedScope = draftScopeFragment ? sessionScopeIdentity(draftScopeFragment) : undefined;
+  const bootSourceLabel = labelFromFragment(query.get("name"));
+  const bootPrefScope = bootDecodedScope && bootSourceLabel
+    ? stableSessionPreferenceKey(bootDecodedScope.realm, bootDecodedScope.server, bootSourceLabel)
+    : undefined;
   if (handle === null && query.get("engine") === "unified-dev" && query.get("adopt") === "1" && draftScopeFragment) {
-    const requestedHistory = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
-    await mountAdoptEntry(root, styleNonce, draftScopeFragment, mode, requestedHistory, routeGen, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")));
+    const requestedHistory = readTerminalScrollbackRowsWithFallback(bootPrefScope, draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
+    await mountAdoptEntry(root, styleNonce, draftScopeFragment, mode, requestedHistory, routeGen, bootSourceLabel, labelFromFragment(query.get("alias")));
     return;
   }
   let identityVerified = false;
@@ -1573,12 +1613,12 @@ async function bootCurrentRoute(): Promise<void> {
   } else {
     identityVerified = takeVerifiedTerminalHandle(safeSessionStorage(window), handle, draftScopeFragment);
   }
-  const historyRows = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
+  const historyRows = readTerminalScrollbackRowsWithFallback(bootPrefScope, draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
   // Display-only labelling. These come from the fragment, so they are
   // client-supplied and carry no authority whatsoever: the session that is
   // actually attached is fixed by the handle. They are rendered as text so a
   // crafted value can misname a pane but never do anything.
-  const sourceLabel = labelFromFragment(query.get("name"));
+  const sourceLabel = bootSourceLabel;
   const aliasLabel = labelFromFragment(query.get("alias"));
   const imageRealm = imageRealmFromFragment(query.get("image_realm"));
   const openId = query.get("open_id");

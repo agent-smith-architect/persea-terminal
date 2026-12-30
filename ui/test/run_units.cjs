@@ -16,7 +16,7 @@ const entries = [
   "keyboard_preferences", "long_press_activation", "markdown_math", "notes_paste",
   "operator_preferences", "panel_placement", "preferences", "quick_shell_client", "quick_shell_keep",
   "quick_shell_layout", "quick_shell_tab_order", "session_list_model", "session_memory",
-  "session_switcher", "sleep_snapshot", "snippet_client", "staged_text", "terminal_actions",
+  "session_rename_client", "session_switcher", "sleep_snapshot", "snippet_client", "staged_text", "terminal_actions",
   "terminal_call_folds", "terminal_font_preferences", "terminal_identity_agents",
   "terminal_input_scroll", "terminal_interaction_contract", "terminal_links", "terminal_rich_copy",
   "terminal_search", "unified_close_policy", "unified_composer_adapter", "unified_focus_claim",

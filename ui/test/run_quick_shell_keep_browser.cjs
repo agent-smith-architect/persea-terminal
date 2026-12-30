@@ -128,6 +128,12 @@ async function enterKeeps(browser, fixture, watched) {
     await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ marker: [1, 1] })), `persea-ws-weights-v1:${id.Alpha}`);
     await openForm(page);
     assert.equal(await page.locator(".persea-quick-shell__keep-title").textContent(), "Keep 1 \u00b7 project");
+    assert.deepEqual(
+      await page.locator(`${FORM} .persea-quick-shell__label`).evaluateAll((els) => els.filter((el) => !el.closest("[hidden]") && !el.closest("details:not([open])")).map((el) => el.textContent.trim())),
+      ["Tmux session name", "Add to"],
+      "primary Keep labels explicitly distinguish the tmux session name",
+    );
+    assert.equal(await page.locator(`${FORM} summary`).textContent(), "Optional: tmux session alias", "plain shell Keep summary names tmux session alias only");
     assert.deepEqual(await page.evaluate(() => { const { activeElement: input } = document; return [input.name, input.value, input.selectionStart, input.selectionEnd]; }),
       ["session_name", "project", 0, 7], "the suggested name is there, and selected");
     assert.deepEqual(await options(page), ["> This workspace \u2014 Alpha (2/6)", "Permanent session only", "Beta (1/6)"]);
@@ -521,6 +527,12 @@ async function details(browser, fixture, watched) {
     assert.equal(await page.locator(field("alias")).isVisible(), false, "Details are closed at first");
     await summary.click();
     await page.locator(field("agent_note")).waitFor({ state: "visible" });
+    assert.equal(await summary.textContent(), "Optional: session alias & agent", "agent shell Keep summary mentions session alias & agent");
+    assert.deepEqual(
+      await page.locator(`${FORM} .persea-quick-shell__keep-details .persea-quick-shell__label`).evaluateAll((els) => els.filter((el) => !el.closest("[hidden]")).map((el) => el.textContent.trim())),
+      ["Tmux session alias", "Agent name", "Agent description"],
+      "Keep details clearly distinguish tmux session alias from agent name and description",
+    );
     assert.deepEqual([await page.locator(field("agent_name")).inputValue(), await page.locator(field("agent_note")).inputValue()], ["Agent 5", "Old note"], "the text that is there now");
     await page.locator(field("alias")).fill("The API");
     await page.locator(field("agent_note")).fill("New note");

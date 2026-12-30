@@ -19,8 +19,8 @@ import {
 } from "./terminal_preview";
 export { formatPreviewMeta, parsePreview, previewFailureMessage, previewRequestPath };
 export type { SessionPreview };
-import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveScrollbackRows } from "./scrollback_preferences";
-import { clearTerminalFontContext, pruneWorkspaceFontContexts, workspaceFontContext } from "./terminal_font_preferences";
+import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRowsWithFallback, saveScrollbackRows } from "./scrollback_preferences";
+import { clearTerminalFontContext, pruneWorkspaceFontContexts, stableSessionPreferenceKey, workspaceFontContext } from "./terminal_font_preferences";
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
@@ -546,7 +546,8 @@ export function takeVerifiedTerminalHandle(storage: Pick<Storage, "getItem" | "r
 
 export function unifiedTerminalURL(base: string, handle: string, session: DashboardSession, openId?: string, history: HistoryChoice = readScrollbackRows()): string {
   const labels = { name: session.name, ...(session.aliases.length ? { alias: session.aliases[0].displayAlias } : {}) };
-  const url = new URL(terminalURL(base, handle, "control", readTerminalScrollbackRows(session.draftScope, history), labels, session.draftScope));
+  const prefScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
+  const url = new URL(terminalURL(base, handle, "control", readTerminalScrollbackRowsWithFallback(prefScope, session.draftScope, history), labels, session.draftScope));
   url.search = new URLSearchParams({ engine: "unified-dev" }).toString();
   const fragment = new URLSearchParams(url.hash.slice(1));
   fragment.set("engine", "unified-dev");

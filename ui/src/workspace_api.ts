@@ -147,6 +147,10 @@ function optionalTags(value: unknown, label: string): readonly string[] | undefi
   return out.length > 0 ? Object.freeze(out) : undefined;
 }
 
+export function parseWorkspaceRecord(value: unknown, label = "workspace"): WorkspaceRecord {
+  return parseRecord(value, label);
+}
+
 function parseRecord(value: unknown, label: string): WorkspaceRecord {
   const wire = objectWithOptional(
     value,

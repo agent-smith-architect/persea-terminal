@@ -440,11 +440,29 @@ func (store *workspaceStore) persistLocked() error {
 	if err != nil {
 		return err
 	}
-	if store.metaFile != nil && (len(metaItems) > 0 || store.metaHasOnDisk) {
-		metaData, err := json.Marshal(workspaceMetadataFile{Version: workspaceMetadataVersion, Items: metaItems})
+	if store.file.maxBytes > 0 && len(data) > store.file.maxBytes {
+		return errWorkspaceStoreFull
+	}
+	writeMeta := store.metaFile != nil && (len(metaItems) > 0 || store.metaHasOnDisk)
+	var metaData []byte
+	if writeMeta {
+		metaData, err = json.Marshal(workspaceMetadataFile{Version: workspaceMetadataVersion, Items: metaItems})
 		if err != nil {
 			return err
 		}
+		if store.metaFile.maxBytes > 0 && len(metaData) > store.metaFile.maxBytes {
+			return errWorkspaceStoreFull
+		}
+	}
+	var prevMeta []byte
+	hadPrevMeta := false
+	if writeMeta && store.metaHasOnDisk {
+		if existing, exists, readErr := store.metaFile.read(); readErr == nil && exists {
+			prevMeta = existing
+			hadPrevMeta = true
+		}
+	}
+	if writeMeta {
 		if err := store.metaFile.write(metaData); err != nil {
 			if errors.Is(err, errStoreOversized) {
 				return errWorkspaceStoreFull
@@ -454,6 +472,9 @@ func (store *workspaceStore) persistLocked() error {
 		store.metaHasOnDisk = true
 	}
 	if err := store.file.write(data); err != nil {
+		if writeMeta && hadPrevMeta && store.metaFile.fault == nil {
+			_ = store.metaFile.write(prevMeta)
+		}
 		if errors.Is(err, errStoreOversized) {
 			return errWorkspaceStoreFull
 		}
@@ -635,4 +656,106 @@ func (store *workspaceStore) deleteAuthorized(id string, revision uint64, allow 
 		return WorkspaceRecord{}, err
 	}
 	return cloneWorkspaceRecord(current), nil
+}
+
+func workspaceTreeHasSession(node WorkspaceNode, realm, server, name string) bool {
+	if node.Kind == "leaf" && node.Session != nil {
+		return node.Session.Realm == realm && node.Session.Server == server && node.Session.Name == name
+	}
+	for _, child := range node.Children {
+		if workspaceTreeHasSession(child, realm, server, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteWorkspaceTreeSession(node *WorkspaceNode, realm, server, oldName, newName string) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == "leaf" && node.Session != nil {
+		if node.Session.Realm == realm && node.Session.Server == server && node.Session.Name == oldName {
+			node.Session.Name = newName
+			return true
+		}
+		return false
+	}
+	changed := false
+	for i := range node.Children {
+		if rewriteWorkspaceTreeSession(&node.Children[i], realm, server, oldName, newName) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// renameSession updates every saved workspace that references
+// (realm, server, oldName) to point to newName in one atomic persist.
+// Workspaces that already contain a leaf named newName are left untouched and
+// returned in skipped so a rename can never silently drop or duplicate a pane.
+func (store *workspaceStore) renameSession(realm, server, oldName, newName string) ([]WorkspaceRecord, []WorkspaceRecord, error) {
+	if store == nil {
+		return nil, nil, errWorkspaceStoreUnavailable
+	}
+	if oldName == newName {
+		return nil, nil, nil
+	}
+	for _, v := range []string{realm, server, oldName, newName} {
+		if _, ok := workspaceLabel(v); !ok {
+			return nil, nil, errWorkspaceValidation
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := store.availableLocked(); err != nil {
+		return nil, nil, err
+	}
+	now := store.now().UTC()
+	prev := make(map[string]WorkspaceRecord)
+	var updated []WorkspaceRecord
+	var skipped []WorkspaceRecord
+	for id, record := range store.records {
+		if !workspaceTreeHasSession(record.Tree, realm, server, oldName) {
+			continue
+		}
+		if workspaceTreeHasSession(record.Tree, realm, server, newName) {
+			skipped = append(skipped, cloneWorkspaceRecord(record))
+			continue
+		}
+		next := cloneWorkspaceRecord(record)
+		if !rewriteWorkspaceTreeSession(&next.Tree, realm, server, oldName, newName) {
+			continue
+		}
+		if validateWorkspaceTree(next.Tree) != nil {
+			skipped = append(skipped, cloneWorkspaceRecord(record))
+			continue
+		}
+		next.Revision++
+		next.UpdatedAt = now
+		prev[id] = record
+		store.records[id] = next
+		updated = append(updated, cloneWorkspaceRecord(next))
+	}
+	if len(updated) > 0 {
+		if err := store.persistLocked(); err != nil {
+			if store.availableLocked() == nil {
+				for id, oldRec := range prev {
+					store.records[id] = oldRec
+				}
+			}
+			return nil, nil, err
+		}
+	}
+	sortWorkspaceRecords := func(list []WorkspaceRecord) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].NormalizedName == list[j].NormalizedName {
+				return list[i].WorkspaceID < list[j].WorkspaceID
+			}
+			return list[i].NormalizedName < list[j].NormalizedName
+		})
+	}
+	sortWorkspaceRecords(updated)
+	sortWorkspaceRecords(skipped)
+	return updated, skipped, nil
 }

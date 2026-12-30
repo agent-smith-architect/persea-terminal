@@ -15,6 +15,7 @@ import {
   clampTerminalFontPx,
   clearTerminalFontContext,
   ephemeralFontContext,
+  migrateRenamedSessionFontOverrides,
   migrateTerminalFontContext,
   migrateTerminalFontOverride,
   overrideForTerminalFontFit,
@@ -22,13 +23,16 @@ import {
   pruneWorkspaceFontContexts,
   quickShellFontContext,
   readComposerHeightOverride,
+  readComposerHeightOverrideWithFallback,
   readTerminalFontOverride,
+  readTerminalFontOverrideWithFallback,
   resolveTerminalFont,
   resolveTerminalFontMode,
   resolvedTerminalFontEqual,
   saveComposerHeightOverride,
   saveTerminalFontOverride,
   scratchFontContext,
+  stableSessionPreferenceKey,
   terminalFontOverrideDiffersFromDefault,
   terminalFontScope,
   workspaceFontContext,
@@ -298,5 +302,102 @@ equal(readComposerHeightOverride(chStandalone, chLocal), { size: "expanded", per
 saveComposerHeightOverride(chQs, { size: "expanded", percent: 38 }, chLocal);
 pruneQuickShellFontOverrides(new Set(), chLocal);
 equal(readComposerHeightOverride(chQs, chLocal), null, "orphan quick-shell composer height pruned");
+
+// Reboot-resilient stable session keys, one-time legacy incarnation fallback
+// migration, and in-place tmux rename migration across all buckets.
+const rebootLocal = new MemoryStorage();
+const rebootSession = new MemoryStorage();
+const stableOld = stableSessionPreferenceKey("local", "default", "worker-old");
+const stableNew = stableSessionPreferenceKey("local", "default", "worker-new");
+const stableOther = stableSessionPreferenceKey("local", "default", "other");
+equal(stableSessionPreferenceKey("", "default", "x"), undefined, "missing realm rejected");
+equal(stableSessionPreferenceKey("local", "", "x"), undefined, "missing server rejected");
+equal(stableSessionPreferenceKey("local", "default", ""), undefined, "missing name rejected");
+equal(stableOld, JSON.stringify(["local", "default", "worker-old"]), "stable key uses logical realm/server/name");
+
+// Legacy incarnation-keyed font + composer height migrate transparently on first read.
+const legacyBoot1 = JSON.stringify(["local", "default", "socket_name", "default", "boot-1", "$1", 1000, 111, 222, 333]);
+const legacyWsScope = terminalFontScope(legacyBoot1, workspaceFontContext("ws-reboot"));
+const stableWsOld = terminalFontScope(stableOld, workspaceFontContext("ws-reboot"));
+const stableWsNew = terminalFontScope(stableNew, workspaceFontContext("ws-reboot"));
+saveTerminalFontOverride(legacyWsScope, { mode: "px", px: 19 }, rebootLocal);
+saveComposerHeightOverride(legacyWsScope, { size: "expanded", percent: 44 }, rebootLocal);
+
+equal(readTerminalFontOverrideWithFallback(stableWsOld, legacyWsScope, rebootLocal), { mode: "px", px: 19 }, "legacy font migrates to stable scope");
+equal(readTerminalFontOverride(legacyWsScope, rebootLocal), null, "legacy font cleared after migration");
+equal(readComposerHeightOverride(stableWsOld, rebootLocal), { size: "expanded", percent: 44 }, "paired composer height migrated with font");
+equal(readComposerHeightOverride(legacyWsScope, rebootLocal), null, "legacy composer height cleared after migration");
+
+// Composer-height-only legacy override (no font override) also migrates on fallback read.
+const legacyStandalone = JSON.stringify(["local", "default", "socket_name", "default", "boot-1", "$2", 1000, 111, 222, 444]);
+saveComposerHeightOverride(legacyStandalone, { size: "compact", percent: 26 }, rebootLocal);
+equal(readComposerHeightOverrideWithFallback(stableOld, legacyStandalone, rebootLocal), { size: "compact", percent: 26 }, "composer-height-only legacy migrates");
+equal(readComposerHeightOverride(legacyStandalone, rebootLocal), null, "legacy standalone composer height removed");
+
+// After a simulated reboot (new boot_id / $id), reading via stable key retains the override.
+const legacyBoot2 = JSON.stringify(["local", "default", "socket_name", "default", "boot-2", "$99", 1000, 999, 888, 777]);
+const legacyWsBoot2 = terminalFontScope(legacyBoot2, workspaceFontContext("ws-reboot"));
+equal(readTerminalFontOverrideWithFallback(stableWsOld, legacyWsBoot2, rebootLocal), { mode: "px", px: 19 }, "font survives reboot with new boot_id/session_id");
+equal(readComposerHeightOverrideWithFallback(stableWsOld, legacyWsBoot2, rebootLocal), { size: "expanded", percent: 44 }, "composer height survives reboot");
+
+// Saving with a legacyScope explicitly cleans up any unmigrated legacy entry.
+const legacyCleanup = JSON.stringify(["local", "default", "socket_name", "default", "boot-1", "$3", 1000, 111, 222, 555]);
+saveTerminalFontOverride(legacyCleanup, { mode: "px", px: 11 }, rebootLocal);
+saveTerminalFontOverride(stableOther, { mode: "px", px: 16 }, rebootLocal, legacyCleanup);
+equal(readTerminalFontOverride(legacyCleanup, rebootLocal), null, "save clears legacy scope");
+equal(readTerminalFontOverride(stableOther, rebootLocal), { mode: "px", px: 16 }, "save writes stable scope");
+
+// Renaming a tmux session migrates font & composer height across standalone, workspaces, and scratch.
+saveTerminalFontOverride(stableOld, { mode: "px", px: 17 }, rebootLocal);
+const scratchOld = terminalFontScope(stableOld, scratchFontContext("scr-r1"));
+const scratchNew = terminalFontScope(stableNew, scratchFontContext("scr-r1"));
+saveTerminalFontOverride(scratchOld, { mode: "fit-width" }, rebootSession);
+saveComposerHeightOverride(scratchOld, { size: "expanded", percent: 36 }, rebootSession);
+
+const migratedCount = migrateRenamedSessionFontOverrides("local", "default", "worker-old", "worker-new", {
+  localStorage: rebootLocal,
+  sessionStorage: rebootSession,
+});
+equal(migratedCount, 3, "migrated standalone + workspace + scratch font overrides");
+equal(readTerminalFontOverride(stableOld, rebootLocal), null, "old standalone font removed");
+equal(readTerminalFontOverride(stableNew, rebootLocal), { mode: "px", px: 17 }, "new standalone font migrated");
+equal(readComposerHeightOverride(stableNew, rebootLocal), { size: "compact", percent: 26 }, "new standalone composer height migrated");
+equal(readTerminalFontOverride(stableWsOld, rebootLocal), null, "old workspace font removed");
+equal(readTerminalFontOverride(stableWsNew, rebootLocal), { mode: "px", px: 19 }, "new workspace font migrated");
+equal(readComposerHeightOverride(stableWsNew, rebootLocal), { size: "expanded", percent: 44 }, "new workspace composer height migrated");
+equal(readTerminalFontOverride(scratchOld, rebootSession), null, "old scratch font removed");
+equal(readTerminalFontOverride(scratchNew, rebootSession), { mode: "fit-width" }, "new scratch font migrated");
+equal(readComposerHeightOverride(scratchNew, rebootSession), { size: "expanded", percent: 36 }, "new scratch composer height migrated");
+equal(readTerminalFontOverride(stableOther, rebootLocal), { mode: "px", px: 16 }, "unrelated session untouched by rename");
+
+// Dead-session stale settings under target name must NEVER win over live session on rename or Keep.
+const deadTarget = stableSessionPreferenceKey("local", "default", "reused-name")!;
+const liveSource = stableSessionPreferenceKey("local", "default", "live-source")!;
+saveTerminalFontOverride(deadTarget, { mode: "px", px: 22 }, rebootLocal);
+saveTerminalFontOverride(liveSource, { mode: "px", px: 11 }, rebootLocal);
+migrateRenamedSessionFontOverrides("local", "default", "live-source", "reused-name", { localStorage: rebootLocal, sessionStorage: rebootSession });
+equal(readTerminalFontOverride(deadTarget, rebootLocal), { mode: "px", px: 11 }, "live session zoom beats stale dead-session zoom on rename");
+// When the live session has default zoom (no override), renaming clears any dead-session zoom on the target name.
+const defaultSource = stableSessionPreferenceKey("local", "default", "default-source")!;
+equal(readTerminalFontOverride(defaultSource, rebootLocal), null, "source has default zoom");
+migrateRenamedSessionFontOverrides("local", "default", "default-source", "reused-name", { localStorage: rebootLocal, sessionStorage: rebootSession });
+equal(readTerminalFontOverride(deadTarget, rebootLocal), null, "renaming default-zoom session clears stale dead-session zoom");
+// Keep promotion with overwrite: true also overwrites or clears dead-session zoom.
+saveTerminalFontOverride(deadTarget, { mode: "px", px: 23 }, rebootLocal);
+const qsDeadCheck = terminalFontScope("qs-keep-default", quickShellFontContext());
+migrateTerminalFontOverride(qsDeadCheck, deadTarget, { sourceStorage: rebootLocal, targetStorage: rebootLocal, overwrite: true });
+equal(readTerminalFontOverride(deadTarget, rebootLocal), null, "Keep overwrite clears stale dead-session zoom when Quick Shell had default");
+
+// Cross-tab idempotency: once Tab 1 migrated live-source -> reused-name (11px),
+// Tab 2 observing the rename passively (clearTargetIfSourceMissing: false) MUST NOT erase 11px!
+saveTerminalFontOverride(deadTarget, { mode: "px", px: 11 }, rebootLocal);
+saveComposerHeightOverride(deadTarget, { size: "expanded", percent: 48 }, rebootLocal);
+migrateRenamedSessionFontOverrides("local", "default", "already-moved-source", "reused-name", {
+  localStorage: rebootLocal,
+  sessionStorage: rebootSession,
+  clearTargetIfSourceMissing: false,
+});
+equal(readTerminalFontOverride(deadTarget, rebootLocal), { mode: "px", px: 11 }, "passive second-tab observation preserves migrated font");
+equal(readComposerHeightOverride(deadTarget, rebootLocal), { size: "expanded", percent: 48 }, "passive second-tab observation preserves migrated composer height");
 
 console.log("terminal font preferences unit tests: PASS");

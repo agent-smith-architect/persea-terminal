@@ -28,6 +28,7 @@ export class QuickShellKeepForm {
   private readonly fields: Readonly<Record<KeepField, KeepControl>>;
   private readonly agentRows: readonly HTMLElement[];
   private readonly detailsEl: HTMLDetailsElement;
+  private readonly detailsSummaryEl: HTMLElement;
   private readonly submitBtn: HTMLButtonElement;
   private readonly errorEl: HTMLElement;
   private options: readonly KeepOption[] = [];
@@ -88,28 +89,36 @@ export class QuickShellKeepForm {
     form.setAttribute("aria-labelledby", title.id);
 
     const destination = doc.createElement("select");
+    const nameInput = input(64, true);
+    nameInput.placeholder = "Letters, numbers, - or _";
+    const aliasInput = input(256);
+    aliasInput.placeholder = "Optional display label for this tmux session";
+    const agentNameInput = input(AGENT_NAME_MAX * 2);
+    agentNameInput.placeholder = "Optional label for the running agent";
+    const agentNoteInput = input(AGENT_NOTE_MAX * 2);
+    agentNoteInput.placeholder = "Optional description of this agent";
     this.fields = {
-      name: input(64, true),
+      name: nameInput,
       destination,
-      alias: input(256),
-      agentName: input(AGENT_NAME_MAX * 2),
-      agentNote: input(AGENT_NOTE_MAX * 2),
+      alias: aliasInput,
+      agentName: agentNameInput,
+      agentNote: agentNoteInput,
     };
     const agentName = row("Agent name", this.fields.agentName, "agent_name");
-    const agentNote = row("Note", this.fields.agentNote, "agent_note");
+    const agentNote = row("Agent description", this.fields.agentNote, "agent_note");
     this.agentRows = [agentName, agentNote];
 
     const details = doc.createElement("details");
     details.className = "persea-quick-shell__keep-details";
     const summary = doc.createElement("summary");
-    summary.textContent = "Details";
-    details.append(summary, grid(row("Alias", this.fields.alias, "alias"), agentName, agentNote));
+    summary.textContent = "Optional: tmux session alias";
+    details.append(summary, grid(row("Tmux session alias", this.fields.alias, "alias"), agentName, agentNote));
 
     const scroll = doc.createElement("div");
     scroll.className = "persea-quick-shell__keep-scroll";
     scroll.append(
       title,
-      grid(row("Name", this.fields.name, "session_name"), row("Add to", destination, "destination")),
+      grid(row("Tmux session name", this.fields.name, "session_name"), row("Add to", destination, "destination")),
       details,
     );
 
@@ -137,6 +146,7 @@ export class QuickShellKeepForm {
     this.element = form;
     this.titleEl = title;
     this.detailsEl = details;
+    this.detailsSummaryEl = summary;
     this.submitBtn = submit;
     this.errorEl = error;
   }
@@ -178,6 +188,7 @@ export class QuickShellKeepForm {
   showAgent(agent: KeepAgentBase | undefined): void {
     this.agent = agent;
     for (const el of this.agentRows) el.hidden = !agent;
+    this.detailsSummaryEl.textContent = agent ? "Optional: session alias & agent" : "Optional: tmux session alias";
     this.fields.agentName.value = agent?.alias ?? "";
     this.fields.agentNote.value = agent?.description ?? "";
   }

@@ -30,6 +30,7 @@ async function main() {
       page.on('console', message => result.console.push({ phase, type: message.type(), message: message.text().slice(0, 500) }));
       try {
         const inventory = await requestJSON(fixture.origin + '/api/inventory'); const session = inventory.realms[0].servers[0].sessions[0];
+        const stableScope = JSON.stringify([session.realm, session.server, session.name]);
         await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({ handle: session.handles.control, mode: 'control', history: '500', name: session.name, draft_scope: fixture.draftScope, engine: 'unified-dev' })}`);
         await page.waitForFunction(() => document.querySelector('.xterm-rows')?.textContent.includes('fixture-live'));
         const top = async (expectedText) => {
@@ -84,7 +85,7 @@ async function main() {
         assert(after.counters.replays === replayed.counters.replays && after.counters.adoptions === before.counters.adoptions && after.counters.refits === before.counters.refits, 'Changing retention triggered a replay, adoption, or resize');
         assert(after.attachments.every(item => item.inputs.length === 0 && item.resizeRequests.length === 0 && !item.frames.includes('HISTORY_REQUEST')), 'History controls sent terminal input, geometry, or a legacy history request');
         await openMenu();
-        const preferences = await page.evaluate(scope => ({ defaults: localStorage.getItem('persea-terminal.scrollback.v1'), own: JSON.parse(localStorage.getItem('persea-terminal.scrollback.sessions.v1') || '[]').find(entry => entry[0] === scope)?.[1] }), fixture.draftScope);
+        const preferences = await page.evaluate(scope => ({ defaults: localStorage.getItem('persea-terminal.scrollback.v1'), own: JSON.parse(localStorage.getItem('persea-terminal.scrollback.sessions.v1') || '[]').find(entry => entry[0] === scope)?.[1] }), stableScope);
         assert(await select.inputValue() === '0' && preferences.own === 0 && preferences.defaults === null, 'Live choice was not isolated to this terminal');
         assert(await select.evaluate(node => { const r = node.getBoundingClientRect(); return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth; }), 'Scrollback selector is not usable at this width');
         phase = 'screenshot'; await page.screenshot({ path: path.join(OUT, `menu-${width}.png`), animations: 'disabled' }); phase = `scrollback ${width}`;
@@ -110,7 +111,7 @@ async function main() {
           assert(await linkHistory(fixture.draftScope) === '0' && await linkHistory(fixture.draftScopeB) === '2000', 'Changing device default overwrote a terminal override');
           assert(await select.inputValue() === '0', 'Another tab changed the open terminal limit');
           await select.selectOption('default');
-          assert(await page.evaluate(scope => !JSON.parse(localStorage.getItem('persea-terminal.scrollback.sessions.v1') || '[]').some(entry => entry[0] === scope), fixture.draftScope), 'Device default did not clear the terminal override');
+          assert(await page.evaluate(({ stable, legacy }) => !JSON.parse(localStorage.getItem('persea-terminal.scrollback.sessions.v1') || '[]').some(entry => entry[0] === stable || entry[0] === legacy), { stable: stableScope, legacy: fixture.draftScope }), 'Device default did not clear the terminal override');
           assert(new URLSearchParams(new URL(page.url()).hash.slice(1)).get('history') === '2000', 'Reset did not apply the current device default');
           await select.selectOption('5000');
           const adoptionDepths = [];

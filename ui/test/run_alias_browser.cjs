@@ -81,6 +81,135 @@ async function workspaceCase(browser, engine, evidence) {
     record = { ...record, display_alias: 'Changed elsewhere', revision: record.revision + 1 };
     await tag.click(); await tag.click();
     await page.waitForFunction(el => el.textContent === 'Changed elsewhere', await alias.elementHandle()).catch(() => { throw new Error('a read after the save did not reach the workspace pane'); });
+
+    // Reboot-resilient per-workspace zoom: set a custom terminal font size on ws01,
+    // simulate a host reboot (new boot_id / server_pid / session_id), reload, and
+    // verify ws01 keeps its exact custom zoom while ws02 stays at default.
+    await tag.click();
+    await pane.locator('.persea-unified-geometry').click();
+    const zoomUp = pane.getByRole('button', { name: 'Zoom in', exact: true });
+    await zoomUp.waitFor();
+    await zoomUp.click();
+    await zoomUp.click();
+    const customFontBefore = await pane.locator('.persea-unified-terminal').evaluate(el => ({
+      source: el.dataset.fontSource,
+      baseline: el.dataset.fontBaseline,
+    }));
+    assert(customFontBefore.source === 'terminal', `Expected terminal font override before reboot, got ${JSON.stringify(customFontBefore)}`);
+    await pane.locator('.persea-unified-geometry').click();
+
+    await control({ rebootBootId: 'boot-after-reboot' });
+    const rebootedTarget = (await (await api.get('/api/inventory')).json()).realms[0].servers[0].sessions.find(session => session.name === 'ws01');
+    assert(rebootedTarget.authority.boot_id === 'boot-after-reboot' && rebootedTarget.session_id !== target.session_id, 'fixture reboot did not mint a new incarnation');
+    record = { ...record, session_incarnation: rebootedTarget.authority };
+    await page.reload();
+    await page.waitForFunction(count => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === count, names.length);
+    const paneAfterReboot = page.locator('.ws-cell[data-ws-session="ws01"]');
+    const siblingAfterReboot = page.locator('.ws-cell[data-ws-session="ws02"]');
+    const customFontAfter = await paneAfterReboot.locator('.persea-unified-terminal').evaluate(el => ({
+      source: el.dataset.fontSource,
+      baseline: el.dataset.fontBaseline,
+    }));
+    const siblingFontAfter = await siblingAfterReboot.locator('.persea-unified-terminal').evaluate(el => ({
+      source: el.dataset.fontSource,
+    }));
+    assert(
+      customFontAfter.source === 'terminal' && customFontAfter.baseline === customFontBefore.baseline,
+      `Per-workspace zoom did not survive reboot: before=${JSON.stringify(customFontBefore)} after=${JSON.stringify(customFontAfter)}`,
+    );
+    assert(siblingFontAfter.source === 'default', `Sibling pane font should remain default: ${JSON.stringify(siblingFontAfter)}`);
+
+    // In-place tmux session rename from Session info: rejects invalid names locally,
+    // reports server conflicts cleanly with focus preserved on Enter, preserves
+    // device divider sizes across nested JSON seams, renames live without
+    // disconnecting the socket, updates the saved workspace record, does not
+    // make Edit offer a stale Revert, and migrates the custom font size.
+    const dividerBox = await page.locator('.ws-grid [role="separator"], .ws-divider').first().boundingBox();
+    assert(dividerBox, 'Expected divider between ws01 and ws02');
+    await page.mouse.move(dividerBox.x + dividerBox.width / 2, dividerBox.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(dividerBox.x + 220, dividerBox.y + 60, { steps: 6 });
+    await page.mouse.up();
+    const widthsBeforeRename = await page.evaluate(() => Object.fromEntries(
+      [...document.querySelectorAll('.ws-cell')].map(cell => [cell.dataset.wsSession, Math.round(cell.getBoundingClientRect().width)]),
+    ));
+    assert(widthsBeforeRename.ws01 > widthsBeforeRename.ws02 * 1.4, `Expected dragged divider ratio before rename: ${JSON.stringify(widthsBeforeRename)}`);
+
+    const attachmentsBeforeRename = (await (await api.get('/__fixture/control')).json()).attachments.filter(a => a.session === 'ws01' && a.live).length;
+    assert(attachmentsBeforeRename === 1, `Expected 1 live attachment before rename, got ${attachmentsBeforeRename}`);
+    await paneAfterReboot.locator('.persea-unified-tag').click();
+    await paneAfterReboot.getByRole('button', { name: 'Session info', exact: true }).click();
+    const renameForm = paneAfterReboot.locator('.persea-unified-identity__rename');
+    const renameBtn = renameForm.getByRole('button', { name: 'Rename current tmux session', exact: true });
+    const renameInput = renameForm.getByRole('textbox', { name: 'Tmux session name', exact: true });
+    const renameSave = renameForm.getByRole('button', { name: 'Save tmux session name', exact: true });
+    await whenEnabled(page, renameBtn);
+    await renameBtn.click();
+    await renameInput.fill('bad:name');
+    await renameSave.click();
+    await renameForm.locator('output').filter({ hasText: /letters, digits/i }).waitFor();
+    phase = 'rename-conflict';
+    await renameInput.fill('ws02');
+    await renameInput.press('Enter');
+    await renameForm.getByText('Another tmux session already uses this name on this server.', { exact: true }).waitFor();
+    assert(await renameInput.inputValue() === 'ws02', 'Rename conflict lost typed draft');
+    assert(await renameInput.evaluate(el => el === document.activeElement), 'Rename conflict via Enter dropped focus from input');
+    phase = 'workspace';
+    await renameInput.fill('ws01-renamed');
+    await renameInput.press('Enter');
+    const renamedCell = page.locator('.ws-cell[data-ws-session="ws01-renamed"][data-ws-state="live"]');
+    await renamedCell.waitFor();
+    await renamedCell.locator('.persea-unified-identity__rename').getByText('Renamed to ws01-renamed (updated aliases).', { exact: true }).waitFor();
+    assert(
+      await renamedCell.getByRole('button', { name: 'Rename current tmux session', exact: true }).evaluate(el => el === document.activeElement),
+      'Successful rename via Enter did not return keyboard focus to Rename button',
+    );
+    assert(await renamedCell.locator('.persea-unified-tag__name').textContent() === 'ws01-renamed', 'Tag did not update to renamed tmux session');
+    const postRenameState = await (await api.get('/__fixture/control')).json();
+    assert(postRenameState.renameLog.length === 1 && postRenameState.renameLog[0].name === 'ws01-renamed', `Unexpected rename log: ${JSON.stringify(postRenameState.renameLog)}`);
+    const renamedLiveAttachments = postRenameState.attachments.filter(a => a.session === 'ws01-renamed' && a.live);
+    assert(renamedLiveAttachments.length === 1, `Live socket was dropped during in-place rename: ${JSON.stringify(postRenameState.attachments)}`);
+    const savedAliasesWs = postRenameState.workspaces.find(ws => ws.name === 'aliases');
+    assert(savedAliasesWs.tree.children[0].session.name === 'ws01-renamed', `Saved workspace tree was not updated on rename: ${JSON.stringify(savedAliasesWs)}`);
+
+    // Open Edit, rename ws02 -> ws02-renamed while Edit is open, and verify Revert is NOT offered.
+    await renamedCell.locator('.persea-unified-tag').click();
+    await page.locator('.ws-workspace-edit').click();
+    await page.locator('.ws-editor__done').waitFor();
+    const ws02Cell = page.locator('.ws-cell[data-ws-session="ws02"]');
+    await ws02Cell.locator('.persea-unified-tag').click();
+    await ws02Cell.getByRole('button', { name: 'Session info', exact: true }).click();
+    const ws02RenameForm = ws02Cell.locator('.persea-unified-identity__rename');
+    await whenEnabled(page, ws02RenameForm.getByRole('button', { name: 'Rename current tmux session', exact: true }));
+    await ws02RenameForm.getByRole('button', { name: 'Rename current tmux session', exact: true }).click();
+    await ws02RenameForm.getByRole('textbox', { name: 'Tmux session name', exact: true }).fill('ws02-renamed');
+    await ws02RenameForm.getByRole('textbox', { name: 'Tmux session name', exact: true }).press('Enter');
+    await page.locator('.ws-cell[data-ws-session="ws02-renamed"][data-ws-state="live"]').waitFor();
+    assert(!(await page.locator('.ws-editor__revert').isVisible()), 'Renaming a session while Edit is open must not make Edit offer Revert back to old name');
+    await page.locator('.ws-editor__done').click();
+
+    // Reload after rename: both renamed sessions open cleanly, retain migrated custom zoom,
+    // AND preserve the device-local dragged divider size!
+    await page.reload();
+    await page.waitForFunction(count => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === count, names.length);
+    const reloadedRenamed = page.locator('.ws-cell[data-ws-session="ws01-renamed"]');
+    await reloadedRenamed.waitFor();
+    await page.locator('.ws-cell[data-ws-session="ws02-renamed"]').waitFor();
+    const widthsAfterRenameReload = await page.evaluate(() => Object.fromEntries(
+      [...document.querySelectorAll('.ws-cell')].map(cell => [cell.dataset.wsSession, Math.round(cell.getBoundingClientRect().width)]),
+    ));
+    assert(
+      widthsAfterRenameReload['ws01-renamed'] > widthsAfterRenameReload['ws02-renamed'] * 1.4,
+      `Device divider size was lost across rename + reload: before=${JSON.stringify(widthsBeforeRename)} after=${JSON.stringify(widthsAfterRenameReload)}`,
+    );
+    const fontAfterRenameReload = await reloadedRenamed.locator('.persea-unified-terminal').evaluate(el => ({
+      source: el.dataset.fontSource,
+      baseline: el.dataset.fontBaseline,
+    }));
+    assert(
+      fontAfterRenameReload.source === 'terminal' && fontAfterRenameReload.baseline === customFontBefore.baseline,
+      `Per-workspace zoom was not migrated on rename: before=${JSON.stringify(customFontBefore)} after=${JSON.stringify(fontAfterRenameReload)}`,
+    );
     process.stdout.write(`ALIAS_BROWSER ${engine} workspace passed\n`);
   } finally {
     await context.close(); await api.dispose(); await fixture.close();
@@ -376,6 +505,7 @@ async function run(engine) {
     await workspaceCase(browser, engine, evidence);
     for (const message of evidence.console) {
       message.triage = message.phase === 'alias-in-use' && message.type === 'error' && message.url?.endsWith('/api/aliases') && /^Failed to load resource:.*409/.test(message.text) ? 'expected HTTP 409 from the deliberate name conflict'
+        : message.phase === 'rename-conflict' && message.type === 'error' && message.url?.endsWith('/api/sessions/rename') && /^Failed to load resource:.*409/.test(message.text) ? 'expected HTTP 409 from the deliberate session rename conflict'
         : message.phase === 'alias-conflict' && message.type === 'error' && /\/api\/aliases\/[^/]+$/.test(message.url ?? '') && /^Failed to load resource:.*409/.test(message.text) ? 'expected HTTP 409 from the deliberate revision conflict'
         : message.phase === 'inventory-fault' && ((message.type === 'error' && message.url?.endsWith('/api/inventory') && /^Failed to load resource/.test(message.text)) || (message.type === 'info' && /^Web Inspector blocked \S+\/api\/inventory from loading$/.test(message.text))) ? 'expected failure of the deliberately failed inventory request'
         : 'unexpected';

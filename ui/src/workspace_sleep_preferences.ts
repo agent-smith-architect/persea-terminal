@@ -166,6 +166,29 @@ export function pruneSleepingLeaves(
   writeBucket(scope.kind, bucket, win);
 }
 
+/**
+ * Rewrites a sleeping leaf key (`oldLeafKey` -> `newLeafKey`) across all saved
+ * and scratch sleep buckets when a tmux session is renamed in place.
+ */
+export function renameSleepingLeafKey(
+  oldLeafKey: string,
+  newLeafKey: string,
+  win: Window | undefined = typeof window !== "undefined" ? window : undefined,
+): void {
+  if (!oldLeafKey || !newLeafKey || oldLeafKey === newLeafKey) return;
+  for (const kind of ["saved", "scratch"] as const) {
+    const bucket = readBucket(kind, win);
+    let changed = false;
+    for (const [id, keys] of bucket.entries()) {
+      if (!keys.includes(oldLeafKey)) continue;
+      const next = new Set(keys.map((k) => (k === oldLeafKey ? newLeafKey : k)));
+      bucket.set(id, [...next]);
+      changed = true;
+    }
+    if (changed) writeBucket(kind, bucket, win);
+  }
+}
+
 export function pruneSleepingSavedWorkspaces(
   liveWorkspaceIds: ReadonlySet<string>,
   win: Window | undefined = typeof window !== "undefined" ? window : undefined,
@@ -179,6 +202,107 @@ export function pruneSleepingSavedWorkspaces(
     }
   }
   if (changed) writeBucket("saved", bucket, win);
+}
+
+const DEVICE_WEIGHTS_STORAGE_PREFIX = "persea-ws-weights-v1:";
+
+/**
+ * Rewrites a nested JSON split seam key (`JSON.stringify([dir, childSigs])`)
+ * when a tmux session key changes from `oldKey` to `newKey`.
+ */
+export function remapSplitSeamKey(seam: string, oldKey: string, newKey: string): string {
+  if (!oldKey || !newKey || oldKey === newKey) return seam;
+  try {
+    const parsed: unknown = JSON.parse(seam);
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || !Array.isArray(parsed[1])) {
+      return seam;
+    }
+    let anyChanged = false;
+    const nextSigs = (parsed[1] as unknown[]).map((sig) => {
+      if (typeof sig !== "string") return sig;
+      try {
+        const keys: unknown = JSON.parse(sig);
+        if (!Array.isArray(keys)) return sig;
+        let sigChanged = false;
+        const mapped = keys.map((k) => {
+          if (k === oldKey) { sigChanged = true; anyChanged = true; return newKey; }
+          return k;
+        });
+        return sigChanged ? JSON.stringify(mapped) : sig;
+      } catch {
+        return sig;
+      }
+    });
+    return anyChanged ? JSON.stringify([parsed[0], nextSigs]) : seam;
+  } catch {
+    return seam;
+  }
+}
+
+export function remapDeviceWeightsMap(
+  weightsMap: ReadonlyMap<string, readonly number[]>,
+  oldKey: string,
+  newKey: string,
+): Readonly<{ map: Map<string, readonly number[]>; changed: boolean }> {
+  const remapped = new Map<string, readonly number[]>();
+  let changed = false;
+  for (const [seam, weights] of weightsMap.entries()) {
+    const nextSeam = remapSplitSeamKey(seam, oldKey, newKey);
+    if (nextSeam !== seam) changed = true;
+    remapped.set(nextSeam, weights);
+  }
+  return Object.freeze({ map: remapped, changed });
+}
+
+/**
+ * Rewrites device-local workspace sleep preferences AND all stored per-workspace
+ * divider weight seams referencing `oldLeafKey` -> `newLeafKey`. Invoked by both
+ * WorkspacePage and Standalone terminal renames so renaming from any host keeps
+ * sleeping panes and divider proportions intact across workspaces.
+ */
+export function migrateWorkspaceDeviceStateForSessionRename(
+  oldLeafKey: string,
+  newLeafKey: string,
+  win: Window | undefined = typeof window !== "undefined" ? window : undefined,
+): void {
+  if (!oldLeafKey || !newLeafKey || oldLeafKey === newLeafKey) return;
+  renameSleepingLeafKey(oldLeafKey, newLeafKey, win);
+  if (!win) return;
+  let storage: Storage;
+  try {
+    storage = win.localStorage;
+  } catch {
+    return;
+  }
+  const weightKeys: string[] = [];
+  try {
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (k && k.startsWith(DEVICE_WEIGHTS_STORAGE_PREFIX)) weightKeys.push(k);
+    }
+  } catch {
+    return;
+  }
+  for (const storageKey of weightKeys) {
+    try {
+      const raw = storage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      let changed = false;
+      const nextObj: Record<string, unknown> = {};
+      for (const [seam, weights] of Object.entries(parsed as Record<string, unknown>)) {
+        const nextSeam = remapSplitSeamKey(seam, oldLeafKey, newLeafKey);
+        if (nextSeam !== seam) changed = true;
+        nextObj[nextSeam] = weights;
+      }
+      if (changed) {
+        storage.setItem(storageKey, JSON.stringify(nextObj));
+      }
+    } catch {
+      // ignore malformed entry
+    }
+  }
 }
 
 export function resetSleepingMemoryCacheForTests(): void {

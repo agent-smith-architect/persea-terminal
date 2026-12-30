@@ -73,6 +73,11 @@ const (
 	ControlEphemeralSetScope        = "ephemeral_set_scope"
 	ControlEphemeralSetScopeOk      = "ephemeral_set_scope_ok"
 	ControlEphemeralSetScopeRefused = "ephemeral_set_scope_refused"
+
+	// Ordinary (non-ephemeral) tmux session rename RPCs.
+	ControlSessionRename        = "session_rename"
+	ControlSessionRenameOk      = "session_rename_ok"
+	ControlSessionRenameRefused = "session_rename_refused"
 )
 
 // Bounded birth-only geometry limits for broker-owned ephemeral shells.
@@ -445,6 +450,7 @@ type Control struct {
 	// strictly broker-configured so no browser can choose what a new shell runs.
 	ServerLabel string `json:"server_label,omitempty"`
 	Name        string `json:"name,omitempty"`
+	OldName     string `json:"old_name,omitempty"`
 	// Session adoption targets an EXISTING session by identity and optionally
 	// bounds its read-only capture with HistoryRows. It never carries a name,
 	// command, directory, or geometry.
@@ -797,6 +803,11 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		allowed["authority"], allowed["workspace_scope"] = true, true
 		if c.Authority == nil || !c.Authority.Valid() || c.WorkspaceScope == "" || !ValidEphemeralWorkspaceScope(c.WorkspaceScope) {
 			return Control{}, fmt.Errorf("invalid ephemeral_set_scope")
+		}
+	case ControlSessionRename:
+		allowed["authority"], allowed["name"] = true, true
+		if c.Authority == nil || !c.Authority.Valid() || c.Name == "" {
+			return Control{}, fmt.Errorf("invalid session_rename")
 		}
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)
