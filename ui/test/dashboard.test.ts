@@ -1,4 +1,6 @@
-import { COLLAPSE_STORAGE_KEY, HISTORY_CHOICES, adoptFailureMessage, defaultCardLabel, defaultUnavailableMessage, landingAmbiguousMessage, landingBlockedMessage, landingEndedMessage, aliasRequest, assignText, collapseGroupKey, createFailureMessage, effectiveCollapse, formatPreviewMeta, parseHistoryChoice, parseInventory, parsePreview, previewFailureMessage, previewRequestPath, readCollapsedGroups, RefreshGate, sessionMatchesFilter, terminalURL, unifiedBlockedMessage, unifiedTerminalURL, writeCollapsedGroups } from "../src/dashboard";
+import { COLLAPSE_STORAGE_KEY, HISTORY_CHOICES, adoptFailureMessage, defaultCardLabel, defaultUnavailableMessage, landingAmbiguousMessage, landingBlockedMessage, landingEndedMessage, aliasRequest, assignText, collapseGroupKey, createFailureMessage, effectiveCollapse, formatPreviewMeta, parseHistoryChoice, parseInventory, parsePreview, previewFailureMessage, previewRequestPath, readCollapsedGroups, RefreshGate, sessionMatchesFilter, terminalURL, unifiedAdoptURL, unifiedBlockedMessage, unifiedTerminalURL, writeCollapsedGroups } from "../src/dashboard";
+import { TERMINAL_SCROLLBACK_STORAGE_KEY } from "../src/scrollback_preferences";
+import { stableSessionPreferenceKey } from "../src/terminal_font_preferences";
 import { WorkspaceAPI, WorkspaceAPIError, parseWorkspaceList } from "../src/workspace_api";
 import { leaf } from "../src/workspace_model";
 
@@ -154,6 +156,34 @@ const gate = new RefreshGate(); assert.equal(gate.permitsBackgroundRefresh(), tr
   assert.equal(unifiedFragment.get("engine"), "unified-dev");
   assert.equal(unifiedFragment.get("handle"), "mintedc");
   assert.equal(unifiedFragment.get("mode"), "control");
+
+  // Scrollback overrides keyed by stable {realm, server, name} survive a host
+  // reboot (new boot_id / session_id) in both unifiedTerminalURL and
+  // unifiedAdoptURL, even when only {name, draftScope, aliases} is supplied.
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const store = new Map<string, string>();
+  const stableKey = stableSessionPreferenceKey("r", "s", "adoptee");
+  assert.ok(stableKey, "stable session key must build");
+  store.set(TERMINAL_SCROLLBACK_STORAGE_KEY, JSON.stringify([[stableKey, 5000]]));
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+    },
+  };
+  try {
+    const rebooted = parseInventory({
+      realms: [{ name: "r", servers: [{ label: "s", status: "ok", sessions: [{ ...session("r", "s", 1, "adoptee", "$99", "minted2"), authority: { ...authority("r", "s", 1, "$99"), boot_id: "boot-after-reboot" }, unified: { state: "open", origin: "reconstructed" } }] }] }],
+      aliases: [],
+    }).realms[0].servers[0].sessions[0];
+    const rebootedOpen = new URLSearchParams(new URL(unifiedTerminalURL("https://terminal.example/", rebooted.handles.control, rebooted)).hash.slice(1));
+    assert.equal(rebootedOpen.get("history"), "5000", "unifiedTerminalURL did not honor stable scrollback override across reboot");
+    const rebootedAdopt = new URLSearchParams(new URL(unifiedAdoptURL("https://terminal.example/", { name: rebooted.name, draftScope: rebooted.draftScope, aliases: rebooted.aliases })).hash.slice(1));
+    assert.equal(rebootedAdopt.get("history"), "5000", "unifiedAdoptURL did not honor stable scrollback override across reboot");
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
 }
 
 // Blocked-row wording and adoption refusal wording are closed sets; an
