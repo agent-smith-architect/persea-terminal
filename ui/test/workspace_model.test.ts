@@ -523,6 +523,20 @@ const six: WorkspaceNode = split("row", [
   const resetPartial = applyStoredWeights(nestedOverridden, extractSplitWeights(nestedSaved));
   const topLeftReset = nodeAt(resetPartial, [0]);
   assert.deepEqual(topLeftReset?.kind === "split" ? topLeftReset.weights : [], [50, 50], "surviving seam must restore saved 50/50 weights even when sibling subtree changed");
+
+  // replaceLeafSession preserves aliasHint/role by default (in-place switch/rename)
+  // and clears them when preserveMetadata=false (anchor promotion to a sibling tab).
+  const labeledTree = split("row", [leaf(sel("a"), "offer", "PROD-DB", "db"), leaf(sel("b"))], [50, 50]);
+  const keptMeta = expectOk(replaceLeafSession(labeledTree, [0], sel("a-renamed")), "replaceLeafSession default preserves metadata");
+  const keptLeaf = nodeAt(keptMeta, [0]);
+  assert.equal(keptLeaf?.kind === "leaf" ? keptLeaf.aliasHint : undefined, "PROD-DB");
+  assert.equal(keptLeaf?.kind === "leaf" ? keptLeaf.role : undefined, "db");
+
+  const promotedMeta = expectOk(replaceLeafSession(labeledTree, [0], sel("c"), false), "replaceLeafSession preserveMetadata=false clears metadata");
+  const promotedLeaf = nodeAt(promotedMeta, [0]);
+  assert.equal(promotedLeaf?.kind === "leaf" ? promotedLeaf.session.name : undefined, "c");
+  assert.equal(promotedLeaf?.kind === "leaf" ? promotedLeaf.aliasHint : undefined, undefined, "promoted sibling must not inherit departing anchor aliasHint");
+  assert.equal(promotedLeaf?.kind === "leaf" ? promotedLeaf.role : undefined, undefined, "promoted sibling must not inherit departing anchor role");
 }
 
 process.stdout.write("workspace_model.test: PASS\n");

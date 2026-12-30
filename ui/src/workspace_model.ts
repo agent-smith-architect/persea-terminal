@@ -436,12 +436,25 @@ export function legalDockZones(root: WorkspaceNode, fromKey: string, toKey: stri
 }
 
 // Replaces the session selector at `path` in place while keeping position,
-// weights, onMissing, and aliasHint. Refuses duplicate sessions via validation.
-export function replaceLeafSession(root: WorkspaceNode, path: NodePath, session: SessionSelector): WorkspaceResult<WorkspaceNode> {
+// weights, and onMissing. Pass `preserveMetadata = false` when promoting a
+// different session into the slot (so the departing session's aliasHint and
+// role are not inherited by an unrelated session).
+export function replaceLeafSession(
+  root: WorkspaceNode,
+  path: NodePath,
+  session: SessionSelector,
+  preserveMetadata = true,
+): WorkspaceResult<WorkspaceNode> {
   const target = nodeAt(root, path);
   if (target === undefined) return refuse({ code: "path_not_found", path: pathLabel(path) });
   if (target.kind !== "leaf") return refuse({ code: "wrong_node_kind", path: pathLabel(path), expected: "leaf" });
-  return validated(replaceAt(root, path, leaf(session, target.onMissing, target.aliasHint, target.role)));
+  return validated(replaceAt(
+    root,
+    path,
+    preserveMetadata
+      ? leaf(session, target.onMissing, target.aliasHint, target.role)
+      : leaf(session, target.onMissing),
+  ));
 }
 
 export type WorkspaceLayoutPreset = "side-by-side" | "stacked" | "main-stack" | "grid";

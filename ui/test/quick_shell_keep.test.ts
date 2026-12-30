@@ -19,6 +19,13 @@ import {
   type KeptSession,
 } from "../src/quick_shell_keep";
 import { WorkspaceAPIError, type WorkspaceRecord } from "../src/workspace_api";
+import {
+  WORKSPACE_STACK_MEMBER_CAP,
+  addTabToSlot,
+  reconcileWorkspaceStacks,
+  resetWorkspaceStacksMemoryCacheForTests,
+  writeStoredWorkspaceStacks,
+} from "../src/workspace_stacks";
 import { extractSplitWeights, leaf, leafEntries, sessionKey, split, splitLeaf, type WorkspaceNode } from "../src/workspace_model";
 
 declare const process: { exitCode: number };
@@ -302,6 +309,25 @@ async function savedWorkspace(): Promise<void> {
   at = server({ ports: { workspaceBlock: () => "unsaved" } });
   equal((await keep(at)).message, "Kept as api. Not added to Beta: it has unsaved changes. Finish from the Dashboard.", "edited here in the meantime");
   equal(at.calls.updates.length, 0, "the edits stay valid");
+
+  // H5: Saved workspace at WORKSPACE_STACK_MEMBER_CAP (12) including device-local stacked tabs
+  // must refuse adding a 13th session instead of silently dropping an existing tab.
+  resetWorkspaceStacksMemoryCacheForTests();
+  const betaTree = row(2);
+  let betaStacks = reconcileWorkspaceStacks(betaTree);
+  const w1Key = sessionKey({ realm: REALM, server: SERVER, name: "w1" });
+  for (let i = 3; i <= WORKSPACE_STACK_MEMBER_CAP; i += 1) {
+    betaStacks = addTabToSlot(betaStacks, w1Key, { realm: REALM, server: SERVER, name: `w${i}` }, false)!;
+  }
+  writeStoredWorkspaceStacks({ kind: "saved", id: "id-Beta" }, betaStacks);
+  at = server({ records: [workspace("Beta", betaTree)] });
+  equal(
+    (await keep(at)).message,
+    `Kept as api. Not added to Beta: it already has ${WORKSPACE_STACK_MEMBER_CAP} sessions open including stacked tabs. Finish from the Dashboard.`,
+    "saved workspace at 12-member stack cap refuses 13th session",
+  );
+  equal(at.calls.updates.length, 0, "12-member stack cap refuses without PUT");
+  resetWorkspaceStacksMemoryCacheForTests();
 }
 
 /** The open workspace: a live layout, the saved one, and the sizes that only this device has. */

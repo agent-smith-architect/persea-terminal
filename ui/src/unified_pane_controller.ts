@@ -252,6 +252,8 @@ export type UnifiedPaneHostPolicy = Readonly<{
   focusSibling?: (session: DashboardSession) => void;
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  canOpenSessionAsTab?: (session: DashboardSession) => boolean;
+  openSessionAsTab?: (session: DashboardSession) => void;
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
@@ -361,6 +363,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   focusSibling?: (session: DashboardSession) => void;
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  canOpenSessionAsTab?: (session: DashboardSession) => boolean;
+  openSessionAsTab?: (session: DashboardSession) => void;
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
@@ -481,6 +485,8 @@ export class UnifiedPaneController {
       ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
       ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
       ...(options.splitSession ? { splitSession: options.splitSession } : {}),
+      ...(options.canOpenSessionAsTab ? { canOpenSessionAsTab: options.canOpenSessionAsTab } : {}),
+      ...(options.openSessionAsTab ? { openSessionAsTab: options.openSessionAsTab } : {}),
       ...(options.beforeSessionSwitch ? { beforeSessionSwitch: options.beforeSessionSwitch } : {}),
       ...(options.onHandleConsumed ? { onHandleConsumed: options.onHandleConsumed } : {}),
       ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
@@ -549,6 +555,8 @@ export class UnifiedPaneController {
         ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
         ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
         ...(options.splitSession ? { splitSession: options.splitSession } : {}),
+        ...(options.canOpenSessionAsTab ? { canOpenSessionAsTab: options.canOpenSessionAsTab } : {}),
+        ...(options.openSessionAsTab ? { openSessionAsTab: options.openSessionAsTab } : {}),
         ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
         ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
         ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
@@ -994,6 +1002,8 @@ export class UnifiedPaneController {
       ...(next.focusSibling ? { focusSibling: next.focusSibling } : {}),
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
+      ...(next.canOpenSessionAsTab ? { canOpenSessionAsTab: next.canOpenSessionAsTab } : {}),
+      ...(next.openSessionAsTab ? { openSessionAsTab: next.openSessionAsTab } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
@@ -1019,6 +1029,11 @@ export class UnifiedPaneController {
   hasVolatileComposerContent(): boolean {
     if (this.disposed) return false;
     return this.page.hasVolatileComposerContent();
+  }
+
+  confirmDiscardVolatileComposer(action: "switch" | "leave", targetLabel?: string): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(true);
+    return this.page.confirmDiscardVolatileComposer(action, targetLabel);
   }
 
   captureSleepFrame(): SleepSnapshotFrame | undefined {

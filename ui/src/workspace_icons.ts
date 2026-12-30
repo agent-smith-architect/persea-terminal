@@ -20,6 +20,7 @@ const STAR_PATH = "M12 3.8l2.55 5.17 5.7.83-4.12 4.02.97 5.68L12 16.82 6.9 19.5l
 const SORT_PATH = "M8 6v12 M4.5 9.5L8 6l3.5 3.5 M16 18V6 M12.5 14.5L16 18l3.5-3.5";
 const SPLIT_RIGHT_PATH = "M4.5 5.5h15a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M12 5.5v13";
 const SPLIT_BELOW_PATH = "M4.5 5.5h15a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M3.5 12h17";
+const OPEN_AS_TAB_PATH = "M4.5 5.5h15a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z M3.5 9.5h17 M11 5.5v4 M12 12v4 M10 14h4";
 const PREVIEW_EYE_PATH = "M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z M12 14.8a2.8 2.8 0 1 0 0-5.6 2.8 2.8 0 0 0 0 5.6z";
 const MOON_PATH = "M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z";
 const CHECK_PATH = "M5.5 12.5l4.2 4.2L18.5 7.5";
@@ -151,6 +152,10 @@ export function splitRightIcon(className?: string, doc: Document = document): SV
 
 export function splitBelowIcon(className?: string, doc: Document = document): SVGSVGElement {
   return createStrokeIcon(SPLIT_BELOW_PATH, "persea-ui-icon persea-ui-icon--split-below", className, doc);
+}
+
+export function openAsTabIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(OPEN_AS_TAB_PATH, "persea-ui-icon persea-ui-icon--open-as-tab", className, doc);
 }
 
 export function previewEyeIcon(className?: string, doc: Document = document): SVGSVGElement {

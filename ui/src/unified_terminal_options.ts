@@ -169,6 +169,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
     focusSibling?(session: DashboardSession): void;
     canSplitSession?(session: DashboardSession, direction: "row" | "column"): boolean;
     splitSession?(session: DashboardSession, direction: "row" | "column"): void;
+    canOpenSessionAsTab?(session: DashboardSession): boolean;
+    openSessionAsTab?(session: DashboardSession): void;
     loadWorkspaces?(signal: AbortSignal): Promise<readonly WorkspaceRecord[]>;
     workspaceNamesForSession?(session: DashboardSession): readonly string[];
     activeWorkspaceLabel?(): string | undefined;
