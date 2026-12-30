@@ -23,7 +23,7 @@ const entries = [
   "unified_key_bar", "unified_keyboard_baseline", "unified_pane_controller", "unified_refusal_notice",
   "unified_themes", "unified_touch_tap_policy", "usage_gauge", "viewport_meta",
   "workspace_failure_policy", "workspace_inventory", "workspace_model", "workspace_navigation",
-  "workspace_save_queue", "workspace_sleep_preferences", "workspace_url",
+  "workspace_save_queue", "workspace_sleep_preferences", "workspace_slot_keys", "workspace_url",
 ];
 
 async function main() {

@@ -36,8 +36,8 @@ import {
 import { UNIFIED_TAKEOVER_REASONS, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice, type UnifiedCloseClass, type UnifiedInventoryDetail } from "./unified_close_policy";
 import type { TakeoverUIState } from "./unified_terminal_options";
 import {
-  DIVIDER_NUDGE_STEP, canMoveLeaf, dragDivider, leafEntries, legalDockZones, normalizeWeights, nudgeDivider, pathLabel, splitChildSignatures, validateWorkspaceTree, workspaceRefusalMessage,
-  type DockZone, type NodePath, type OnMissing, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceSplit,
+  DIVIDER_NUDGE_STEP, canMoveLeaf, dragDivider, leafEntries, legalDockZones, normalizeWeights, nudgeDivider, pathLabel, sameSession, splitChildSignatures, validateWorkspaceTree, workspaceRefusalMessage,
+  type DockZone, type NodePath, type OnMissing, type SessionSelector, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceSplit,
 } from "./workspace_model";
 
 // --- Per-pane state. Resolution states are workspace-owned;
@@ -258,12 +258,18 @@ export type SleepPresentationConfig = Readonly<{
   resolveFontMode?: (cell: WorkspaceCell) => ResolvedTerminalFont;
 }>;
 
+// Durable placement key anchored on a workspace tree leaf (independent of
+// whichever session is currently displayed inside that slot).
+export type SlotKey = string;
+
 export type WorkspaceCell = Readonly<{
-  key: string;
+  key: SlotKey;
   leaf: WorkspaceLeaf;
+  activeSession: SessionSelector;
   element: HTMLElement;
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
+  setActiveSession(session: SessionSelector): void;
   setIdentity(identity: PaneIdentity): void;
   setState(state: PaneState): void;
   setTakeoverStatus(state: TakeoverUIState): void;
@@ -367,8 +373,9 @@ class CellView implements WorkspaceCell {
   private readonly hint = element("span", "ws-cell__hint");
   private readonly scope = element("span", "ws-cell__scope");
   private readonly sleepToken = nextSleepCellToken++;
-  private currentKey: string;
+  private currentKey: SlotKey;
   private currentLeaf: WorkspaceLeaf;
+  private currentActiveSession: SessionSelector;
   private currentIdentity: PaneIdentity;
   private hasExplicitIdentity = false;
   private current: PaneState = Object.freeze({ kind: "resolving" });
@@ -397,12 +404,14 @@ class CellView implements WorkspaceCell {
   ) {
     this.currentKey = key;
     this.currentLeaf = leaf;
+    this.currentActiveSession = leaf.session;
     const { session } = this.currentLeaf;
     this.currentIdentity = Object.freeze({
       ...(leaf.aliasHint ? { alias: leaf.aliasHint } : {}),
       name: session.name,
       scope: `${session.realm} · ${session.server}`,
     });
+    this.element.dataset.wsSlot = key;
     this.element.dataset.wsSession = session.name;
     this.dragGrip.type = "button";
     this.dragGrip.tabIndex = -1;
@@ -478,8 +487,9 @@ class CellView implements WorkspaceCell {
     this.setState(this.current);
   }
 
-  get key(): string { return this.currentKey; }
+  get key(): SlotKey { return this.currentKey; }
   get leaf(): WorkspaceLeaf { return this.currentLeaf; }
+  get activeSession(): SessionSelector { return this.currentActiveSession; }
   setAgentBadge(badge: PaneAgentBadge | undefined): void {
     if (!badge) {
       this.agentBadge.hidden = true;
@@ -503,8 +513,18 @@ class CellView implements WorkspaceCell {
 
   state(): PaneState { return this.current; }
 
-  setKey(nextKey: string): void {
+  setKey(nextKey: SlotKey): void {
     this.currentKey = nextKey;
+    this.element.dataset.wsSlot = nextKey;
+  }
+
+  setActiveSession(session: SessionSelector): void {
+    const changed = !sameSession(this.currentActiveSession, session);
+    this.currentActiveSession = Object.freeze({ ...session });
+    this.element.dataset.wsSession = session.name;
+    if (changed) {
+      this.renderZoomButton();
+    }
   }
 
   setZoomedState(zoomed: boolean): void {
@@ -518,8 +538,8 @@ class CellView implements WorkspaceCell {
     if (switched) {
       this.element.dataset.wsSwitched = "true";
       this.switchedTag.title = viewingName
-        ? `Viewing ${viewingName} instead of saved ${this.currentLeaf.session.name}`
-        : `Viewing a different session than saved ${this.currentLeaf.session.name}`;
+        ? `Viewing ${viewingName} instead of saved ${this.currentActiveSession.name}`
+        : `Viewing a different session than saved ${this.currentActiveSession.name}`;
     } else {
       delete this.element.dataset.wsSwitched;
       this.switchedTag.removeAttribute("title");
@@ -528,8 +548,8 @@ class CellView implements WorkspaceCell {
 
   private renderZoomButton(): void {
     const label = this.zoomed
-      ? `Restore pane grid (${this.currentLeaf.session.name})`
-      : `Maximize pane ${this.currentLeaf.session.name}`;
+      ? `Restore pane grid (${this.currentActiveSession.name})`
+      : `Maximize pane ${this.currentActiveSession.name}`;
     this.zoomBtn.setAttribute("aria-label", label);
     this.zoomBtn.setAttribute("aria-pressed", String(this.zoomed));
     this.zoomBtn.title = this.zoomed ? "Restore pane grid (Alt+Shift+F6, then Z)" : "Maximize pane (Alt+Shift+F6, then Z)";
@@ -537,26 +557,32 @@ class CellView implements WorkspaceCell {
   }
 
   setLeaf(leaf: WorkspaceLeaf): void {
-    const prevName = this.currentLeaf.session.name;
+    const prevLeafSession = this.currentLeaf.session;
+    const activeMatchedPrevLeaf = sameSession(this.currentActiveSession, prevLeafSession);
     this.currentLeaf = leaf;
     const { session } = leaf;
-    this.element.dataset.wsSession = session.name;
-    if (!this.hasExplicitIdentity || prevName !== session.name) {
-      this.currentIdentity = Object.freeze({
-        ...(leaf.aliasHint ? { alias: leaf.aliasHint } : {}),
-        name: session.name,
-        scope: `${session.realm} · ${session.server}`,
-      });
-      this.hasExplicitIdentity = false;
-    } else if (leaf.aliasHint && this.currentIdentity.alias !== leaf.aliasHint) {
-      this.currentIdentity = Object.freeze({
-        alias: leaf.aliasHint,
-        name: session.name,
-        scope: `${session.realm} · ${session.server}`,
-      });
+    if (activeMatchedPrevLeaf) {
+      this.currentActiveSession = session;
+      this.element.dataset.wsSession = session.name;
     }
-    this.applyIdentityToDom();
-    this.renderZoomButton();
+    if (sameSession(this.currentActiveSession, session)) {
+      if (!this.hasExplicitIdentity || prevLeafSession.name !== session.name) {
+        this.currentIdentity = Object.freeze({
+          ...(leaf.aliasHint ? { alias: leaf.aliasHint } : {}),
+          name: session.name,
+          scope: `${session.realm} · ${session.server}`,
+        });
+        this.hasExplicitIdentity = false;
+      } else if (leaf.aliasHint && this.currentIdentity.alias !== leaf.aliasHint) {
+        this.currentIdentity = Object.freeze({
+          alias: leaf.aliasHint,
+          name: session.name,
+          scope: `${session.realm} · ${session.server}`,
+        });
+      }
+      this.applyIdentityToDom();
+      this.renderZoomButton();
+    }
   }
 
   setIdentity(identity: PaneIdentity): void {

@@ -63,7 +63,7 @@ import {
 } from "./workspace_model";
 import {
   WorkspaceLayoutView, paneStateFromClose, paneStateFromProjection, paneStateCopy, renderWorkspacePhoneState, renderWorkspaceUnavailable, workspacePosture, workspaceRefusalNotice,
-  type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
+  type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type SlotKey, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
@@ -969,6 +969,7 @@ function renderPhone(root: HTMLElement, name: string, arrangement: WorkspaceNode
 type PaneRuntime = {
   readonly cell: WorkspaceCell;
   leaf: WorkspaceLeaf;
+  activeSession: SessionSelector;
   controller?: UnifiedPaneController;
   identity?: ResolvedPaneIdentity;
   committedIncarnation?: string;
@@ -2405,7 +2406,7 @@ export class WorkspacePage {
     for (const entry of entries) {
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (sleepingKeys.has(entry.key)) {
         cell.setState(Object.freeze({ kind: "sleeping", loading: true }));
@@ -2472,6 +2473,7 @@ export class WorkspacePage {
         const pane: PaneRuntime = {
           cell,
           leaf: entry.leaf,
+          activeSession: entry.leaf.session,
           controller: handoff.controller,
           identity: handoff.identity,
           columns: liveSnap.columns,
@@ -2505,7 +2507,7 @@ export class WorkspacePage {
         }
         continue;
       }
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       cell.setState(Object.freeze({ kind: "resolving" }));
       newTargets.push({ entry, pane });
@@ -2830,6 +2832,31 @@ export class WorkspacePage {
     this.syncPanePickerVisibility();
   }
 
+  private paneTargetSelector(pane: PaneRuntime): SessionSelector {
+    return pane.activeSession;
+  }
+
+  private paneLiveSelector(pane: PaneRuntime): SessionSelector {
+    return pane.identity?.selector ?? pane.activeSession;
+  }
+
+  private paneTargetLeaf(pane: PaneRuntime): WorkspaceLeaf {
+    if (sameSession(pane.activeSession, pane.leaf.session)) return pane.leaf;
+    return Object.freeze({
+      kind: "leaf" as const,
+      session: pane.activeSession,
+      onMissing: pane.leaf.onMissing,
+    });
+  }
+
+  private syncPaneAnchorLeaf(pane: PaneRuntime, nextLeaf: WorkspaceLeaf): void {
+    const activeMatchedPrevAnchor = sameSession(pane.activeSession, pane.leaf.session);
+    pane.leaf = nextLeaf;
+    if (activeMatchedPrevAnchor) {
+      pane.activeSession = nextLeaf.session;
+    }
+  }
+
   private paneIdentityFor(leaf: WorkspaceLeaf, snapshot?: InventorySnapshot): PaneIdentity {
     const snap = snapshot ?? this.inventory.latest();
     const alias = leaf.aliasHint ?? globalAliasForSelector(snap, leaf.session);
@@ -2841,7 +2868,7 @@ export class WorkspacePage {
   }
 
   private syncPaneIdentity(pane: PaneRuntime, snapshot?: InventorySnapshot): void {
-    pane.cell.setIdentity(this.paneIdentityFor(pane.leaf, snapshot));
+    pane.cell.setIdentity(this.paneIdentityFor(this.paneTargetLeaf(pane), snapshot));
   }
 
   private syncAllPaneIdentities(snapshot?: InventorySnapshot): void {
@@ -2855,8 +2882,9 @@ export class WorkspacePage {
   private resolveSleepFontMode = (cell: WorkspaceCell): ResolvedTerminalFont => {
     const prefs = this.preferences.snapshot().preferences;
     const snap = this.inventory.latest();
-    const resolved = snap ? resolveLeaf(snap, cell.leaf.session) : undefined;
-    const stableKey = stableSessionPreferenceKey(cell.leaf.session.realm, cell.leaf.session.server, cell.leaf.session.name);
+    const session = cell.activeSession;
+    const resolved = snap ? resolveLeaf(snap, session) : undefined;
+    const stableKey = stableSessionPreferenceKey(session.realm, session.server, session.name);
     const legacyKey = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
     const context = this.currentFontScopeContext();
     const scope = stableKey ? terminalFontScope(stableKey, context) : undefined;
@@ -2881,12 +2909,12 @@ export class WorkspacePage {
   }
 
   private paneDisplayLabel(pane: PaneRuntime): string {
-    const identity = this.paneIdentityFor(pane.leaf);
+    const identity = this.paneIdentityFor(this.paneTargetLeaf(pane));
     return identity.alias ?? identity.name;
   }
 
   private paneIsSwitched(pane: PaneRuntime): boolean {
-    return pane.identity !== undefined && !sameSession(pane.identity.selector, pane.leaf.session);
+    return pane.identity !== undefined && !sameSession(pane.identity.selector, pane.activeSession);
   }
 
   private switchedPaneToSave(): PaneRuntime | undefined {
@@ -2989,10 +3017,11 @@ export class WorkspacePage {
       : undefined;
     const pills = entries.map((entry, index) => {
       const pane = this.panes.get(entry.key);
+      const activeSession = pane ? this.paneTargetSelector(pane) : entry.leaf.session;
       const pill = element("button", "ws-pane-pill");
       pill.type = "button";
       pill.dataset.wsPaneKey = entry.key;
-      pill.dataset.wsSession = entry.leaf.session.name;
+      pill.dataset.wsSession = activeSession.name;
       const isDesignated = entry.key === this.designated;
       if (isDesignated) pill.dataset.wsDesignated = "true";
       if (zoomedKey === entry.key) pill.dataset.wsZoomed = "true";
@@ -3018,10 +3047,10 @@ export class WorkspacePage {
       } else if (state.kind === "sleeping") {
         pill.dataset.wsSleeping = "true";
         pill.append(element("span", "ws-pane-pill__tag", "\u263e"));
-        pill.title = `${label} — Sleeping · ${entry.leaf.session.realm} · ${entry.leaf.session.server}`;
+        pill.title = `${label} — Sleeping · ${activeSession.realm} · ${activeSession.server}`;
         pill.setAttribute("aria-label", `${label}, Sleeping`);
       } else {
-        pill.title = `${label} — ${copy.headline} · ${entry.leaf.session.realm} · ${entry.leaf.session.server}`;
+        pill.title = `${label} — ${copy.headline} · ${activeSession.realm} · ${activeSession.server}`;
         pill.setAttribute("aria-label", `${label}, ${copy.headline}`);
       }
       pill.setAttribute("aria-pressed", String(isDesignated));
@@ -3237,7 +3266,7 @@ export class WorkspacePage {
   private paneActivityFreshness(pane: PaneRuntime | undefined): OutputFreshness {
     const snapshot = this.inventory.latest();
     if (!pane || !snapshot) return "unknown";
-    const selector = pane.identity?.selector ?? pane.leaf.session;
+    const selector = this.paneLiveSelector(pane);
     const resolved = resolveLeaf(snapshot, selector);
     if (resolved.kind !== "resolved") return "unknown";
     return outputFreshness(resolved.session.outputActivity);
@@ -3247,7 +3276,7 @@ export class WorkspacePage {
     if (pane.identity?.incarnationKey) return pane.identity.incarnationKey;
     const snap = snapshot ?? this.inventory.latest();
     if (!snap) return undefined;
-    const resolved = resolveLeaf(snap, pane.leaf.session);
+    const resolved = resolveLeaf(snap, pane.activeSession);
     if (resolved.kind !== "resolved") return undefined;
     if (pane.sleepTarget && resolved.identity.sessionId !== pane.sleepTarget.sessionId) {
       return undefined;
@@ -4465,7 +4494,7 @@ export class WorkspacePage {
     if (sleepingDestSelectors.length > 0) {
       this.retireParkedMatching((entry) => {
         if (claimedPoolKeys.has(entry.poolKey)) return false;
-        const sel = entry.pane.identity?.selector ?? entry.pane.leaf.session;
+        const sel = this.paneLiveSelector(entry.pane);
         return sleepingDestSelectors.some((targetSel) => sameSession(sel, targetSel));
       });
     }
@@ -4482,7 +4511,7 @@ export class WorkspacePage {
       if (claimedOldKeys.has(oldKey)) continue;
       const pane = this.panes.get(oldKey);
       const sleepingInDest = pane !== undefined && sleepingDestSelectors.some((targetSel) =>
-        sameSession(pane.identity?.selector ?? pane.leaf.session, targetSel),
+        sameSession(this.paneLiveSelector(pane), targetSel),
       );
       const canCoolPool = !coarse
         && !sleepingInDest
@@ -4537,7 +4566,7 @@ export class WorkspacePage {
       // started in the departing workspace so a reused controller cannot switch
       // the destination slot to a different session after the workspace changes.
       pane.controller?.cancelPendingAuthority();
-      pane.leaf = nextLeaf;
+      this.syncPaneAnchorLeaf(pane, nextLeaf);
       this.panes.set(newKey, pane);
       if (previousDesignated === oldKey) nextDesignated = newKey;
     }
@@ -4553,7 +4582,7 @@ export class WorkspacePage {
         continue;
       }
       const pane = poolEntry.pane;
-      pane.leaf = nextLeaf;
+      this.syncPaneAnchorLeaf(pane, nextLeaf);
       this.panes.set(newKey, pane);
       restoredPooledPanes.push({ pane, parkedAt: poolEntry.lastUsedAt });
     }
@@ -4608,7 +4637,7 @@ export class WorkspacePage {
       if (matchedDestKeys.has(entry.key)) continue;
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (destSleepingKeys.has(entry.key)) {
         sleepingTargets.push(pane);
@@ -4773,7 +4802,7 @@ export class WorkspacePage {
       ?? [...this.panes.values()].find((pane) => pane.controller && !pane.controller.state().disposed)
       ?? this.panes.values().next().value;
     if (!activePane) return;
-    const selector = activePane.identity?.selector ?? activePane.leaf.session;
+    const selector = this.paneLiveSelector(activePane);
     const nextLeaf = leaf(selector);
     const nextKey = sessionKey(selector);
     const nextTree: WorkspaceNode = nextLeaf;
@@ -4797,6 +4826,8 @@ export class WorkspacePage {
       view.rekeyCells([{ oldKey, newKey: nextKey, nextLeaf }]);
       this.panes.delete(oldKey);
       activePane.leaf = nextLeaf;
+      activePane.activeSession = nextLeaf.session;
+      activePane.cell.setActiveSession(nextLeaf.session);
       this.panes.set(nextKey, activePane);
     }
     this.updateViewPreservingScroll(nextTree);
@@ -4826,7 +4857,7 @@ export class WorkspacePage {
     if (!surviving) {
       const cell = view.cell(nextKey);
       if (cell) {
-        const pane: PaneRuntime = { cell, leaf: nextLeaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+        const pane: PaneRuntime = { cell, leaf: nextLeaf, activeSession: nextLeaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
         this.panes.set(nextKey, pane);
         cell.setState(Object.freeze({ kind: "resolving" }));
         void this.attachAddedEntries([{ entry: leafEntries(nextTree)[0]!, pane }], this.navigationGeneration);
@@ -5073,7 +5104,7 @@ export class WorkspacePage {
   private resolveSleepPreviewTarget(pane: PaneRuntime, snapshot?: InventorySnapshot): SessionPreviewTarget | undefined {
     const snap = snapshot ?? this.inventory.latest();
     if (snap) {
-      const resolved = resolveLeaf(snap, pane.leaf.session);
+      const resolved = resolveLeaf(snap, pane.activeSession);
       if (resolved.kind === "resolved") {
         const target: SessionPreviewTarget = Object.freeze({
           realm: resolved.session.realm,
@@ -5136,7 +5167,7 @@ export class WorkspacePage {
         this.enqueueSleepPreview(pane, navGen, forceRefresh, immediate);
         return;
       }
-      const resolved = resolveLeaf(snap, pane.leaf.session);
+      const resolved = resolveLeaf(snap, pane.activeSession);
       const msg = resolved.kind === "missing"
         ? "This session is not running."
         : resolved.kind === "realm_unavailable"
@@ -5362,8 +5393,8 @@ export class WorkspacePage {
     pane.cell.setRetainedSleepSurface(false);
     pane.cell.mount.replaceChildren();
     this.retireParkedMatching((entry) => {
-      const sel = entry.pane.identity?.selector ?? entry.pane.leaf.session;
-      return sameSession(sel, pane.leaf.session);
+      const sel = this.paneLiveSelector(entry.pane);
+      return sameSession(sel, pane.activeSession);
     });
 
     if (liveFrame) {
@@ -5430,7 +5461,7 @@ export class WorkspacePage {
     // If the same session is already live in a sibling pane, focus that sibling
     // instead of attempting a duplicate attachment.
     for (const other of this.panes.values()) {
-      if (other !== pane && other.live && sameSession(other.identity?.selector ?? other.leaf.session, pane.leaf.session)) {
+      if (other !== pane && other.live && sameSession(this.paneLiveSelector(other), pane.activeSession)) {
         if (expectedIncarnationKey && other.identity?.incarnationKey !== expectedIncarnationKey) {
           continue;
         }
@@ -5467,7 +5498,7 @@ export class WorkspacePage {
     const snapshot = await this.paneSnapshot(pane, navGen, () => this.wakeIsCurrent(pane, navGen, wakeToken));
     if (!snapshot || !this.wakeIsCurrent(pane, navGen, wakeToken)) return;
     if (pane.wakeExpectedIncarnation) {
-      const resolved = resolveLeaf(snapshot, pane.leaf.session);
+      const resolved = resolveLeaf(snapshot, pane.activeSession);
       if (resolved.kind !== "resolved" || resolved.identity.incarnationKey !== pane.wakeExpectedIncarnation) {
         this.cancelWakeOnIncarnationMismatch(pane, snapshot, navGen);
         return;
@@ -5558,7 +5589,8 @@ export class WorkspacePage {
       && (expectedWakeToken === undefined || (this.wakingKeys.has(pane.cell.key) && pane.wakeToken === expectedWakeToken));
     if (!pane || pane.controller !== undefined || !canContinue()) return;
     const targetIncarnation = expectedIncarnationKey ?? pane.wakeExpectedIncarnation;
-    let resolution = resolveLeaf(snapshot, entry.leaf.session);
+    const targetLeaf = this.paneTargetLeaf(pane);
+    let resolution = resolveLeaf(snapshot, targetLeaf.session);
     if (targetIncarnation && (resolution.kind !== "resolved" || resolution.identity.incarnationKey !== targetIncarnation)) {
       if (this.wakingKeys.has(pane.cell.key) || pane.wakeExpectedIncarnation) {
         this.cancelWakeOnIncarnationMismatch(pane, snapshot, navGen);
@@ -5571,7 +5603,7 @@ export class WorkspacePage {
       this.schedulePanePickerRender();
       return;
     }
-    pane.cell.setState(resolutionPaneState(resolution, entry.leaf));
+    pane.cell.setState(resolutionPaneState(resolution, targetLeaf));
     this.schedulePanePickerRender();
     if (resolution.kind !== "resolved") return;
     let { session } = resolution;
@@ -5642,7 +5674,7 @@ export class WorkspacePage {
         return;
       }
       if (pane.controller !== undefined || !canContinue()) return;
-      const freshResolution = resolveLeaf(freshSnapshot, entry.leaf.session);
+      const freshResolution = resolveLeaf(freshSnapshot, targetLeaf.session);
       if (targetIncarnation && (freshResolution.kind !== "resolved" || freshResolution.identity.incarnationKey !== targetIncarnation)) {
         if (this.wakingKeys.has(pane.cell.key) || pane.wakeExpectedIncarnation) {
           this.cancelWakeOnIncarnationMismatch(pane, freshSnapshot, navGen);
@@ -5650,7 +5682,7 @@ export class WorkspacePage {
         return;
       }
       if (freshResolution.kind !== "resolved" || freshResolution.session.unified?.state !== "open") {
-        pane.cell.setState(resolutionPaneState(freshResolution, entry.leaf));
+        pane.cell.setState(resolutionPaneState(freshResolution, targetLeaf));
         this.schedulePanePickerRender();
         return;
       }
@@ -5942,6 +5974,8 @@ export class WorkspacePage {
     if (!view.rekeyCell(oldKey, newKey, nextEntry.leaf)) return false;
     this.panes.delete(oldKey);
     pane.leaf = nextEntry.leaf;
+    pane.activeSession = nextEntry.leaf.session;
+    pane.cell.setActiveSession(nextEntry.leaf.session);
     this.panes.set(newKey, pane);
     if (this.designated === oldKey) this.designated = newKey;
     this.workingTree = nextTree;
@@ -6054,6 +6088,10 @@ export class WorkspacePage {
     if (pane.identity && sameSession(pane.identity.selector, oldSelector)) {
       pane.identity = Object.freeze({ ...pane.identity, selector: nextSelector, sessionId: result.sessionId });
     }
+    if (sameSession(pane.activeSession, oldSelector)) {
+      pane.activeSession = nextSelector;
+      pane.cell.setActiveSession(nextSelector);
+    }
     const view = this.view;
     if (oldKey !== newKey && view && this.workingTree) {
       const nextWorking = rewriteTree(this.workingTree);
@@ -6061,7 +6099,7 @@ export class WorkspacePage {
       const livePane = this.panes.get(oldKey);
       if (nextWorking !== this.workingTree && nextEntry && livePane && view.rekeyCell(oldKey, newKey, nextEntry.leaf)) {
         this.panes.delete(oldKey);
-        livePane.leaf = nextEntry.leaf;
+        this.syncPaneAnchorLeaf(livePane, nextEntry.leaf);
         this.panes.set(newKey, livePane);
         if (this.designated === oldKey) this.designated = newKey;
         this.workingTree = nextWorking;
@@ -6102,6 +6140,10 @@ export class WorkspacePage {
       for (const entry of this.parkedPanes.values()) {
         if (entry.pane.identity && sameSession(entry.pane.identity.selector, oldSelector)) {
           entry.pane.identity = Object.freeze({ ...entry.pane.identity, selector: nextSelector, sessionId: result.sessionId });
+        }
+        if (sameSession(entry.pane.activeSession, oldSelector)) {
+          entry.pane.activeSession = nextSelector;
+          entry.pane.cell.setActiveSession(nextSelector);
         }
         if (sameSession(entry.pane.leaf.session, oldSelector)) {
           entry.pane.leaf = Object.freeze({ ...entry.pane.leaf, session: nextSelector });
@@ -6150,7 +6192,9 @@ export class WorkspacePage {
       initialSnapshotGeneration: resolution.snapshotGeneration,
       sessionName: session.name,
       snippets: this.snippets,
-      ...(pane.leaf.aliasHint ?? session.aliases[0]?.displayAlias ? { aliasLabel: pane.leaf.aliasHint ?? session.aliases[0]?.displayAlias } : {}),
+      ...((sameSession(pane.activeSession, pane.leaf.session) ? pane.leaf.aliasHint : undefined) ?? session.aliases[0]?.displayAlias
+        ? { aliasLabel: (sameSession(pane.activeSession, pane.leaf.session) ? pane.leaf.aliasHint : undefined) ?? session.aliases[0]?.displayAlias }
+        : {}),
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
@@ -6242,7 +6286,7 @@ export class WorkspacePage {
   private async createSession(pane: PaneRuntime): Promise<void> {
     const navGen = this.navigationGeneration;
     if (!this.paneCanAttach(pane, navGen)) return;
-    const { session } = pane.leaf;
+    const session = pane.activeSession;
     pane.cell.setState(Object.freeze({ kind: "resolving" }));
     this.renderPanePicker();
     let csrf: string;
@@ -8517,7 +8561,7 @@ export class WorkspacePage {
     for (const { oldKey, newKey, pane, nextLeaf } of rekeys) {
       if (!view.rekeyCell(oldKey, newKey, nextLeaf)) continue;
       this.panes.delete(oldKey);
-      pane.leaf = nextLeaf;
+      this.syncPaneAnchorLeaf(pane, nextLeaf);
       this.panes.set(newKey, pane);
       if (this.designated === oldKey) this.designated = newKey;
     }
@@ -8546,7 +8590,7 @@ export class WorkspacePage {
         continue;
       }
       const pane = matched.pane;
-      pane.leaf = entry.leaf;
+      this.syncPaneAnchorLeaf(pane, entry.leaf);
       this.panes.set(entry.key, pane);
       restoredPooledPanes.push({ pane, parkedAt: matched.lastUsedAt });
     }
@@ -8595,10 +8639,10 @@ export class WorkspacePage {
     const navGen = this.navigationGeneration;
     for (const entry of verdict.value) {
       const existing = this.panes.get(entry.key);
-      if (existing) { existing.leaf = entry.leaf; continue; }
+      if (existing) { this.syncPaneAnchorLeaf(existing, entry.leaf); continue; }
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (currentSleepingKeys.has(entry.key)) {
         this.hydrateSleepingPane(pane, this.inventory.latest(), navGen, false);
@@ -8876,8 +8920,9 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         getSourceContext: () => {
           const activePane = this.designated ? this.panes.get(this.designated) : undefined;
-          const realm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
-          const server = activePane?.identity?.selector.server ?? activePane?.leaf.session.server;
+          const liveSel = activePane ? this.paneLiveSelector(activePane) : undefined;
+          const realm = liveSel?.realm;
+          const server = liveSel?.server;
           const sourceBinding = activePane?.controller?.currentSourceBinding();
           let panePath: string | undefined;
           let panePathLossy: boolean | undefined;
@@ -9223,8 +9268,10 @@ export class WorkspacePage {
           if (pane.controller.capabilityMode() !== "control") continue;
           const id = targetIdForPane(paneKey, pane);
           if (!id) continue;
-          const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
-          const name = pane.leaf.aliasHint || pane.identity?.selector.name || pane.leaf.session.name || paneKey;
+          const liveSel = this.paneLiveSelector(pane);
+          const realm = liveSel.realm;
+          const anchorAlias = sameSession(pane.activeSession, pane.leaf.session) ? pane.leaf.aliasHint : undefined;
+          const name = anchorAlias || liveSel.name || paneKey;
           const label = realm ? `${name} (${realm})` : name;
           out.push(Object.freeze({ id, label, ...(realm ? { realm } : {}) }));
         }
@@ -9345,7 +9392,7 @@ export class WorkspacePage {
     if (target) return target.realm;
     const pane = (this.designated ? this.panes.get(this.designated) : undefined)
       ?? this.activePaneForSplit();
-    return pane?.identity?.selector.realm ?? pane?.leaf.session.realm;
+    return pane ? this.paneLiveSelector(pane).realm : undefined;
   }
 
   /** The operator went to a pane or a quick shell, so an agent reference goes to its Composer. */
@@ -9379,7 +9426,7 @@ export class WorkspacePage {
     if (!pane?.controller || pane.controller.state().disposed || pane.controller.capabilityMode() !== "control") {
       return undefined;
     }
-    const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
+    const realm = this.paneLiveSelector(pane).realm;
     if (!realm) return undefined;
     const source = pane.controller.activeSource();
     return Object.freeze({ realm, ...(source ? { source } : {}), scope });
@@ -9531,7 +9578,7 @@ export class WorkspacePage {
         return resolved.session;
       }
     }
-    const resolved = resolveLeaf(snap, pane.leaf.session);
+    const resolved = resolveLeaf(snap, pane.activeSession);
     if (resolved.kind !== "resolved") return undefined;
     if (pane.sleepTarget && resolved.identity.sessionId !== pane.sleepTarget.sessionId) {
       return undefined;
@@ -10030,7 +10077,7 @@ export class WorkspacePage {
     if (!drawer) return;
     this.agentsMenu?.close(false);
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
-    const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
+    const activeRealm = activePane ? this.paneLiveSelector(activePane).realm : undefined;
     const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
     const preferredSide = !drawer.isOpen
       ? this.placeSidePanelOnOpen("files", drawer.homeSide, est, { pane: activePane })
@@ -10043,7 +10090,7 @@ export class WorkspacePage {
     if (!drawer) return;
     this.agentsMenu?.close(false);
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
-    const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
+    const activeRealm = activePane ? this.paneLiveSelector(activePane).realm : undefined;
     const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
     const preferredSide = !drawer.isOpen
       ? this.placeSidePanelOnOpen("notes", drawer.homeSide, est, { pane: activePane })
