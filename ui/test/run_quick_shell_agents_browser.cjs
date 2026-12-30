@@ -616,7 +616,9 @@ async function answerRefs(page) {
 
 // Every Composer with text in it: a pane by its session, a quick shell by its tab.
 const drafts = (page) => page.evaluate((selector) => {
-  const tabs = [...document.querySelectorAll('.persea-quick-shell__tablist [role="tab"]')].map((tab) => tab.getAttribute("aria-controls"));
+  const tabs = [...document.querySelectorAll('.persea-quick-shell button.persea-quick-shell__tab[role="tab"]')]
+    .sort((a, b) => Number(a.closest(".persea-quick-shell__tab-item")?.dataset.tabIndex ?? 0) - Number(b.closest(".persea-quick-shell__tab-item")?.dataset.tabIndex ?? 0))
+    .map((tab) => tab.getAttribute("aria-controls"));
   return Object.fromEntries([...document.querySelectorAll(selector)].filter((node) => node.value !== "").map((node) => {
     const shell = node.closest(".persea-quick-shell__pane");
     return [shell ? `tab ${tabs.indexOf(shell.id) + 1}` : node.closest(".ws-cell")?.dataset.wsSession ?? "terminal", node.value];
@@ -680,8 +682,8 @@ async function insertInWorkspace(browser, fixture, watched) {
     const refs = await answerRefs(page);
     await openWorkspace(page, origin);
     await openDrawerFrom(page, "button.ws-workspace-quick-shell");
-    const tabs = page.locator(`${DRAWER} .persea-quick-shell__tablist [role="tab"]`);
-    const shell = async (n) => page.locator(`#${await tabs.nth(n - 1).getAttribute("aria-controls")}`);
+    const tabs = page.locator(`${DRAWER} button.persea-quick-shell__tab[role="tab"]`);
+    const shell = async (n) => page.locator(`#${await page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-tab-index="${n}"] > button[role="tab"]`).getAttribute("aria-controls")}`);
 
     // A draft with the cursor in its middle, and a click on the header in between.
     await write(page.locator(SHELL_PANES), "ask  about it", 4);
@@ -1685,10 +1687,14 @@ async function insertWithoutPane(browser, fixture, watched) {
 const marks = (page) => page.evaluate(() => {
   const on = (selector) => [...document.querySelectorAll(selector)];
   const tabs = on(".persea-quick-shell__tab-item");
-  const ids = tabs.map((tab) => tab.querySelector('[role="tab"]').getAttribute("aria-controls"));
+  const numOf = (tab) => Number(tab.dataset.tabIndex ?? 0);
+  const paneNum = (pane) => {
+    const tab = tabs.find((item) => item.querySelector('[role="tab"]')?.getAttribute("aria-controls") === pane.id);
+    return tab ? numOf(tab) : 0;
+  };
   return {
-    tabs: tabs.flatMap((tab, index) => (tab.dataset.qsAgentPreview === "true" ? [index + 1] : [])),
-    panes: on('.persea-quick-shell__pane[data-qs-agent-preview="true"]').map((pane) => ids.indexOf(pane.id) + 1),
+    tabs: tabs.filter((tab) => tab.dataset.qsAgentPreview === "true").map(numOf).sort((a, b) => a - b),
+    panes: on('.persea-quick-shell__pane[data-qs-agent-preview="true"]').map(paneNum).sort((a, b) => a - b),
     button: on('button[data-qs-agent-preview="true"]').length,
     workspaces: on('.ws-workspace-header [data-ws-agent-preview="true"]').map((node) => (node.matches(".ws-workspace-tab") ? node.textContent.trim() : "switcher")),
     unseen: on("[data-qs-agent-preview], [data-ws-agent-preview]").filter((node) => { const { width, height } = node.getBoundingClientRect(); return !(width > 0 && height > 0); }).length,

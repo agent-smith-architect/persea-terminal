@@ -398,9 +398,9 @@ async function tabletTargets(browser, fixture, watched) {
         assert.deepEqual(Object.keys(tools), names(index), label);
         for (const [name, { width, height, cut, inPane }] of Object.entries(tools)) assert.ok(width >= 44 && height >= 44 && !cut && inPane, `${label}: ${name} is ${width} x ${height}${cut ? ", cut off" : ""}${inPane ? "" : ", outside of its pane"}`);
       }
-      for (const label of await page.locator(`${PANES} > .persea-quick-shell__pane-label:visible`).all()) {
+      for (const label of await page.locator(`${DRAWER} .persea-quick-shell__slot-bar:not([hidden]) .persea-quick-shell__slot-menu:visible`).all()) {
         const { width, height } = await label.boundingBox();
-        assert.ok(width >= 44 && height >= 44, `the name is ${width} x ${height}`);
+        assert.ok(width >= 44 && height >= 44, `the slot menu target is ${width} x ${height}`);
       }
     };
     await check("one shell", 1);
@@ -539,7 +539,7 @@ async function contrast(browser, fixture, watched) {
       }
     });
     for (const part of ["persea-quick-shell__bar-err", "persea-quick-shell__other-meta", "persea-quick-shell__btn--danger", "persea-quick-shell__btn--attach",
-      "persea-quick-shell__tab-label", "persea-quick-shell__pane-label-text", "icon of persea-quick-shell__pane-label", "persea-quick-shell__menu-item-meta", "icon of persea-quick-shell__btn--minimize", "icon of persea-quick-shell__tab-lineage", "divider at rest"]) {
+      "persea-quick-shell__tab-label", "icon of persea-quick-shell__pane-label", "persea-quick-shell__menu-item-meta", "icon of persea-quick-shell__btn--minimize", "icon of persea-quick-shell__tab-lineage", "divider at rest"]) {
       assert.ok(seen.has(part), `${part} was measured (${[...seen].join(", ")})`);
     }
     // The question about a running command follows a refusal.
@@ -709,33 +709,40 @@ async function everyDock(browser, fixture, watched) {
         const box = (selector) => { const { left, top, right, bottom, width, height } = document.querySelector(selector).getBoundingClientRect(); return { left, top, right, bottom, width, height }; };
         const inside = (inner, outer) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
         const separator = document.querySelector(divider);
-        const slots = [first, second].map((selector) => ({
-          box: box(selector), toolbar: box(`${selector} .persea-unified-toolbar`),
-          ring: getComputedStyle(document.querySelector(selector), "::after").boxShadow !== "none" || getComputedStyle(document.querySelector(selector), "::after").borderStyle === "solid",
-          label: document.querySelector(`${selector} .persea-unified-toolbar > .persea-quick-shell__pane-label`).textContent,
-          labelBox: box(`${selector} .persea-quick-shell__pane-label`),
-          tools: [...document.querySelectorAll(`${selector} .persea-unified-toolbar__controls > button`)].filter((node) => node.getClientRects().length > 0).map((node) => node.getBoundingClientRect().toJSON()),
-        }));
+        const slots = [first, second].map((selector, idx) => {
+          const barSel = `.persea-quick-shell__slot-bar[data-slot="${idx}"]`;
+          return {
+            box: box(selector), toolbar: box(`${selector} .persea-unified-toolbar`),
+            barBox: box(barSel),
+            menuBox: box(`${barSel} .persea-quick-shell__slot-menu`),
+            ring: getComputedStyle(document.querySelector(selector), "::after").boxShadow !== "none" || getComputedStyle(document.querySelector(selector), "::after").borderStyle === "solid",
+            tabs: [...document.querySelectorAll(`${barSel} .persea-quick-shell__slot-tablist button[role="tab"]`)].map((btn) => btn.textContent.trim()),
+            tools: [...document.querySelectorAll(`${selector} .persea-unified-toolbar__controls > button`)].filter((node) => node.getClientRects().length > 0).map((node) => node.getBoundingClientRect().toJSON()),
+          };
+        });
         return {
           axis: document.querySelector(".persea-quick-shell").dataset.split, slots, divider: box(divider), header: box(header),
+          headerTabsHidden: document.querySelectorAll('.persea-quick-shell__header .persea-quick-shell__tablist button[role="tab"]').length === 0,
           orientation: separator.getAttribute("aria-orientation"), now: separator.getAttribute("aria-valuenow"),
-          contained: slots.every((slot) => inside(slot.toolbar, slot.box) && slot.tools.every((tool) => inside(tool, slot.toolbar) && tool.left >= slot.labelBox.right)),
-          labelled: slots.every((slot) => inside(slot.labelBox, slot.toolbar) && slot.labelBox.width >= 40),
+          contained: slots.every((slot) => inside(slot.toolbar, slot.box) && inside(slot.barBox, slot.toolbar) && slot.tools.every((tool) => inside(tool, slot.toolbar) && tool.left >= slot.menuBox.right - 0.5)),
+          labelled: slots.every((slot) => inside(slot.menuBox, slot.barBox) && slot.tabs.length >= 1),
         };
       }, [slotPane(0), slotPane(1), DIVIDER, HEADER]);
       const [one, two] = layout.slots;
       assert.equal(layout.axis, axis, dock);
+      assert.equal(layout.headerTabsHidden, true, `${dock}: header drops duplicate tabs when split`);
       assert.equal(layout.orientation, axis === "column" ? "horizontal" : "vertical", dock);
       assert.equal(layout.now, "50", dock);
       const [start, end, size] = axis === "column" ? ["top", "bottom", "height"] : ["left", "right", "width"];
       assert.ok(Math.abs(one.box[size] - two.box[size]) <= 1, `${dock}: equal slots ${JSON.stringify(layout)}`);
       assert.ok(Math.abs(layout.divider[start] - one.box[end]) <= 0.5 && Math.abs(two.box[start] - layout.divider[end]) <= 0.5 && Math.abs(layout.divider[size] - 8) <= 0.5, `${dock}: 8px divider between the slots`);
-      assert.ok(layout.contained && layout.labelled, `${dock}: each toolbar stays in its slot ${JSON.stringify(layout)}`);
+      assert.ok(layout.contained && layout.labelled, `${dock}: each slot strip & toolbar stay in its slot ${JSON.stringify(layout)}`);
+      assert.ok(Math.abs(one.barBox.height - two.barBox.height) <= 0.5 && one.barBox.height === 32, `${dock}: symmetrical 32px slot strips`);
       assert.ok(one.tools.length >= 3 && two.tools.length >= 3, `${dock}: both slots have their tools`);
-      assert.ok([one, two].every((slot) => slot.toolbar.top >= layout.header.bottom - 0.5), `${dock}: no toolbar over the tabs`);
+      assert.ok([one, two].every((slot) => slot.toolbar.top >= layout.header.bottom - 0.5), `${dock}: no toolbar over the header`);
       assert.deepEqual([one.ring, two.ring], [false, true], `${dock}: the active slot has the ring`);
-      assert.match(one.label, /^1 · /, dock);
-      assert.match(two.label, /^2 · /, dock);
+      assert.match(one.tabs[0], /^1/, dock);
+      assert.match(two.tabs[0], /^2/, dock);
 
       // The View popover of each slot opens inside it.
       for (const slot of [0, 1]) await expectPopoverInside(page, slot, dock);
@@ -763,41 +770,43 @@ async function tabs(browser, fixture, watched) {
     const before = await order();
     await tab(page, 1).click();
     await expectView(page, [1, 2], 1, "the tab of a shown shell moves the focus there");
+    // Monotonic pair split: slot 0 owns [1], slot 1 owns [2, 3]. Clicking tab 3 switches slot 1.
     await tab(page, 3).click();
-    await expectView(page, [3, 2], 3, "another tab takes the active slot");
+    await expectView(page, [1, 3], 3, "clicking sibling tab 3 switches slot 1");
     // Focus in the other slot makes it active, a pointer over it does not.
-    await page.locator(`${slotPane(1)} .xterm-screen`).hover();
+    await page.locator(`${slotPane(0)} .xterm-screen`).hover();
     await page.mouse.wheel(0, -40);
-    await expectView(page, [3, 2], 3, "scrolling the other slot");
-    await page.locator(`${slotPane(1)} .xterm-screen`).click();
-    await expectView(page, [3, 2], 2, "a click into the other slot");
+    await expectView(page, [1, 3], 3, "scrolling the other slot");
+    await page.locator(`${slotPane(0)} .xterm-screen`).click();
+    await expectView(page, [1, 3], 1, "a click into the other slot");
     await page.keyboard.type("x");
-    await until(async () => (await readState(origin)).attachments.find((item) => item.live && item.session === shellName(2)).inputs.length > 0, "typing reaches the active slot");
+    await until(async () => (await readState(origin)).attachments.find((item) => item.live && item.session === shellName(1)).inputs.length > 0, "typing reaches the active slot");
 
-    // Arrow keys walk the tabs without replacing a slot; Enter and Space select.
-    await tab(page, 2).focus();
+    // Arrow keys walk the tabs within slot 1's tablist ([2, 3]) without switching panes; Enter and Space select.
+    await tab(page, 3).focus();
     await page.keyboard.press("ArrowLeft");
-    assert.equal(await tab(page, 1).evaluate((node) => node === document.activeElement), true);
-    await expectView(page, [3, 2], 2, "ArrowLeft");
+    assert.equal(await tab(page, 2).evaluate((node) => node === document.activeElement), true);
+    await expectView(page, [1, 3], 1, "ArrowLeft inside slot 1");
     await page.keyboard.press("ArrowLeft");
     assert.equal(await tab(page, 3).evaluate((node) => node === document.activeElement), true);
-    await expectView(page, [3, 2], 2, "ArrowLeft wraps");
+    await expectView(page, [1, 3], 1, "ArrowLeft wraps inside slot 1");
     await page.keyboard.press("Home");
     await page.keyboard.press("Enter");
-    await expectView(page, [3, 1], 1, "Enter");
-    await tab(page, 1).focus();
+    await expectView(page, [1, 2], 2, "Enter selects tab 2 in slot 1");
+    await tab(page, 2).focus();
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("Space");
-    await expectView(page, [3, 2], 2, "Space");
+    await expectView(page, [1, 3], 3, "Space selects tab 3 in slot 1");
 
     await arrange(page, 1, "Swap");
-    await expectView(page, [2, 3], 2, "Swap changes the order only");
+    await expectView(page, [3, 1], 3, "Swap changes the order only");
     assert.deepEqual(await order(), before, "no pane moves in the document");
-    await arrange(page, 1, "Swap");
+    await arrange(page, 0, "Swap");
+    await expectView(page, [1, 3], 3, "Swap back");
 
-    // A new shell takes the active slot and starts at that slot's size.
+    // A new shell opens inside the active slot (slot 1: [2, 3, 4]) and starts at that slot's size.
     await page.locator(NEW).click();
-    await expectView(page, [3, 4], 4, "New");
+    await expectView(page, [1, 4], 4, "New");
     await until(async () => (await readState(origin)).ephemeralCreateLog.length === 1, "launched");
     const [birth] = (await readState(origin)).ephemeralCreateLog;
     const slotHeight = (await page.locator(slotPane(1)).boundingBox()).height;
@@ -952,12 +961,11 @@ async function scrolling(browser, fixture, watched) {
     await arrange(page, 1, "Swap");
     await steady("swap");
 
-    // Shell 3 takes the slot of shell 1. A hidden scroller can lose its position,
-    // so the shell brings back the row, not the pixels.
+    // Shell 3 joins shell 1's slot via center drop so shell 1 is hidden behind it.
+    // A hidden scroller can lose its position, so the shell brings back the row, not the pixels.
     await expectView(page, [2, 1], 2, "swapped");
-    await tab(page, 1).click();
-    await tab(page, 3).click();
-    await expectView(page, [2, 3], 3, "a third shell in the slot");
+    await drop(page, tab(page, 3), 1, "center");
+    await expectView(page, [2, 3], 3, "a third shell in slot 1 hides shell 1");
     await postControl(origin, { session: shellName(1), writeLive: lines(301, 340) });
     await settle(page);
     const lost = await tab(page, 1).evaluate((button) => {
@@ -1015,18 +1023,18 @@ async function shellsLeave(browser, fixture, watched) {
   try {
     await again();
     await expectView(page, [1, 2], 2, "four shells");
-    // Scrap the shell in the other slot. The active one keeps focus and place.
-    await page.locator(`${slotPane(1)} .xterm-screen`).click();
-    await scrap(page, 1).click();
-    await expectView(page, [1], 1, "Scrap the other shell");
-    await page.waitForFunction((selector) => document.querySelector(selector)?.contains(document.activeElement), `${DRAWER} .persea-quick-shell__pane:not([hidden])`);
+    // Monotonic pair split: slot 0 owns [1], slot 1 owns [2, 3, 4].
+    // Scrapping tab 2 inside multi-tab slot 1 falls back to sibling tab 3 (now 2) without collapsing.
+    await page.locator(`${slotPane(0)} .xterm-screen`).click();
+    await scrap(page, 2).click();
+    await expectView(page, [1, 2], 1, "Scrap tab 2 in multi-tab slot 1 keeps split via sibling tab");
+    await page.waitForFunction((selector) => document.querySelector(selector)?.contains(document.activeElement), `${DRAWER} .persea-quick-shell__pane[data-slot-active]`);
     assert.equal((await readState(origin)).ephemeralShells.length, 3);
 
-    // Shells 2, 3, 4 are left and numbered 1, 2, 3.
-    await again();
-    await expectView(page, [1, 2], 2, "three shells");
-    await scrap(page, 2).click();
-    await expectView(page, [1], 1, "Scrap the active shell");
+    // Shells 1, 3, 4 are left and numbered 1, 2, 3 (slot 0: [1], slot 1: [2, 3]).
+    // Scrapping sole tab 1 of slot 0 collapses the split cleanly to single view.
+    await scrap(page, 1).click();
+    await expectView(page, [1], 1, "Scrap sole tab of slot 0 collapses split");
 
     await again();
     await expectView(page, [1, 2], 2, "two shells");
@@ -1034,7 +1042,7 @@ async function shellsLeave(browser, fixture, watched) {
     await page.locator('.persea-quick-shell__keep [name="destination"]').selectOption({ label: "Permanent session only" });
     await page.locator('.persea-quick-shell__keep [name="session_name"]').fill("kept");
     await page.keyboard.press("Enter");
-    await expectView(page, [1], 1, "Keep the active shell");
+    await expectView(page, [1], 1, "Keep the sole tab of active slot collapses split");
     assert.ok((await readState(origin)).sessions.some((session) => session.name === "kept"));
     await expectNoResize(origin, "leaving");
   } finally {
@@ -1051,13 +1059,13 @@ async function shellsLeave(browser, fixture, watched) {
     await second.page.locator(`${slotPane(0)} .persea-unified-composer-toggle`).click();
     await second.page.locator(composer).fill("half a tho");
     await expectView(second.page, [1, 2], 1, "writing in the first slot");
+    // Slot 1 holds [2, 3]: shell 2 exiting falls back to sibling 3 (now 2) without interrupting Composer in slot 0.
     await postControl(origin, { killEphemeral: shellName(2) });
-    await expectView(second.page, [1], 1, "the other shell exits");
+    await expectView(second.page, [1, 2], 1, "sibling 3 takes slot 1 when shell 2 exits");
     await second.page.keyboard.type("ught");
-    assert.equal(await second.page.locator(`${DRAWER} .persea-quick-shell__pane:not([hidden]) .attachment-page__composer-textarea`).inputValue(), "half a thought", "writing goes on");
+    assert.equal(await second.page.locator(`${DRAWER} .persea-quick-shell__pane[data-slot-active] .attachment-page__composer-textarea`).inputValue(), "half a thought", "writing goes on");
 
-    await second.page.locator(SPLIT).click();
-    await expectView(second.page, [1, 2], 2, "a paused partner");
+    // Removing the last tab (shell 3) of slot 1 from another tab collapses back to single view.
     await postControl(origin, { killEphemeral: shellName(3) });
     await second.page.evaluate(() => new BroadcastChannel("persea-quick-shell-sync-v1").postMessage({ type: "changed", senderId: "another-tab" }));
     await expectView(second.page, [1], 1, "removed from another tab");
@@ -1113,27 +1121,25 @@ async function shellsLeave(browser, fixture, watched) {
     await busy.locator(SPLIT).click();
     await expectView(busy, [1, 2], 2, "split");
 
-    // In the other slot: the launch still holds its own, which goes back.
+    // Monotonic pair split: slot 0 owns [1], slot 1 owns [2, 3].
+    // Launching shell 4 adds it to active slot 1 ([2, 3, 4]). Switching to slot 0 while it fails restores slot 1 to 2.
     await launch("unavailable");
     await tab(busy, 1).click();
-    await tab(busy, 3).click();
-    await expectView(busy, [3, 4], 3, "a third shell in the other slot");
+    await expectView(busy, [1, 4], 1, "switched to slot 0 while slot 1 launches");
     await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await busy.locator(TABS).count()) === 3, "failed");
-    await expectView(busy, [3, 2], 3, "only the launch's slot goes back");
-    // In the launch's slot: nothing is left to give back.
-    await tab(busy, 1).click();
-    await expectView(busy, [1, 2], 1, "the first pair");
+    await expectView(busy, [1, 2], 1, "only the launch's slot goes back");
+    // Switching to sibling tab 3 in slot 1 while launch 4 is in flight keeps 3 visible when launch 4 fails.
     await tab(busy, 2).click();
     await launch("unavailable");
     await tab(busy, 3).click();
-    await expectView(busy, [1, 3], 3, "a third shell in the launch's slot");
+    await expectView(busy, [1, 3], 3, "switched to sibling tab 3 in launch's slot");
     await postControl(origin, { releaseEphemeralCreate: true });
     await until(async () => (await busy.locator(TABS).count()) === 3, "failed again");
     await expectView(busy, [1, 3], 3, "a failed launch changes nothing on screen");
     expectRefused(watched, 503);
 
-    // The same with a launch that works. The new shell waits in its tab.
+    // The same with a launch that works. The new shell waits in slot 1's tab strip.
     await tab(busy, 2).click();
     await expectView(busy, [1, 2], 2, "the first pair again");
     await launch("");

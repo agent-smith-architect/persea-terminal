@@ -26,16 +26,18 @@ const DIVIDER = `${DRAWER} .persea-quick-shell__divider`;
 const PANE_MENU = ".persea-quick-shell__pane-menu:popover-open";
 const ATTACH = `${DRAWER} .persea-quick-shell__btn--attach`;
 const shellName = (n) => `persea-ephem-${String(n).repeat(16)}`;
-const TABS = `${DRAWER} .persea-quick-shell__tablist button[role="tab"]`;
+const TABS = `${DRAWER} button.persea-quick-shell__tab[role="tab"]`;
 const slotPane = (slot) => `${DRAWER} .persea-quick-shell__pane[data-slot="${slot}"]`;
-const slotLabel = (slot) => `${slotPane(slot)} .persea-quick-shell__pane-label`;
-const tab = (page, n) => page.locator(TABS).nth(n - 1);
-const scrap = (page, n) => page.locator(`${DRAWER} .persea-quick-shell__tab-scrap`).nth(n - 1);
+const slotBar = (slot) => `${DRAWER} .persea-quick-shell__slot-bar[data-slot="${slot}"]`;
+const slotLabel = (slot) => `${slotBar(slot)} .persea-quick-shell__slot-menu`;
+const slotTabs = (slot) => `${slotBar(slot)} .persea-quick-shell__slot-tablist button[role="tab"]`;
+const tab = (page, n) => page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-tab-index="${n}"] > button[role="tab"]`);
+const scrap = (page, n) => page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-tab-index="${n}"] > .persea-quick-shell__tab-scrap`);
 
 // Presses a pane's label and chooses from its menu.
 async function arrange(page, slot, choice) {
   await page.locator(slotLabel(slot)).click();
-  await page.locator(`${PANE_MENU} [role="menuitem"]`, { has: page.locator(`text=${JSON.stringify(choice)}`) }).click();
+  await page.locator(`${PANE_MENU} [role="menuitem"], ${PANE_MENU} [role="menuitemradio"]`, { has: page.locator(`text=${JSON.stringify(choice)}`) }).click();
   await page.locator(PANE_MENU).waitFor({ state: "detached" }).catch(() => undefined);
 }
 
@@ -105,13 +107,17 @@ const settle = (page) => page.evaluate(() => new Promise((resolve) => requestAni
 // What is on screen: tab numbers in slot order, and which one is active.
 const view = (page) => page.evaluate(() => {
   const drawer = document.querySelector(".persea-quick-shell");
-  const tabs = [...drawer.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')];
-  const number = (pane) => tabs.findIndex((button) => button.getAttribute("aria-controls") === pane.id) + 1;
+  const tabs = [...drawer.querySelectorAll('button.persea-quick-shell__tab[role="tab"]')];
+  const number = (pane) => {
+    const button = tabs.find((candidate) => candidate.getAttribute("aria-controls") === pane.id);
+    return Number(button?.closest(".persea-quick-shell__tab-item")?.dataset.tabIndex ?? 0);
+  };
   const panes = [...drawer.querySelectorAll(".persea-quick-shell__pane")].filter((pane) => pane.getClientRects().length > 0);
   const place = (pane) => { const box = pane.getBoundingClientRect(); return box.top + box.left; };
+  const activeItem = drawer.querySelector('.persea-quick-shell__tab-item[data-active="true"]');
   return {
     shown: panes.sort((a, b) => place(a) - place(b)).map(number),
-    active: tabs.findIndex((button) => button.getAttribute("aria-selected") === "true") + 1,
+    active: Number(activeItem?.dataset.tabIndex ?? 0),
   };
 });
 const expectView = (page, shown, active, label) => until(async () => {
@@ -188,7 +194,7 @@ async function expectPopoverInside(page, slot, label) {
 // The first text row that is fully visible in a shell, and whether the shell
 // shows its last row.
 const reading = (page, n) => page.evaluate((number) => {
-  const button = document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')[number - 1];
+  const button = document.querySelector(`.persea-quick-shell__tab-item[data-tab-index="${number}"] > button[role="tab"]`);
   const scroller = document.getElementById(button.getAttribute("aria-controls")).querySelector(".persea-unified-scroll");
   const top = scroller.getBoundingClientRect().top;
   const rows = [...scroller.querySelectorAll(".xterm-rows > div, .persea-unified-history__row")]
@@ -204,11 +210,13 @@ const FULL = { rightPct: 85, bottomPct: 80 };
 // the active shell marked. Fails where panes overlap or leave a gap.
 const layout = (page) => page.evaluate(() => {
   const drawer = document.querySelector(".persea-quick-shell");
-  const tabs = [...drawer.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')];
+  const tabs = [...drawer.querySelectorAll('button.persea-quick-shell__tab[role="tab"]')];
   const panes = [...drawer.querySelectorAll(".persea-quick-shell__pane")].filter((pane) => pane.getClientRects().length > 0).map((pane) => {
     const { left, top, right, bottom } = pane.getBoundingClientRect();
-    const index = tabs.findIndex((button) => button.getAttribute("aria-controls") === pane.id);
-    return { name: `${index + 1}${tabs[index].getAttribute("aria-selected") === "true" ? "*" : ""}`, left, top, right, bottom };
+    const button = tabs.find((candidate) => candidate.getAttribute("aria-controls") === pane.id);
+    const item = button?.closest(".persea-quick-shell__tab-item");
+    const index = Number(item?.dataset.tabIndex ?? 0);
+    return { name: `${index}${item?.dataset.active === "true" ? "*" : ""}`, left, top, right, bottom };
   });
   const read = (group) => {
     if (group.length === 1) return group[0].name;
@@ -233,9 +241,12 @@ const expectLayout = (page, expected, label) => until(async () => {
 }, `${label}: expected ${expected}`);
 
 const paneOf = (page, n) => tab(page, n).getAttribute("aria-controls").then((id) => page.locator(`#${id}`));
-const labelOf = async (page, n) => (await paneOf(page, n)).locator(".persea-quick-shell__pane-label");
+const labelOf = async (page, n) => {
+  const slotId = await (await paneOf(page, n)).getAttribute("data-slot-id");
+  return page.locator(`${DRAWER} .persea-quick-shell__slot-bar[data-slot-id="${slotId}"] .persea-quick-shell__slot-menu`);
+};
 const middle = async (locator) => { const box = await locator.boundingBox(); return [box.x + box.width / 2, box.y + box.height / 2]; };
-const POINTS = { left: [0.08, 0.5], right: [0.92, 0.5], top: [0.5, 0.08], bottom: [0.5, 0.92], center: [0.5, 0.5] };
+const POINTS = { left: [0.08, 0.5], right: [0.92, 0.5], top: [0.5, 0.14], bottom: [0.5, 0.92], center: [0.5, 0.5] };
 
 // Presses on a tab or a label and moves over a zone of shell `onto`. The caller
 // releases.
@@ -262,6 +273,7 @@ const refused = (page) => page.locator(DROP).evaluate((node) => node.hasAttribut
 async function expectNoDrop(page, source, onto, zone, reason) {
   const before = await layout(page);
   await dragOver(page, source, onto, zone);
+  assert.equal(await page.locator(DROP).isVisible(), true, `${zone} of ${onto} shows drop overlay`);
   assert.deepEqual([await page.locator(DROP).getAttribute("data-zone"), await refused(page), (await ghost(page))?.[1]], [zone, true, reason], `${zone} of ${onto} is refused`);
   assert.equal(await page.locator(`${DROP} .persea-quick-shell__drop-preview`).evaluate((node) => getComputedStyle(node).borderTopStyle), "dashed", "the preview looks refused");
   await page.mouse.up();
@@ -269,13 +281,13 @@ async function expectNoDrop(page, source, onto, zone, reason) {
   assert.equal(await layout(page), before, `${reason}: nothing changes`);
 }
 
-// A point of a pane's bar that belongs to no button.
+// A point of a slot's bar that belongs to no button.
 const freeBar = (page, n) => paneOf(page, n).then((pane) => pane.evaluate((node) => {
-  const bar = node.querySelector(".persea-unified-toolbar");
-  const label = node.querySelector(".persea-quick-shell__pane-label").getBoundingClientRect();
-  const first = [...bar.querySelectorAll(".persea-unified-toolbar__controls button")].filter((button) => button.getClientRects().length > 0)[0].getBoundingClientRect();
-  const { top, height } = bar.getBoundingClientRect();
-  return [(label.right + first.left) / 2, top + height / 2];
+  const slot = node.dataset.slot;
+  const bar = document.querySelector(`.persea-quick-shell__slot-bar[data-slot="${slot}"]`);
+  const strip = bar.querySelector(".persea-quick-shell__slot-strip").getBoundingClientRect();
+  const menu = bar.querySelector(".persea-quick-shell__slot-menu").getBoundingClientRect();
+  return [(menu.right + strip.right) / 2, strip.top + strip.height / 2];
 }));
 
 // Marks every pane and its place in the document, to find out later whether a
@@ -334,6 +346,6 @@ async function runCases(title, all) {
 module.exports = {
   ATTACH, DESKTOP, DIVIDER, DOCKS, DRAWER, DROP, ENGINE, FULL, HEADER, KEEP, MINIMIZE, NEW, OPENER, PANE_MENU, PHONE, PREFS, SPLIT, TABLET, TABS, THEMES, UI, WIDE,
   arrange, attachments, centre, dockTo, dragOver, drop, expectLayout, expectLive, expectNoDrop, expectNoResize, expectPopoverInside, expectRefused, expectSamePanes,
-  expectView, freeBar, ghost, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, refused, runCases, scrap, seed, settle, shellName, shellState, slotLabel,
-  slotPane, tab, until, view, watchPanes,
+  expectView, freeBar, ghost, installColours, labelOf, layout, middle, openDrawer, paneOf, reading, refused, runCases, scrap, seed, settle, shellName, shellState, slotBar, slotLabel,
+  slotPane, slotTabs, tab, until, view, watchPanes,
 };

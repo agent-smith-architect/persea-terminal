@@ -320,36 +320,47 @@ trusted **Open workspace** click.
   drawer is closed its header button is outlined, and for a shell of another saved
   workspace the tab of that workspace, or the workspace switcher while the header
   has no room for the tab. Nothing opens, moves or takes the focus.
-- **Quick Shell split view:** the drawer shows up to four shells in nested rows
-  and columns. The active shell has the ring. Focus in a pane makes it active, and
-  so does a click on the free part of its bar, which takes the keys along but leaves
-  a selection alone. In the tab strip every shell on screen has a line, and only the
-  active one is filled. A tab that is not on screen, `+` and a shell opened from elsewhere replace the
-  active pane. Arrow keys in the tab strip only move the focus while split, and
-  Enter or Space selects.
-  - **Split** shows two shells, stacked in a left or right drawer and side by
-    side at the top or bottom. Such a pair turns with the dock. A drop at an edge
-    or a directional move makes the layout the operator's own, which then keeps
-    its form at every dock.
-  - Drag a tab, a pane's label or the free part of its bar onto a pane: an edge
-    splits it, the center swaps two panes or shows a hidden shell instead. A label
-    beside the pointer names the shell and what a release does. An edge without
-    room takes nothing and says why; it never falls back to the center. The tab of
-    the only shell on screen splits as well: the shell goes to that edge, beside the
-    rest of its layout or the partner that Split would show. A pane dropped on the
-    tab strip leaves the screen, and its shell keeps running.
-    Escape, leaving the page, a new window size and the end of either shell cancel
-    the drag. So does any change after which the release would do something else than
-    the label says. The zones are those of the workspace grid (`dock_zones.ts`). Touch scrolls the tabs and does not drag.
+- **Quick Shell split view:** the drawer shows up to four panes in nested rows
+  and columns, with each pane owning a partition of the workspace's quick shells
+  (`quick_shell_slots.ts`). Every split pane renders an identical horizontal tab
+  strip and `▾` menu inside its existing 32 px toolbar (`44 px` on coarse touch)
+  while the drawer header hides its duplicate strip and keeps `+`, **Keep**,
+  **Split**, dock controls, and **Minimize**. The active pane has the ring; focus
+  in a pane or clicking the free part of its bar activates it without disturbing
+  an active text selection. Every pane's selected tab carries a non-color
+  underline, while only the drawer-active tab is filled. `+` opens a new shell
+  inside the active pane alongside its sibling tabs; scrapping or keeping a tab
+  falls back to a sibling tab before collapsing a pane. Arrow keys inside a
+  pane's tab strip move focus without replacing panes, and Enter or Space selects.
+  - **Split** partitions the open shells across two panes, stacked in a left or
+    right drawer and side by side at the top or bottom. Such a pair turns with
+    the dock. A drop at an edge, cross-slot move, or directional move makes the
+    layout the operator's own, which then keeps its form at every dock.
+  - **Uniform drag rules:** drag a tab along a strip to reorder or into another
+    pane's strip to move it at the drop gap; drop a tab onto the center of
+    another pane to join its tabs; drop a tab onto any edge (including its own
+    pane's edge when it has sibling tabs) to split it out into a new pane. Drag
+    the free part of a pane bar or its `▾` menu button to move or combine the
+    whole pane (all its tabs together). When a pane's last tab leaves, the pane
+    collapses automatically. A label beside the pointer names the tab or pane
+    and what a release does; an edge without room refuses and says why. Escape,
+    leaving the page, a new window size, or the end of either shell cancels the
+    drag. Touch scrolls strips and uses the `▾` menu instead of dragging.
+  - **Narrow pane collapse:** when a split pane is too narrow for multiple tabs,
+    its strip collapses automatically to the active tab plus a `+N ▾` badge
+    showing the count of hidden sibling tabs and the most urgent hidden agent
+    state dot (`attention` over `working`).
   - With a mouse, a pane's toolbar has the rules of a workspace pane, in the
     folded header too (`unified_terminal_toolbar.css`). Tablets and phones keep
     their touch sizes.
-  - The label's menu does the same by click, key or tap: move, swap, add a hidden
-    shell, **Only this shell**, **Remove from view**. `Shift`+arrow keys on the
-    label move the pane. The menu closes when shells or the room change, and every
-    action checks both again. **Only this shell** keeps the layout: Split shows `1/3`
-    and brings it back. On a layout of the operator's own, Split turns it off and
-    on in the same way.
+  - The `▾` slot menu lists the pane's tabs first (for 1-click switching from
+    collapsed `+N ▾` panes or touch) followed by move, swap, **Split … out**,
+    **Move … to …**, **New shell in this pane**, **Only this pane / shell**, and
+    **Close pane / Merge into single view** (which folds tabs into a neighbour
+    without stopping any shell). `Shift`+arrow keys on `▾` move the pane. The
+    menu closes when shells or available room change, and every action rechecks
+    both. **Only this pane / shell** keeps the layout waiting behind Split
+    (`1/3`). On a layout of the operator's own, Split toggles it off and on.
   - Every seam has its own divider: drag it, use its arrow keys, or double-click
     it for equal sizes. Escape during a drag puts the sizes back. Only the share of a plain pair is stored, with the
     drawer's dock and size.
