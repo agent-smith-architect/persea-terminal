@@ -1,18 +1,29 @@
-import { serializeWorkspace, type WorkspaceNode } from "./workspace_model";
+import { parseWorkspaceTree, serializeWorkspace, type WorkspaceNode } from "./workspace_model";
 import {
   WorkspaceAPIError,
   type WorkspaceMetadataInput,
   type WorkspaceRecord,
-  type WorkspaceUpdateOptions,
 } from "./workspace_api";
 
 export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 4000, 8000, 16000, 30000]);
+export const PENDING_WORKSPACE_RECOVERY_KEY = "persea-ws-pending-recovery-v1";
+const MAX_PENDING_RECOVERY_WORKSPACES = 8;
+const MAX_PENDING_RECOVERY_UNCONFIRMED = 8;
+const MAX_PENDING_RECOVERY_BYTES = 128 * 1024;
 
 export type WorkspaceSnapshot = Readonly<{
   name: string;
   description: string;
   tags: readonly string[];
   tree: WorkspaceNode;
+}>;
+
+export type WorkspacePendingRecovery = Readonly<{
+  workspaceId: string;
+  baseName: string;
+  baseRevision: number;
+  desired: WorkspaceSnapshot;
+  unconfirmed: readonly WorkspaceSnapshot[];
 }>;
 
 export type WorkspaceSaveQueueState =
@@ -37,7 +48,6 @@ export type WorkspaceSaveQueueDeps = Readonly<{
     name: string,
     tree: WorkspaceNode,
     meta: WorkspaceMetadataInput,
-    options?: WorkspaceUpdateOptions,
   ) => Promise<WorkspaceRecord>;
   onStateChange?: (state: WorkspaceSaveQueueState) => void;
   onAck?: (record: WorkspaceRecord, body: WorkspaceSnapshot, durationMs: number) => void;
@@ -100,10 +110,10 @@ export class WorkspaceSaveQueue {
   private version = 0;
   private ackedVersion = 0;
   private inflight?: Promise<void>;
+  private inflightBody?: WorkspaceSnapshot;
   private timer?: ReturnType<typeof setTimeout>;
   private retryAttempt = 0;
   private hiddenPaused = false;
-  private pendingKeepalive = false;
   private disposed = false;
   // Bounded memory of unconfirmed bodies sent against `this.ack.revision` that
   // failed with a transient/timeout error, so a later 409 carrying our own
@@ -194,19 +204,18 @@ export class WorkspaceSaveQueue {
 
   /**
    * Forward-only revision observation (e.g. from background `api.list()`).
-   * Never lets `ack.revision` move backwards; when idle, also updates `desired`
-   * so future edits start from the latest acknowledged server snapshot.
+   * Refuses to advance a non-idle queue so passive list reads can never skip
+   * conflict detection or discard unconfirmed writes.
    */
   observeAuthoritative(record: WorkspaceRecord): boolean {
+    if (!this.isIdle()) return false;
     if (record.workspaceId !== this.ack.workspaceId || record.revision <= this.ack.revision) {
       return false;
     }
     this.ack = record;
     this.unconfirmedSentBodies.length = 0;
-    if (this.isIdle()) {
-      this.desired = snapshotOfRecord(record);
-      this.ackedBody = undefined;
-    }
+    this.desired = snapshotOfRecord(record);
+    this.ackedBody = undefined;
     return true;
   }
 
@@ -263,6 +272,94 @@ export class WorkspaceSaveQueue {
     this.stateVal = Object.freeze({ kind: "conflict", current: record });
   }
 
+  /**
+   * Advances this queue across a server-side in-place session rename when
+   * `record.revision === this.ack.revision + 1` (proving no remote edits
+   * happened in between). Unlike passive `observeAuthoritative`, this also
+   * updates a `pending` or `retrying` queue (with no active in-flight PUT)
+   * while preserving its rewritten `desired` tree and pending retry state.
+   */
+  observeSessionRename(record: WorkspaceRecord): boolean {
+    if (record.workspaceId !== this.ack.workspaceId) return false;
+    if (this.stateVal.kind === "conflict") {
+      const prevRev = this.stateVal.current?.revision ?? 0;
+      this.updateConflictCurrent(record);
+      return record.revision > prevRev;
+    }
+    if (this.inflight !== undefined) return false;
+    if (record.revision !== this.ack.revision + 1) return false;
+    this.ack = record;
+    if (this.isIdle()) {
+      this.unconfirmedSentBodies.length = 0;
+      this.desired = snapshotOfRecord(record);
+      this.ackedBody = undefined;
+    } else {
+      this.ackedBody = snapshotOfRecord(record);
+    }
+    return true;
+  }
+
+  /**
+   * Exports a bounded, tab-local recovery snapshot if this queue has pending,
+   * in-flight, or retrying work that could otherwise be lost across reload.
+   */
+  exportPendingRecovery(): WorkspacePendingRecovery | undefined {
+    if (this.isIdle() || this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") {
+      return undefined;
+    }
+    const unconfirmed: WorkspaceSnapshot[] = [];
+    for (const snap of this.unconfirmedSentBodies) {
+      if (!unconfirmed.some((existing) => snapshotsEqual(existing, snap))) {
+        unconfirmed.push(snap);
+      }
+    }
+    if (this.inflightBody && !unconfirmed.some((existing) => snapshotsEqual(existing, this.inflightBody!))) {
+      unconfirmed.push(this.inflightBody);
+    }
+    return Object.freeze({
+      workspaceId: this.ack.workspaceId,
+      baseName: this.ack.name,
+      baseRevision: this.ack.revision,
+      desired: this.desired,
+      unconfirmed: Object.freeze(unconfirmed.slice(-MAX_PENDING_RECOVERY_UNCONFIRMED)),
+    });
+  }
+
+  /**
+   * Rehydrates a pending unload recovery snapshot against the freshly loaded
+   * authoritative server record using existing conflict rules. Returns
+   * `undefined` when the desired snapshot is already durable on the server.
+   */
+  static restorePendingRecovery(
+    serverRecord: WorkspaceRecord,
+    recovery: WorkspacePendingRecovery,
+    deps: WorkspaceSaveQueueDeps,
+  ): WorkspaceSaveQueue | undefined {
+    if (recovery.workspaceId !== serverRecord.workspaceId) return undefined;
+    const serverSnap = snapshotOfRecord(serverRecord);
+    if (snapshotsEqual(serverSnap, recovery.desired)) {
+      return undefined;
+    }
+    if (serverRecord.revision <= recovery.baseRevision) {
+      const queue = new WorkspaceSaveQueue(serverRecord, deps);
+      queue.unconfirmedSentBodies = recovery.unconfirmed.slice(-MAX_PENDING_RECOVERY_UNCONFIRMED);
+      queue.set(recovery.desired, 0);
+      return queue;
+    }
+    if (recovery.unconfirmed.some((prior) => snapshotsEqual(serverSnap, prior))) {
+      const queue = new WorkspaceSaveQueue(serverRecord, deps);
+      queue.set(recovery.desired, 0);
+      return queue;
+    }
+    const conflictedBase = Object.freeze({ ...serverRecord, revision: recovery.baseRevision });
+    const queue = new WorkspaceSaveQueue(conflictedBase, deps);
+    queue.desired = recovery.desired;
+    queue.version = 1;
+    queue.ackedVersion = 0;
+    queue.stateVal = Object.freeze({ kind: "conflict", current: serverRecord });
+    return queue;
+  }
+
   set(snapshot: WorkspaceSnapshot, delayMs: number): void {
     this.desired = snapshot;
     this.version += 1;
@@ -296,23 +393,20 @@ export class WorkspaceSaveQueue {
   }
 
   /**
-   * Clears a non-conflict refusal failure (e.g. after the user clicks Undo on
-   * a 400/413/428 refusal) and schedules saving the replacement snapshot.
+   * Clears a non-conflict refusal or capacity failure (e.g. after a new edit or
+   * Undo) and schedules saving the replacement snapshot. Leaves a deleted
+   * workspace (`404`) failed while still recording the latest desired snapshot.
    */
   resumeWith(snapshot: WorkspaceSnapshot, delayMs = 0): void {
-    if (this.stateVal.kind === "failed") {
+    if (this.stateVal.kind === "failed" && this.stateVal.reason !== "deleted") {
       this.stateVal = Object.freeze({ kind: "pending" });
     }
     this.set(snapshot, delayMs);
   }
 
-  flush(options?: Readonly<{ keepalive?: boolean }>): void {
+  flush(): void {
     this.clearTimer();
-    if (options?.keepalive) {
-      this.pendingKeepalive = true;
-    }
     if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") {
-      this.pendingKeepalive = false;
       return;
     }
     if (this.stateVal.kind === "retrying") {
@@ -342,7 +436,6 @@ export class WorkspaceSaveQueue {
     this.clearTimer();
     this.retryAttempt = 0;
     this.hiddenPaused = false;
-    this.pendingKeepalive = false;
     this.ackedBody = undefined;
     this.unconfirmedSentBodies.length = 0;
     this.desired = snapshotOfRecord(this.ack);
@@ -431,7 +524,6 @@ export class WorkspaceSaveQueue {
     if (this.inflight) return;
     if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") return;
     if (this.version === this.ackedVersion) {
-      this.pendingKeepalive = false;
       if (this.stateVal.kind !== "saved") {
         this.setState(Object.freeze({ kind: "saved" }));
       }
@@ -441,8 +533,6 @@ export class WorkspaceSaveQueue {
     this.clearTimer();
     const body = this.desired;
     const sentVersion = this.version;
-    const keepalive = this.pendingKeepalive;
-    this.pendingKeepalive = false;
 
     if (
       this.unconfirmedSentBodies.length === 0
@@ -455,6 +545,7 @@ export class WorkspaceSaveQueue {
     }
 
     const startedAt = this.nowFn();
+    this.inflightBody = body;
     this.setState(Object.freeze({ kind: "saving" }));
 
     let request: Promise<WorkspaceRecord>;
@@ -464,7 +555,6 @@ export class WorkspaceSaveQueue {
         body.name,
         body.tree,
         { description: body.description, tags: body.tags },
-        keepalive ? Object.freeze({ keepalive: true }) : undefined,
       );
     } catch (syncErr) {
       request = Promise.reject(syncErr);
@@ -479,6 +569,7 @@ export class WorkspaceSaveQueue {
         this.retryAttempt = 0;
         this.unconfirmedSentBodies.length = 0;
         this.inflight = undefined;
+        this.inflightBody = undefined;
         this.onAckFn?.(this.ack, body, durationMs);
 
         if (!this.disposed && this.version !== this.ackedVersion) {
@@ -495,6 +586,7 @@ export class WorkspaceSaveQueue {
       (error: unknown) => {
         const durationMs = Math.max(0, this.nowFn() - startedAt);
         this.inflight = undefined;
+        this.inflightBody = undefined;
 
         if (error instanceof WorkspaceAPIError) {
           if (error.code === "conflict") {
@@ -598,5 +690,136 @@ export class WorkspaceSaveQueue {
     );
 
     this.inflight = flight;
+  }
+}
+
+type SessionStorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+type SerializedSnapshot = Readonly<{
+  name: string;
+  description: string;
+  tags: readonly string[];
+  tree: unknown;
+}>;
+
+type SerializedPendingRecovery = Readonly<{
+  workspaceId: string;
+  baseName: string;
+  baseRevision: number;
+  desired: SerializedSnapshot;
+  unconfirmed: readonly SerializedSnapshot[];
+}>;
+
+function serializePendingSnapshot(snap: WorkspaceSnapshot): SerializedSnapshot {
+  return Object.freeze({
+    name: snap.name,
+    description: snap.description,
+    tags: snap.tags,
+    tree: serializeWorkspace(snap.tree).root,
+  });
+}
+
+function parsePendingSnapshot(raw: unknown): WorkspaceSnapshot | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.name !== "string" || obj.name.length === 0) return undefined;
+  if (typeof obj.description !== "string") return undefined;
+  if (!Array.isArray(obj.tags) || obj.tags.some((t) => typeof t !== "string")) return undefined;
+  const parsed = parseWorkspaceTree(obj.tree);
+  if (!parsed.ok) return undefined;
+  return Object.freeze({
+    name: obj.name,
+    description: obj.description,
+    tags: Object.freeze([...(obj.tags as string[])]),
+    tree: parsed.value,
+  });
+}
+
+export function readPendingWorkspaceRecoveries(
+  storage: SessionStorageLike | undefined,
+): Map<string, WorkspacePendingRecovery> {
+  const result = new Map<string, WorkspacePendingRecovery>();
+  if (!storage) return result;
+  try {
+    const rawText = storage.getItem(PENDING_WORKSPACE_RECOVERY_KEY);
+    if (!rawText || rawText.length > MAX_PENDING_RECOVERY_BYTES) return result;
+    const parsed: unknown = JSON.parse(rawText);
+    if (!Array.isArray(parsed)) return result;
+    for (const item of parsed.slice(-MAX_PENDING_RECOVERY_WORKSPACES)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.workspaceId !== "string" || !rec.workspaceId) continue;
+      if (typeof rec.baseName !== "string" || !rec.baseName) continue;
+      if (typeof rec.baseRevision !== "number" || !Number.isInteger(rec.baseRevision) || rec.baseRevision < 1) continue;
+      const desired = parsePendingSnapshot(rec.desired);
+      if (!desired) continue;
+      const unconfirmed: WorkspaceSnapshot[] = [];
+      if (Array.isArray(rec.unconfirmed)) {
+        for (const u of rec.unconfirmed.slice(-MAX_PENDING_RECOVERY_UNCONFIRMED)) {
+          const parsedUnconfirmed = parsePendingSnapshot(u);
+          if (parsedUnconfirmed) unconfirmed.push(parsedUnconfirmed);
+        }
+      }
+      result.set(rec.workspaceId, Object.freeze({
+        workspaceId: rec.workspaceId,
+        baseName: rec.baseName,
+        baseRevision: rec.baseRevision,
+        desired,
+        unconfirmed: Object.freeze(unconfirmed),
+      }));
+    }
+  } catch {
+    // Corrupt storage never blocks boot.
+  }
+  return result;
+}
+
+export function writePendingWorkspaceRecoveries(
+  storage: SessionStorageLike | undefined,
+  entries: ReadonlyMap<string, WorkspacePendingRecovery>,
+): boolean {
+  if (!storage) return false;
+  try {
+    if (entries.size === 0) {
+      storage.removeItem(PENDING_WORKSPACE_RECOVERY_KEY);
+      return true;
+    }
+    const serialized: SerializedPendingRecovery[] = [...entries.values()]
+      .slice(-MAX_PENDING_RECOVERY_WORKSPACES)
+      .map((entry) => Object.freeze({
+        workspaceId: entry.workspaceId,
+        baseName: entry.baseName,
+        baseRevision: entry.baseRevision,
+        desired: serializePendingSnapshot(entry.desired),
+        unconfirmed: Object.freeze(entry.unconfirmed.slice(-MAX_PENDING_RECOVERY_UNCONFIRMED).map(serializePendingSnapshot)),
+      }));
+    let text = JSON.stringify(serialized);
+    while (text.length > MAX_PENDING_RECOVERY_BYTES && serialized.length > 1) {
+      serialized.shift();
+      text = JSON.stringify(serialized);
+    }
+    if (text.length > MAX_PENDING_RECOVERY_BYTES) return false;
+    storage.setItem(PENDING_WORKSPACE_RECOVERY_KEY, text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearPendingWorkspaceRecovery(
+  storage: SessionStorageLike | undefined,
+  workspaceId?: string,
+): void {
+  if (!storage) return;
+  try {
+    if (!workspaceId) {
+      storage.removeItem(PENDING_WORKSPACE_RECOVERY_KEY);
+      return;
+    }
+    const existing = readPendingWorkspaceRecoveries(storage);
+    if (!existing.delete(workspaceId)) return;
+    writePendingWorkspaceRecoveries(storage, existing);
+  } catch {
+    // ignore
   }
 }

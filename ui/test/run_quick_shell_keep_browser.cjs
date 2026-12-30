@@ -92,7 +92,7 @@ function expectLost(watched) {
   assert.deepEqual(lost.filter((line) => !LOST.test(line)), []);
 }
 
-// A change of the open layout that is not saved.
+// A structural rearrangement that autosaves into the workspace.
 async function swapPanes(page, from, to) {
   const centre = async (selector) => { const box = await page.locator(selector).boundingBox(); return [box.x + box.width / 2, box.y + box.height / 2]; };
   const [x, y] = await centre(`.ws-cell[data-ws-session="${from}"] .ws-cell__drag-grip`);
@@ -101,7 +101,7 @@ async function swapPanes(page, from, to) {
   await page.mouse.move(x + 12, y + 4, { steps: 3 });
   await page.mouse.move(...await centre(`.ws-cell[data-ws-session="${to}"]`), { steps: 6 });
   await page.mouse.up();
-  await page.locator(".ws-workspace-save-layout").waitFor({ state: "visible" });
+  await page.locator(".ws-workspace-undo-layout").waitFor({ state: "visible" });
 }
 
 // A size of this device for the divider between the first two panes.
@@ -144,7 +144,7 @@ async function enterKeeps(browser, fixture, watched) {
     assert.deepEqual(names(record.tree), ["s1", "project", "s2"], "the layout is saved with the new pane");
     assert.deepEqual([record.description, record.tags], ["About Alpha", ["team"]]);
     assert.deepEqual((await readState(origin)).promoteLog.map((entry) => entry.name), ["project"]);
-    assert.equal(await page.locator(".ws-workspace-save-layout").isVisible(), false, "nothing is left to save");
+    assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0, "no manual Save layout button exists under autosave");
     // A short notice.
     await until(async () => (await toastText(page)).length === 0, "the notice goes", 4500);
 
@@ -188,19 +188,20 @@ async function unsavedLayout(browser, fixture, watched) {
     await page.keyboard.press("Enter");
     await live(page, "project").waitFor();
     await until(async () => names((await saved(origin, "Alpha")).tree).length === 2, "saved");
+    // Swap panes outside Edit while holding the autosave PUT: Keep builds on top
+    // of the pending autosave and saves all 3 panes cleanly!
+    await postControl(origin, { holdWorkspaceWrite: true });
     await swapPanes(page, "project", "s1");
-    const { revision } = await saved(origin, "Alpha");
+    await until(async () => (await readState(origin)).heldWorkspaceWrites === 1, "swap autosave waiting");
 
     await openQuickShell(page, OPENER);
     await openForm(page);
     assert.equal(await page.locator(field("session_name")).inputValue(), "project-2", "the first name is taken");
     await page.keyboard.press("Enter");
     await live(page, "project-2").waitFor();
-    await expectLongToast(page, "Kept as project-2 and added to Alpha. Save layout to keep it there.");
-    const record = await saved(origin, "Alpha");
-    assert.deepEqual([record.revision, names(record.tree)], [revision, ["s1", "project"]], "the unsaved change is not saved behind the operator's back");
-    await page.locator(".ws-workspace-save-layout").click();
-    await until(async () => names((await saved(origin, "Alpha")).tree).length === 3 || names((await saved(origin, "Alpha")).tree), "Save layout");
+    await postControl(origin, { releaseWorkspaceWrite: true });
+    await expectToast(page, "Kept as project-2 and added to Alpha");
+    await until(async () => names((await saved(origin, "Alpha")).tree).join(",") === "project,project-2,s1" || names((await saved(origin, "Alpha")).tree), "autosaved swap + kept pane persisted together");
   } finally {
     await context.close();
   }
@@ -243,16 +244,14 @@ async function editorOpen(browser, fixture, watched) {
   ({ context, page } = await openAlpha(browser, watched, origin, { panes: 2, prefs: { bottomPct: 30 } }));
   try {
     await swapPanes(page, "s2", "s1");
+    await until(async () => names((await saved(origin, "Alpha")).tree).join(",") === "s2,s1", "swap autosaved");
     await page.locator(".ws-workspace-edit").click();
-    await page.locator(".ws-editor__unsaved-banner").waitFor();
     await openForm(page);
     await page.keyboard.press("Enter");
     await live(page, "project").waitFor();
-    await expectToast(page, "Kept as project and added to Alpha. Save layout to keep it there.");
+    await expectToast(page, "Kept as project and added to Alpha");
     await closeEditor(page);
-    assert.deepEqual((await readState(origin)).workspaceWriteLog, [], "the unsaved change is not saved behind the operator's back");
-    await page.locator(".ws-workspace-save-layout").click();
-    await until(async () => names((await saved(origin, "Alpha")).tree).length === 3, "Save layout");
+    assert.deepEqual(names((await saved(origin, "Alpha")).tree), ["s2", "project", "s1"], "swapped order and kept pane both saved");
 
     // A pane label that is typed while the promotion runs is an edit of the editor's own.
     await openQuickShell(page, OPENER);
@@ -305,7 +304,7 @@ async function saveConflict(browser, fixture, watched) {
     await postControl(origin, { releasePromote: true });
     await live(page, "project").waitFor();
     await expectToast(page, "Kept as project and added to Alpha. The layout isn't saved: Alpha changed elsewhere. Resolve that to keep it there.");
-    assert.equal(await page.locator(".ws-workspace-save-layout").isVisible(), false, "Save layout would not help");
+    assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0, "no manual Save layout button");
     assert.deepEqual(names((await saved(origin, "Alpha")).tree), ["s1", "s3"], "the other change stands");
     expectRefused(watched, "409 /api/workspaces/");
 
@@ -329,25 +328,20 @@ async function otherPlaces(browser, fixture, watched) {
   await seed(fixture, { others: { Beta: leaf("s2"), Edited: row("s2", "s3"), Full: SIX, Saving: row("s4", "s5") }, shells: 3 });
   const { context, page } = await openPage(browser, DESKTOP, watched);
   try {
-    // Edited gets an unsaved change, and stays that way in the background.
-    await page.goto(`${origin}/workspace?engine=unified-dev#name=Edited`);
+    // Saving has a swap autosave whose answer has not arrived yet.
+    await page.goto(`${origin}/workspace?engine=unified-dev#name=Saving`);
     await page.locator(".ws-landing__open, .ws-workspace-header").first().waitFor();
     if (await page.locator(".ws-landing__open").isVisible()) await page.locator(".ws-landing__open").click();
-    await live(page, "s3").waitFor();
-    await swapPanes(page, "s3", "s2");
-    // The save of another one does not get its answer yet.
-    await page.locator('.ws-workspace-tab[data-ws-workspace="Saving"]').click();
     await live(page, "s5").waitFor();
-    await swapPanes(page, "s5", "s4");
     await postControl(origin, { holdWorkspaceWrite: true });
-    await page.locator(".ws-workspace-save-layout").click();
-    await until(async () => (await readState(origin)).heldWorkspaceWrites === 1, "the save waits");
+    await swapPanes(page, "s5", "s4");
+    await until(async () => (await readState(origin)).heldWorkspaceWrites === 1, "the autosave waits");
     await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
     await live(page, "s1").waitFor();
     await openQuickShell(page, OPENER);
     await openForm(page);
     assert.deepEqual(await options(page), [
-      "> This workspace \u2014 Alpha (1/6)", "Permanent session only", "Beta (1/6)", "x Edited (2/6, unsaved changes)", "x Full (6/6, full)", "x Saving (2/6, saving)",
+      "> This workspace \u2014 Alpha (1/6)", "Permanent session only", "Beta (1/6)", "Edited (2/6)", "x Full (6/6, full)", "x Saving (2/6, saving)",
     ]);
     await page.locator(KEEP).click();
     await postControl(origin, { releaseWorkspaceWrite: true });
@@ -803,7 +797,7 @@ async function switchedAway(browser, fixture, watched) {
     await postControl(origin, { releaseWorkspaceWrite: true });
     await live(page, "to-beta").waitFor();
     await expectToast(page, "Kept as to-beta and added to Beta");
-    assert.equal(await page.locator(".ws-workspace-save-layout").isVisible(), false);
+    assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0);
   } finally {
     await context.close();
   }

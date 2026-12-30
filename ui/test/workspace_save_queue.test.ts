@@ -5,13 +5,16 @@ import {
   validateWorkspaceDescription,
   validateWorkspaceTags,
   type WorkspaceRecord,
-  type WorkspaceUpdateOptions,
 } from "../src/workspace_api";
 import {
   DEFAULT_RETRY_DELAYS_MS,
   WorkspaceSaveQueue,
+  clearPendingWorkspaceRecovery,
   mergeForwardRevision,
+  readPendingWorkspaceRecoveries,
   snapshotOfRecord,
+  writePendingWorkspaceRecoveries,
+  type WorkspacePendingRecovery,
   type WorkspaceSaveQueueState,
   type WorkspaceSnapshot,
 } from "../src/workspace_save_queue";
@@ -134,14 +137,14 @@ async function run(): Promise<void> {
   // 3. Coalescing: N rapid edits produce at most 2 PUTs, never aborting in-flight PUT, monotonic If-Match.
   {
     const clock = new FakeClock();
-    const calls: Array<{ revision: number; name: string; desc: string; keepalive?: boolean; resolve: (r: WorkspaceRecord) => void }> = [];
+    const calls: Array<{ revision: number; name: string; desc: string; resolve: (r: WorkspaceRecord) => void }> = [];
     const acks: number[] = [];
     const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
       now: () => clock.nowMs,
       setTimeout: clock.setTimeout,
       clearTimeout: clock.clearTimeout,
-      update: (rec, name, _tree, meta, opts) => new Promise((resolve) => {
-        calls.push({ revision: rec.revision, name, desc: meta.description ?? "", keepalive: opts?.keepalive, resolve });
+      update: (rec, name, _tree, meta) => new Promise((resolve) => {
+        calls.push({ revision: rec.revision, name, desc: meta.description ?? "", resolve });
       }),
       onAck: (rec) => acks.push(rec.revision),
     });
@@ -386,26 +389,47 @@ async function run(): Promise<void> {
     equal(snapshotOfRecord(r6).name, "Ops6", "snapshotOfRecord extracts name");
   }
 
-  // 11. Pagehide flush({ keepalive: true }) dispatches synchronously with keepalive: true and never aborts on dispose().
+  // 11. WorkspaceAPI.update always sends keepalive: true through its bounded fetcher,
+  //     and queue.flush() dispatches synchronously without aborting on dispose().
   {
     const clock = new FakeClock();
-    const keepalives: Array<boolean | undefined> = [];
-    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
-      now: () => clock.nowMs,
-      setTimeout: clock.setTimeout,
-      clearTimeout: clock.clearTimeout,
-      update: async (_rec, _name, _tree, _meta, opts?: WorkspaceUpdateOptions) => {
-        keepalives.push(opts?.keepalive);
-        return makeRecord({ revision: 2, tree: tree2 });
-      },
+    const seenInits: Array<RequestInit | undefined> = [];
+    const api = new WorkspaceAPI(async (input, init) => {
+      if (String(input).includes("/api/csrf")) return new Response("", { status: 204 });
+      seenInits.push(init);
+      return new Response(JSON.stringify({
+        workspace_id: "0123456789abcdef0123456789abcdef",
+        name: "Ops",
+        normalized_name: "ops",
+        revision: 2,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:01Z",
+        tree: { kind: "split", direction: "row", weights: [50, 50], children: [
+          { kind: "leaf", session: { realm: "local", server: "default", name: "ws01" }, on_missing: "offer" },
+          { kind: "leaf", session: { realm: "local", server: "default", name: "ws02" }, on_missing: "offer" },
+        ] },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
     });
-    q.set(makeSnap("Ops", tree2), 800);
-    equal(keepalives.length, 0, "debounced before flush");
-    q.flush({ keepalive: true });
-    equal(keepalives, [true], "flush({ keepalive: true }) must dispatch synchronously");
-    q.dispose();
-    await flushMicrotasks();
-    equal(q.revision, 2, "dispose() must not abort an in-flight PUT");
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = { cookie: "__Host-persea-terminal-csrf=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" };
+    try {
+      const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+        now: () => clock.nowMs,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        update: (rec, name, tree, meta) => api.update(rec, name, tree, meta),
+      });
+      q.set(makeSnap("Ops", tree2), 800);
+      equal(seenInits.length, 0, "debounced before flush");
+      q.flush();
+      equal(seenInits.length, 1, "flush() dispatches synchronously");
+      equal(seenInits[0]?.keepalive, true, "every workspace PUT sets keepalive: true through fetcher");
+      q.dispose();
+      await flushMicrotasks();
+      equal(q.revision, 2, "dispose() must not abort an in-flight PUT");
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
   }
 
   // 12. 400/404/507 map to explicit non-retrying failed states; resumeWith recovers from refused.
@@ -630,8 +654,10 @@ async function run(): Promise<void> {
     equal(idleFired, 1, "onIdle fired once detached queue settled");
   }
 
-  // 18. rewriteTrees updates desired, ackedBody, and unconfirmedSentBodies so a
-  //     retrying PUT after a tmux rename never writes the old session name back.
+  // 18. rewriteTrees + observeSessionRename update desired, ackedBody, and
+  //     unconfirmedSentBodies so a retrying PUT after a tmux rename never
+  //     writes the old session name back, while passive observeAuthoritative
+  //     still refuses to advance a busy queue.
   {
     const clock = new FakeClock();
     const sentTrees: WorkspaceNode[] = [];
@@ -653,7 +679,10 @@ async function run(): Promise<void> {
     equal(q.state.kind, "retrying", "503 enters retrying");
     // Session ws02 renamed -> ws02-renamed on server (rev 1 -> 2).
     q.rewriteTrees((tree) => (tree === tree2 ? split("row", [s1, renamed]) : tree));
-    q.observeAuthoritative(makeRecord({ revision: 2, name: "Ops", tree: s1 }));
+    const renamedRec = makeRecord({ revision: 2, name: "Ops", tree: s1 });
+    equal(q.observeAuthoritative(renamedRec), false, "passive observeAuthoritative refuses retrying queue");
+    equal(q.observeSessionRename(makeRecord({ revision: 3, name: "Ops", tree: s1 })), false, "observeSessionRename refuses revision gap");
+    equal(q.observeSessionRename(renamedRec), true, "observeSessionRename advances exact +1 rename bump");
     q.retryNow();
     await flushMicrotasks();
     equal(q.state.kind, "saved", "retry saved cleanly against rev 2");
@@ -688,6 +717,7 @@ async function run(): Promise<void> {
     equal(calls, 1, "first PUT (with old ws02) in flight");
     // Session renamed while PUT #1 is still in flight!
     q.rewriteTrees((tree) => (tree === tree2 ? split("row", [s1, renamed]) : tree));
+    equal(q.observeSessionRename(makeRecord({ revision: 2, name: "Ops", tree: s1 })), false, "observeSessionRename does not mutate ack while PUT is in flight");
     releaseFirst();
     await flushMicrotasks();
     equal(calls, 2, "stale ack must immediately trigger corrective follow-up PUT");
@@ -703,9 +733,150 @@ async function run(): Promise<void> {
     conflictQ.set(makeSnap("Ops", tree3), 0);
     await flushMicrotasks();
     assert(conflictQ.state.kind === "conflict", "entered conflict");
-    conflictQ.updateConflictCurrent(makeRecord({ revision: 3, name: "Ops", tree: split("row", [s1, renamed]) }));
+    conflictQ.observeSessionRename(makeRecord({ revision: 3, name: "Ops", tree: split("row", [s1, renamed]) }));
     assert(conflictQ.state.kind === "conflict" && conflictQ.state.current?.revision === 3, "conflict current updated to rev 3");
     equal(conflictQ.state.current?.tree, split("row", [s1, renamed]), "Use theirs sees renamed tree");
+  }
+
+  // 20. observeAuthoritative MUST NOT advance a busy, retrying, conflict, or failed queue.
+  {
+    const clock = new FakeClock();
+    let calls = 0;
+    const sentRevs: number[] = [];
+    const remote2 = makeRecord({ revision: 2, name: "Ops", tree: split("row", [s1, s3]), description: "remote" });
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Ops", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec) => {
+        calls += 1;
+        sentRevs.push(rec.revision);
+        if (calls === 1) throw new WorkspaceAPIError("rate_limited", 429);
+        throw new WorkspaceAPIError("conflict", 409, remote2);
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "retrying after 429");
+    equal(q.observeAuthoritative(remote2), false, "observeAuthoritative refuses to advance retrying queue");
+    equal(q.revision, 1, "revision stays at 1 so next retry triggers honest 409");
+    q.retryNow();
+    await flushMicrotasks();
+    equal(sentRevs, [1, 1], "retry still uses base rev 1 instead of silently overwriting rev 2");
+    equal(q.state.kind, "conflict", "entered conflict instead of overwriting remote rev 2");
+    equal(q.observeAuthoritative(makeRecord({ revision: 3, tree: tree3 })), false, "observeAuthoritative refuses to advance conflicted queue");
+  }
+
+  // 21. resumeWith recovers from capacity (507) but preserves deleted (404) while updating desired.
+  {
+    const clock = new FakeClock();
+    let mode: "capacity" | "ok" | "deleted" = "capacity";
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        if (mode === "capacity") throw new WorkspaceAPIError("capacity", 507);
+        if (mode === "deleted") throw new WorkspaceAPIError("not_found", 404);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state, { kind: "failed", reason: "capacity" }, "507 maps to failed/capacity");
+    mode = "ok";
+    q.resumeWith(makeSnap("Ops", tree3), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "saved", "resumeWith recovers from capacity failure");
+    equal(q.revision, 2, "recovered capacity write advanced revision");
+
+    mode = "deleted";
+    q.set(makeSnap("Ops", s1), 0);
+    await flushMicrotasks();
+    equal(q.state, { kind: "failed", reason: "deleted" }, "404 maps to failed/deleted");
+    q.resumeWith(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state, { kind: "failed", reason: "deleted" }, "deleted stays failed on resumeWith");
+    equal(q.desiredSnapshot.tree, tree2, "desired snapshot updated for Save as new workspace");
+  }
+
+  // 22. Pending unload recovery round-trip across all four server states.
+  {
+    const mem = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v); },
+      removeItem: (k: string) => { mem.delete(k); },
+    };
+    const clock = new FakeClock();
+    let releasePut1!: () => void;
+    const liveQueue = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: () => new Promise<WorkspaceRecord>((resolve) => {
+        releasePut1 = () => resolve(makeRecord({ revision: 2, tree: tree2 }));
+      }),
+    });
+    // PUT A (tree2) is in flight while newer edit B (tree3) is queued behind it.
+    liveQueue.set(makeSnap("Ops", tree2), 0);
+    liveQueue.set(makeSnap("Ops", tree3), 250);
+    const exported = liveQueue.exportPendingRecovery();
+    assert(exported !== undefined, "busy queue exports recovery record");
+    equal(exported.baseRevision, 1, "exported base revision");
+    equal(exported.unconfirmed.length, 1, "in-flight PUT A recorded as unconfirmed");
+    writePendingWorkspaceRecoveries(storage, new Map<string, WorkspacePendingRecovery>([[exported.workspaceId, exported]]));
+    const parsedMap = readPendingWorkspaceRecoveries(storage);
+    const recovery = parsedMap.get(exported.workspaceId);
+    assert(recovery !== undefined, "recovery round-tripped through sessionStorage");
+
+    // Case A: Latest save (B) already landed -> discarded (undefined).
+    const caseA = WorkspaceSaveQueue.restorePendingRecovery(makeRecord({ revision: 3, tree: tree3 }), recovery, {
+      update: async () => fail("must not PUT when already landed"),
+    });
+    equal(caseA, undefined, "already-landed desired snapshot discards recovery");
+
+    // Case B: Earlier in-flight save (A) landed -> adopts rev 2 and saves B immediately!
+    const sentB: number[] = [];
+    const caseB = WorkspaceSaveQueue.restorePendingRecovery(makeRecord({ revision: 2, tree: tree2 }), recovery, {
+      update: async (rec, name, tree) => {
+        sentB.push(rec.revision);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    assert(caseB !== undefined, "case B creates recovery queue");
+    await flushMicrotasks();
+    equal(sentB, [2], "case B sends desired B against rev 2 without false conflict");
+    equal(caseB.state.kind, "saved", "case B settled saved");
+    equal(caseB.revision, 3, "case B advanced to rev 3");
+
+    // Case C: Nothing landed yet (rev 1) -> sends desired B against rev 1.
+    const sentC: number[] = [];
+    const caseC = WorkspaceSaveQueue.restorePendingRecovery(makeRecord({ revision: 1, tree: s1 }), recovery, {
+      update: async (rec, name, tree) => {
+        sentC.push(rec.revision);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    assert(caseC !== undefined, "case C creates recovery queue");
+    await flushMicrotasks();
+    equal(sentC, [1], "case C sends desired B against rev 1");
+    equal(caseC.state.kind, "saved", "case C settled saved");
+
+    // Case D: Another device wrote an unrelated rev 2 -> enters conflict without overwriting!
+    let caseDPuts = 0;
+    const remoteOther = makeRecord({ revision: 2, tree: split("row", [s1, s3]), description: "other-device" });
+    const caseD = WorkspaceSaveQueue.restorePendingRecovery(remoteOther, recovery, {
+      update: async () => { caseDPuts += 1; return remoteOther; },
+    });
+    assert(caseD !== undefined, "case D creates conflicted queue");
+    equal(caseDPuts, 0, "case D must never overwrite another device's change");
+    assert(caseD.state.kind === "conflict", "case D enters conflict");
+    equal(caseD.state.current?.revision, 2, "case D carries server conflict record");
+
+    clearPendingWorkspaceRecovery(storage, exported.workspaceId);
+    equal(readPendingWorkspaceRecoveries(storage).size, 0, "cleared recovery entry");
+    releasePut1();
   }
 
   console.log("workspace save queue unit tests: PASS");
