@@ -33,10 +33,10 @@ const ATTRIBUTE_CSP = BASE_CSP + "; style-src-attr 'unsafe-inline'";
 const REALM = "local";
 const SERVER = "private";
 
-function authorityFor(sessionId, created) {
+function authorityFor(sessionId, created, bootId = "boot-workspace", serverPid = 42, serverStart = 100) {
   return Object.freeze({
     realm: REALM, server: SERVER, uid: 1000, selector_kind: "socket_path", selector_value: "/tmp/private.sock",
-    boot_id: "boot-workspace", server_pid: 42, server_start: 100, session_id: sessionId, session_created: created,
+    boot_id: bootId, server_pid: serverPid, server_start: serverStart, session_id: sessionId, session_created: created,
   });
 }
 
@@ -121,6 +121,9 @@ function startWorkspaceFixture(ui, options = {}) {
   let nextSessionSerial = 0;
   let nextAttachmentId = 0;
   const state = {
+    bootId: "boot-workspace",
+    serverPid: 42,
+    serverStart: 100,
     sessions: new Map(),        // name -> session record
     workspaces: new Map(),      // normalized name -> durable workspace record
     handles: new Map(),         // handle -> { purpose, consumed, session }
@@ -150,7 +153,7 @@ function startWorkspaceFixture(ui, options = {}) {
     const session = {
       name,
       sessionId,
-      authority: authorityFor(sessionId, 200 + nextSessionSerial),
+      authority: authorityFor(sessionId, 200 + nextSessionSerial, state.bootId, state.serverPid, state.serverStart),
       // open | adoptable | missing | blocked_alt_screen | blocked_multi_pane | blocked_multi_window | blocked_foreign_server | slots_exhausted | unavailable
       projection: "open",
       detail: null,
@@ -191,6 +194,9 @@ function startWorkspaceFixture(ui, options = {}) {
 
   function reset(names) {
     for (const attachment of state.attachments) if (attachment.socket && !attachment.socket.closed) attachment.socket.close(1000, "fixture_reset");
+    state.bootId = "boot-workspace";
+    state.serverPid = 42;
+    state.serverStart = 100;
     state.sessions.clear();
     state.handles.clear();
     state.offers.clear();
@@ -237,6 +243,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.agentPatchFaults = [];
     state.aliasLog = [];
     state.aliasError = "";
+    state.renameLog = [];
     state.promoteLog = [];
     state.holdPromote = false;
     state.promoteFull = false;
@@ -361,6 +368,7 @@ function startWorkspaceFixture(ui, options = {}) {
     promoteLog: state.promoteLog.slice(),
     heldPromotes: state.heldPromoteResolvers.length,
     aliasLog: state.aliasLog.slice(),
+    renameLog: state.renameLog.slice(),
     agentPatchLog: state.agentPatchLog.slice(),
     sessionCreateLog: state.sessionCreateLog.slice(),
     adoptionBodies: state.adoptionBodies.slice(),
@@ -671,6 +679,25 @@ function startWorkspaceFixture(ui, options = {}) {
             detail: input.replacementDetail || null,
             created: true,
           });
+        }
+        if (typeof input.rebootBootId === "string" && input.rebootBootId) {
+          state.bootId = input.rebootBootId;
+          state.serverPid += 100;
+          state.serverStart += 500;
+          for (const attachment of state.attachments) {
+            if (attachment.socket && !attachment.socket.closed) attachment.socket.close(1011, "reboot");
+          }
+          state.handles.clear();
+          state.offers.clear();
+          for (const session of state.sessions.values()) {
+            if (session.projection === "missing" || session.ephemeral) continue;
+            nextSessionSerial += 1;
+            const nextId = `$${nextSessionSerial}`;
+            session.sessionId = nextId;
+            session.authority = authorityFor(nextId, 200 + nextSessionSerial, state.bootId, state.serverPid, state.serverStart);
+            session.bindings.clear();
+            session.lease = null;
+          }
         }
         if (input.expireAllBindings) for (const session of state.sessions.values()) session.bindings.clear();
         if (typeof input.closeAllLive === "string") {
@@ -1654,6 +1681,97 @@ function startWorkspaceFixture(ui, options = {}) {
         name: body.name,
         session_id: created.sessionId,
         ...(cols && rows ? { columns: cols, rows } : {}),
+      }));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/sessions/rename") {
+      const body = await readJSON(request);
+      const failRename = (status, code) => {
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code, error: code }));
+      };
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || typeof body.handle !== "string" || typeof body.name !== "string") {
+        failRename(400, "invalid_request"); return;
+      }
+      const nextName = body.name.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(nextName) || nextName.startsWith("persea-ephem-") || nextName.startsWith("persea-attach-")) {
+        failRename(400, "invalid_name"); return;
+      }
+      const entry = state.handles.get(body.handle);
+      if (!entry || entry.purpose !== "alias") {
+        failRename(410, "session_gone"); return;
+      }
+      const session = [...state.sessions.values()].find((item) => item.sessionId === entry.sessionId && item.projection !== "missing");
+      if (!session) {
+        failRename(410, "session_gone"); return;
+      }
+      if (session.ephemeral) {
+        failRename(403, "is_ephemeral"); return;
+      }
+      const oldName = session.name;
+      if (nextName !== oldName) {
+        const collision = state.sessions.get(nextName);
+        if (collision && collision.projection !== "missing") {
+          failRename(409, "name_taken"); return;
+        }
+        state.sessions.delete(oldName);
+        session.name = nextName;
+        state.sessions.set(nextName, session);
+        for (const h of state.handles.values()) {
+          if (h.sessionId === session.sessionId) h.session = nextName;
+        }
+        for (const attachment of state.attachments) {
+          if (attachment.sessionId === session.sessionId) attachment.session = nextName;
+        }
+      }
+      const treeHasName = (node, targetName) => {
+        if (!node) return false;
+        if (node.kind === "leaf") {
+          return node.session?.realm === REALM && node.session?.server === SERVER && node.session?.name === targetName;
+        }
+        return Array.isArray(node.children) && node.children.some((child) => treeHasName(child, targetName));
+      };
+      const renameNode = (node) => {
+        if (!node) return node;
+        if (node.kind === "leaf") {
+          if (node.session?.realm === REALM && node.session?.server === SERVER && node.session?.name === oldName) {
+            return { ...node, session: { ...node.session, name: nextName } };
+          }
+          return node;
+        }
+        return { ...node, children: (node.children || []).map(renameNode) };
+      };
+      const updatedWorkspaces = [];
+      const skippedWorkspaces = [];
+      if (nextName !== oldName) {
+        for (const [key, record] of [...state.workspaces.entries()]) {
+          if (!treeHasName(record.tree, oldName)) continue;
+          if (treeHasName(record.tree, nextName)) {
+            skippedWorkspaces.push({ workspace_id: record.workspace_id, name: record.name });
+            continue;
+          }
+          const nextRec = {
+            ...record,
+            revision: record.revision + 1,
+            updated_at: "2026-08-28T00:01:00Z",
+            tree: renameNode(record.tree),
+          };
+          state.workspaces.set(key, nextRec);
+          updatedWorkspaces.push(nextRec);
+        }
+      }
+      state.renameLog.push({ oldName, name: nextName, sessionId: session.sessionId });
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        realm: REALM,
+        server: SERVER,
+        old_name: oldName,
+        name: nextName,
+        session_id: session.sessionId,
+        authority: session.authority,
+        updated_workspaces: updatedWorkspaces,
+        skipped_workspaces: skippedWorkspaces,
+        workspace_sync_failed: false,
       }));
       return;
     }

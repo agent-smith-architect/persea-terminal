@@ -35,11 +35,12 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - **Quick Shell tabs can be sorted.** Drag a tab along the strip, or press `Shift`+Left or Right on it. Each workspace keeps its order on this device, and new shells go last.
 
 - **Insert puts an agent reference into the note or file you are editing**: at the cursor in Notes, in an attached file, or in a comment, suggestion or reply of a file review. Undo takes it back. Once you stop editing, it goes to the Composer again. Reading a note or file changes nothing.
+- **Rename a running tmux session in place** from **Session info** in the terminal header menu. Renaming updates the session in tmux without dropping the live terminal, and automatically updates saved workspaces, aliases, Composer drafts, per-pane zoom, and scrollback references to the new name.
 - **Pointing at an agent of a quick shell in the Agents menu shows where it runs**, also with the arrow keys: its tab and pane are outlined, or **Shell** in the header while Quick Shell is closed. If it belongs to another workspace, that workspace's tab is, or the workspace switcher when the tab has no room.
 
 ### Changed
 
-- **Keep** in Quick Shell needs only Enter: the suggested name is filled in. **Add to** puts the session in this workspace, in another saved workspace, beside a standalone terminal, or nowhere, and replaces **Keep & Split**. **Details** can set an alias and the agent's name and note.
+- **Keep** in Quick Shell needs only Enter: the suggested name is filled in. **Add to** puts the session in this workspace, in another saved workspace, beside a standalone terminal, or nowhere, and replaces **Keep & Split**. Fields are labeled explicitly as **Tmux session name**, **Tmux session alias**, **Agent name**, and **Agent description** so session and agent metadata are easy to tell apart.
 
   A saved workspace without unsaved layout changes is saved with the new pane. If one of these steps fails, the session is kept all the same and a notice says what is left to do.
 - On a phone, **Agents** in Quick actions opens the Agents menu.
@@ -51,6 +52,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ### Fixed
 
+- **Per-terminal zoom, Composer height, and scrollback overrides survive host reboots and tmux server restarts.** Ordinary sessions now store these device-local preferences by logical realm, server, and session name instead of the transient tmux server incarnation, migrating existing overrides automatically on first open.
 - **The Composer no longer loses text that was being inserted.** If the page reloads or crashes, or you change session, before the terminal confirms an Insert, the text is in **Recent prompts**, marked **Delivery unknown — check terminal**, and what you typed since stays in the Composer. Such text never returns to the draft by itself, and **↑** passes over it, because it may have run already: check the terminal, then click it to load it again. Text that did not reach the terminal is marked **Not sent**. If the browser has no room to store a copy, the Composer says that this tab alone has the text.
 - A draft that you replace by loading a recent prompt is listed there at once as **Not sent**, until **Undo** brings it back. Text that you clear is not listed.
 - When the same session is edited in two tabs at once, the later draft stays in the Composer, and the other one goes to Recent prompts.

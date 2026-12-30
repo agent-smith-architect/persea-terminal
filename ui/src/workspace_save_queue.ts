@@ -210,6 +210,59 @@ export class WorkspaceSaveQueue {
     return true;
   }
 
+  /**
+   * Rewrites every cached tree in this queue (desired, last acked body,
+   * unconfirmed in-flight/timed-out bodies, and any conflict server record)
+   * in place — e.g. when a tmux session is renamed — so in-flight saves,
+   * retries, Use theirs, and Keep mine never restore the old session name.
+   */
+  rewriteTrees(fn: (tree: WorkspaceNode) => WorkspaceNode): void {
+    const nextDesired = fn(this.desired.tree);
+    if (nextDesired !== this.desired.tree) {
+      this.desired = Object.freeze({ ...this.desired, tree: nextDesired });
+      // If a PUT carrying the pre-rename tree is already in flight, advance
+      // version so its acknowledgement triggers a corrective follow-up PUT.
+      if (this.inflight !== undefined) {
+        this.version += 1;
+      }
+    }
+    if (this.ackedBody) {
+      const nextAcked = fn(this.ackedBody.tree);
+      if (nextAcked !== this.ackedBody.tree) {
+        this.ackedBody = Object.freeze({ ...this.ackedBody, tree: nextAcked });
+      }
+    }
+    for (let i = 0; i < this.unconfirmedSentBodies.length; i += 1) {
+      const prior = this.unconfirmedSentBodies[i]!;
+      const nextPrior = fn(prior.tree);
+      if (nextPrior !== prior.tree) {
+        this.unconfirmedSentBodies[i] = Object.freeze({ ...prior, tree: nextPrior });
+      }
+    }
+    if (this.stateVal.kind === "conflict" && this.stateVal.current) {
+      const nextConflictTree = fn(this.stateVal.current.tree);
+      if (nextConflictTree !== this.stateVal.current.tree) {
+        this.stateVal = Object.freeze({
+          kind: "conflict",
+          current: Object.freeze({ ...this.stateVal.current, tree: nextConflictTree }),
+        });
+      }
+    }
+  }
+
+  /**
+   * Updates the conflict snapshot's authoritative server record when a newer
+   * revision arrives (e.g. from an in-place session rename), so "Use theirs"
+   * and "Keep mine" use the latest server tree and revision.
+   */
+  updateConflictCurrent(record: WorkspaceRecord): void {
+    if (this.stateVal.kind !== "conflict") return;
+    if (record.workspaceId !== this.ack.workspaceId) return;
+    const prev = this.stateVal.current;
+    if (prev && record.revision <= prev.revision) return;
+    this.stateVal = Object.freeze({ kind: "conflict", current: record });
+  }
+
   set(snapshot: WorkspaceSnapshot, delayMs: number): void {
     this.desired = snapshot;
     this.version += 1;

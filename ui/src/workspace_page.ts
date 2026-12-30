@@ -23,8 +23,9 @@ import "./workspace_page.css";
 import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice, type WorkspaceSwitchOutcome } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
-import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, readTerminalFontOverride, resolveTerminalFontMode, scratchFontContext, terminalFontScope, workspaceFontContext, type ResolvedTerminalFont } from "./terminal_font_preferences";
+import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRowsWithFallback } from "./scrollback_preferences";
+import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, readTerminalFontOverride, readTerminalFontOverrideWithFallback, resolveTerminalFontMode, scratchFontContext, stableSessionPreferenceKey, terminalFontScope, workspaceFontContext, type ResolvedTerminalFont } from "./terminal_font_preferences";
+import type { SessionRenameSuccess } from "./session_rename_client";
 import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
@@ -43,9 +44,11 @@ import {
 } from "./terminal_preview";
 import {
   migrateSleepingPanePreferences,
+  migrateWorkspaceDeviceStateForSessionRename,
   pruneSleepingLeaves,
   pruneSleepingSavedWorkspaces,
   readSleepingPaneKeys,
+  remapDeviceWeightsMap,
   setPaneSleepingPreference,
   type SleepScope,
 } from "./workspace_sleep_preferences";
@@ -2803,9 +2806,15 @@ export class WorkspacePage {
     const prefs = this.preferences.snapshot().preferences;
     const snap = this.inventory.latest();
     const resolved = snap ? resolveLeaf(snap, cell.leaf.session) : undefined;
-    const draftScope = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
-    const scope = draftScope ? terminalFontScope(draftScope, this.currentFontScopeContext()) : undefined;
-    const override = scope ? readTerminalFontOverride(scope, safeLocalStorage(this.win) ?? null) : null;
+    const stableKey = stableSessionPreferenceKey(cell.leaf.session.realm, cell.leaf.session.server, cell.leaf.session.name);
+    const legacyKey = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
+    const context = this.currentFontScopeContext();
+    const scope = stableKey ? terminalFontScope(stableKey, context) : undefined;
+    const legacyScope = legacyKey ? terminalFontScope(legacyKey, context) : undefined;
+    const storage = safeLocalStorage(this.win) ?? null;
+    const override = scope
+      ? readTerminalFontOverrideWithFallback(scope, legacyScope, storage)
+      : (legacyScope ? readTerminalFontOverride(legacyScope, storage) : null);
     return resolveTerminalFontMode(override, prefs.fontSize);
   };
 
@@ -5720,6 +5729,9 @@ export class WorkspacePage {
         this.renderPanePicker();
         this.notifyPaneLifecycleForAgents(true);
       },
+      onSessionRenamed: (result: SessionRenameSuccess) => {
+        this.handleSessionRenamed(pane, result);
+      },
       // terminal's hook is a VETO: the page's pointer rule decides whether a
       // COMMIT may claim focus at all; this policy only withholds it from
       // non-designated panes and whenever workspace chrome (editor, Save as
@@ -5881,11 +5893,164 @@ export class WorkspacePage {
     this.persistScratchIfActive(replaced.value);
   }
 
+  private handleSessionRenamed(pane: PaneRuntime, result: SessionRenameSuccess): void {
+    if (this.torndown) return;
+    const oldSelector: SessionSelector = Object.freeze({ realm: result.realm, server: result.server, name: result.oldName });
+    const nextSelector: SessionSelector = Object.freeze({ realm: result.realm, server: result.server, name: result.name });
+    const oldKey = sessionKey(oldSelector);
+    const newKey = sessionKey(nextSelector);
+
+    const rewriteTree = (tree: WorkspaceNode): WorkspaceNode => {
+      const entries = leafEntries(tree);
+      if (entries.some((entry) => sameSession(entry.leaf.session, nextSelector))) return tree;
+      const hit = entries.find((entry) => sameSession(entry.leaf.session, oldSelector));
+      if (!hit) return tree;
+      const replaced = replaceLeafSession(tree, hit.path, nextSelector);
+      return replaced.ok ? replaced.value : tree;
+    };
+
+    // 1. Rewrite every save queue's cached trees FIRST so in-flight saves,
+    //    retrying writes, Use theirs, and Keep mine never restore the old name.
+    if (oldKey !== newKey) {
+      for (const queue of this.saveQueues.values()) {
+        queue.rewriteTrees(rewriteTree);
+      }
+      migrateWorkspaceDeviceStateForSessionRename(oldKey, newKey, this.win);
+    }
+
+    // 2. Update saved workspace records & queues returned by the server.
+    //    Only advance revisions directly when updated.revision === known + 1
+    //    (proving no other device edited in between); otherwise keep our local
+    //    revision so conflict detection stays intact, and pass the gap record
+    //    through adoptListedRecord after local rekeying.
+    let remoteGapUpdated: WorkspaceRecord | undefined;
+    for (const updated of result.updatedWorkspaces) {
+      this.upsertWorkspaceRecord(updated);
+      const queue = this.saveQueues.get(updated.workspaceId);
+      if (queue) {
+        if (queue.isConflict()) {
+          queue.updateConflictCurrent(updated);
+        } else if (updated.revision === queue.revision + 1) {
+          queue.observeAuthoritative(updated);
+        }
+      }
+      if (this.record?.workspaceId === updated.workspaceId) {
+        if (updated.revision === this.record.revision + 1) {
+          this.record = updated;
+        } else {
+          this.record = Object.freeze({ ...this.record, tree: rewriteTree(this.record.tree) });
+          if (updated.revision > this.record.revision) {
+            remoteGapUpdated = updated;
+          }
+        }
+      }
+    }
+
+    // 3. Rewrite cached view-states for other workspaces so switching back never
+    //    revives oldName (including in cached Undo history).
+    if (oldKey !== newKey) {
+      for (const [wsId, cached] of Array.from(this.workspaceViewStates.entries())) {
+        const nextWorking = rewriteTree(cached.workingTree);
+        const nextUndo = cached.undoStack.map(rewriteTree);
+        const undoChanged = nextUndo.some((tree, idx) => tree !== cached.undoStack[idx]);
+        const nextDesignated = cached.designated === oldKey ? newKey : cached.designated;
+        const updatedRec = result.updatedWorkspaces.find((w) => w.workspaceId === wsId);
+        const nextRevision = updatedRec && updatedRec.revision === cached.revision + 1
+          ? updatedRec.revision
+          : cached.revision;
+        if (nextWorking !== cached.workingTree || undoChanged || nextDesignated !== cached.designated || nextRevision !== cached.revision) {
+          this.workspaceViewStates.set(wsId, Object.freeze({
+            revision: nextRevision,
+            workingTree: nextWorking,
+            designated: nextDesignated,
+            undoStack: Object.freeze(nextUndo),
+          }));
+        }
+      }
+    }
+
+    // 4. Update live pane identity + re-key active workspace cell/tree/editor state in place (zero disconnect).
+    if (pane.identity && sameSession(pane.identity.selector, oldSelector)) {
+      pane.identity = Object.freeze({ ...pane.identity, selector: nextSelector, sessionId: result.sessionId });
+    }
+    const view = this.view;
+    if (oldKey !== newKey && view && this.workingTree) {
+      const nextWorking = rewriteTree(this.workingTree);
+      const nextEntry = leafEntries(nextWorking).find((entry) => entry.key === newKey);
+      const livePane = this.panes.get(oldKey);
+      if (nextWorking !== this.workingTree && nextEntry && livePane && view.rekeyCell(oldKey, newKey, nextEntry.leaf)) {
+        this.panes.delete(oldKey);
+        livePane.leaf = nextEntry.leaf;
+        this.panes.set(newKey, livePane);
+        if (this.designated === oldKey) this.designated = newKey;
+        this.workingTree = nextWorking;
+        this.updateViewPreservingScroll(nextWorking);
+        if (this.isScratch()) this.persistScratchIfActive(nextWorking);
+      }
+      if (this.draft) this.draft = rewriteTree(this.draft);
+      if (this.selectedDraftKey === oldKey) this.selectedDraftKey = newKey;
+      if (this.pendingAliases.has(oldKey)) {
+        const pendingVal = this.pendingAliases.get(oldKey)!;
+        this.pendingAliases.delete(oldKey);
+        if (!this.pendingAliases.has(newKey)) this.pendingAliases.set(newKey, pendingVal);
+      }
+      this.clearTextCommitTimer(`alias:${oldKey}`);
+      if (this.editSession) {
+        const sess = this.editSession;
+        const nextAliasErrors = new Map<string, string>();
+        for (const [k, msg] of sess.aliasErrors.entries()) {
+          nextAliasErrors.set(k === oldKey ? newKey : k, msg);
+        }
+        const { map: nextEntryWeights } = remapDeviceWeightsMap(sess.entryDeviceWeights, oldKey, newKey);
+        this.editSession = {
+          ...sess,
+          entryDurable: Object.freeze({ ...sess.entryDurable, tree: rewriteTree(sess.entryDurable.tree) }),
+          entryLive: rewriteTree(sess.entryLive),
+          entryDeviceWeights: nextEntryWeights,
+          aliasErrors: nextAliasErrors,
+          ...(sess.preAliasTree ? { preAliasTree: rewriteTree(sess.preAliasTree) } : {}),
+        };
+      }
+      if (this.undoStack.length > 0) {
+        for (let i = 0; i < this.undoStack.length; i += 1) {
+          this.undoStack[i] = rewriteTree(this.undoStack[i]!);
+        }
+      }
+    }
+    if (oldKey !== newKey) {
+      for (const entry of this.parkedPanes.values()) {
+        if (entry.pane.identity && sameSession(entry.pane.identity.selector, oldSelector)) {
+          entry.pane.identity = Object.freeze({ ...entry.pane.identity, selector: nextSelector, sessionId: result.sessionId });
+        }
+        if (sameSession(entry.pane.leaf.session, oldSelector)) {
+          entry.pane.leaf = Object.freeze({ ...entry.pane.leaf, session: nextSelector });
+        }
+      }
+    }
+
+    if (remoteGapUpdated) {
+      this.adoptListedRecord(remoteGapUpdated);
+    } else if (result.updatedWorkspaces.length === 0 && oldKey !== newKey) {
+      // Refresh authoritative workspace records after a lost-reply retry or external rename.
+      void this.refreshWorkspaceList();
+    }
+
+    this.syncPaneIdentity(pane);
+    this.applyFocusMarks();
+    this.renderWorkspaceStrip();
+    this.renderPanePicker();
+    if (this.editing) this.renderEditor();
+    if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+    this.agentsMenu?.sync();
+    void this.refreshPresentation();
+  }
+
   private mountController(_key: string, pane: PaneRuntime, resolution: Extract<LeafResolution, { kind: "resolved" }>, initialCSRF?: string): void {
     if (!this.paneCanAttach(pane)) return;
     const { session, identity } = resolution;
     const { styleNonce } = this.options;
-    const historyRows = readTerminalScrollbackRows(identity.incarnationKey, this.options.historyRows);
+    const preferenceScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
+    const historyRows = readTerminalScrollbackRowsWithFallback(preferenceScope, identity.incarnationKey, this.options.historyRows);
     pane.projectionDetail = session.unified?.state === "open" ? session.unified.detail : undefined;
     pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
     this.renderPanePicker();
@@ -5897,6 +6062,7 @@ export class WorkspacePage {
       ...(pane.initialClaimIntent !== undefined ? { initialClaimIntent: pane.initialClaimIntent } : {}),
       incarnationKey: identity.incarnationKey,
       composerStorageScope: identity.incarnationKey,
+      ...(preferenceScope ? { preferenceScope } : {}),
       fontScopeContext: this.currentFontScopeContext(),
       initialIdentity: identity,
       identityVerified: true,

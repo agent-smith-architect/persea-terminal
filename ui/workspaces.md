@@ -262,9 +262,10 @@ trusted **Open workspace** click.
     the grid, so the new pane is in sight.
   - The terminal of a standalone split is the one that was there when Keep was
     pressed. After a switch to another session nothing is split.
-  - **Details** sets the session's alias, and the name and note of its agent. The
-    agent's fields appear only once their current text was read, and only changed
-    ones are sent.
+  - **Optional: session alias & agent** (or **Optional: tmux session alias**
+    when no agent is running) sets the **Tmux session alias**, **Agent name**,
+    and **Agent description**. The agent's fields appear only once their current
+    text was read, and only changed ones are sent.
   - The promotion comes first and is never repeated or rolled back. If its answer
     is lost, the session list tells whether the shell was kept. If that list is
     missing too, the next Keep reads it before it sends anything. Until then the
@@ -272,6 +273,14 @@ trusted **Open workspace** click.
     (`quick_shell_keep.ts`): one that fails does not stop the rest, and a single
     notice says what is left to do. Opening another workspace in the meantime
     leaves that workspace untouched.
+- **Session info rename and reboot-resilient zoom:** **Session info** in a
+  running pane's tag menu exposes **Tmux session → Rename** to rename an
+  ordinary tmux session in place without dropping its live attachment; the
+  server updates saved workspaces, aliases, Composer drafts, and session
+  metadata while the browser migrates device-local font, Composer height, and
+  scrollback preferences. Ordinary sessions key those visual preferences by
+  logical `(realm, server, name)` so per-pane zoom survives host reboots and
+  tmux server restarts.
 - **Quick Shell tab order:** drag a tab along the strip, or press `Shift`+Left or
   Right on it. A line marks the new place. Below the header the same drag looks
   for a pane instead (see split view), and back on the strip it sorts again.

@@ -688,3 +688,38 @@ func (s *aliasStore) reconcile(live []aliasSession, complete map[string]bool) er
 	}
 	return s.commitLocked(before)
 }
+
+// renameLive updates the recorded session name for one already-bound live
+// incarnation after an in-place tmux rename without detaching sibling sessions.
+func (s *aliasStore) renameLive(auth proto.Authority, newName string) error {
+	if s == nil || !auth.Valid() || newName == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.availableLocked(); err != nil {
+		return err
+	}
+	before := s.snapshotLocked()
+	targetKey := authorityKey(auth)
+	now := s.now().UTC()
+	changed := false
+	for id, r := range s.records {
+		if r.State != "active" || authorityKey(r.Incarnation) != targetKey || r.SessionName == newName {
+			continue
+		}
+		r.SessionName = newName
+		r.Revision++
+		r.UpdatedAt = now
+		s.records[id] = r
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if err := s.fitLocked(""); err != nil {
+		s.records = before
+		return err
+	}
+	return s.commitLocked(before)
+}

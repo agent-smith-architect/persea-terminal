@@ -137,7 +137,7 @@ export function validateKeep(
   if (!SESSION_NAME_RE.test(name)) return refuse("name", ephemeralErrorMessage("invalid_name", "promote"));
   const alias = fields.alias.trim();
   if ([...alias].length > ALIAS_MAX || CONTROL_CHARACTER_RE.test(alias)) {
-    return refuse("alias", `Use up to ${ALIAS_MAX} characters for the alias, without control characters.`);
+    return refuse("alias", `Use up to ${ALIAS_MAX} characters for the tmux session alias, without control characters.`);
   }
   const patch: { alias?: string; description?: string } = {};
   if (agent) {
@@ -147,7 +147,7 @@ export function validateKeep(
     }
     const agentNote = line(fields.agentNote);
     if ([...agentNote].length > AGENT_NOTE_MAX || AGENT_REFUSED_CHARACTER_RE.test(agentNote)) {
-      return refuse("agentNote", `Use up to ${AGENT_NOTE_MAX} characters for the note, without joined emoji or invisible characters.`);
+      return refuse("agentNote", `Use up to ${AGENT_NOTE_MAX} characters for the agent description, without joined emoji or invisible characters.`);
     }
     if (agentName !== line(agent.alias)) patch.alias = agentName;
     if (agentNote !== line(agent.description)) patch.description = agentNote;

@@ -57,7 +57,7 @@ assert(tapActivationSource.includes("const armedPointers = new Map<number,")
 assert(!source.includes('className = "persea-unified-session-switch"'), "top-bar session switch must be absent");
 assert(source.includes("controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle)"), "the compact primary row must contain contextual Select/Copy, Paste, committed size, Quick actions and Composer in order");
 assert(source.includes('document.createElement("div");\n    identityDetails.className = "persea-unified-identity__details"'), "tag popover must be a neutral shell");
-assert(source.includes("identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details)")
+assert(source.includes("identityInfoDrawer.append(renameEditor, aliasEditor, identityFacts, this.identityAgents.details)")
   && source.includes("identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion)"), "disclosed facts and switcher must have separate hosts");
 assert(source.includes("private sessionInventoryRequest?: Promise<void>"), "inventory loading must be one shared single flight");
 assert(source.includes("this.identitySessionSwitcher?.setInventory(inventory)"), "tag switcher must consume the shared inventory projection");

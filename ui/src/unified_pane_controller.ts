@@ -18,7 +18,9 @@
 // substitute (B2).
 import { csrfToken, csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
-import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
+import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRowsWithFallback } from "./scrollback_preferences";
+import { stableSessionPreferenceKey } from "./terminal_font_preferences";
+import type { SessionRenameSuccess } from "./session_rename_client";
 import { adoptFailureMessage, authorityFromDraftScope, readInventory, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { InputResultCode, InputResumeOutcome } from "./input_results";
@@ -241,6 +243,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   prepareLocation?(session: DashboardSession): () => void;
   onIdentityReplaced?(identity: ResolvedPaneIdentity, session: DashboardSession): void;
   onSessionCommitted?(session: DashboardSession): void;
+  onSessionRenamed?(result: SessionRenameSuccess): void;
   claimFocusOnCommit?: CommitFocusPolicy;
   isDesignatedPane?: () => boolean;
   designatePane?: () => void;
@@ -318,7 +321,10 @@ export type UnifiedPaneControllerOptions = Readonly<{
   aliasLabel?: string;
   imageRealm?: string;
   composerStorageScope?: string;
+  preferenceScope?: string;
   fontScopeContext?: string;
+  canRenameSession?: boolean;
+  onSessionRenamed?(result: SessionRenameSuccess): void;
   stageImage?(file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   stageImageForRealm?(realm: string, file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   mintReloadHandle?(source: string, signal: AbortSignal): Promise<string>;
@@ -329,6 +335,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   prepareLocation?(session: DashboardSession): () => void;
   onIdentityReplaced?(identity: ResolvedPaneIdentity, session: DashboardSession): void;
   onSessionCommitted?(session: DashboardSession): void;
+  onSessionRenamed?(result: SessionRenameSuccess): void;
   claimFocusOnCommit?: CommitFocusPolicy;
   isDesignatedPane?: () => boolean;
   designatePane?: () => void;
@@ -392,6 +399,7 @@ type PreparedSessionSwitch = Readonly<{
     sessionName: string;
     aliasLabel?: string;
     composerStorageScope: string;
+    preferenceScope?: string;
     stageImage?: (file: File, signal: AbortSignal) => Promise<ComposerStagedImage>;
   }>;
   replaceLocation?: () => void;
@@ -464,6 +472,7 @@ export class UnifiedPaneController {
       ...(options.prepareLocation ? { prepareLocation: options.prepareLocation } : {}),
       ...(options.onIdentityReplaced ? { onIdentityReplaced: options.onIdentityReplaced } : {}),
       ...(options.onSessionCommitted ? { onSessionCommitted: options.onSessionCommitted } : {}),
+      ...(options.onSessionRenamed ? { onSessionRenamed: options.onSessionRenamed } : {}),
       ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
       ...(options.designatePane ? { designatePane: options.designatePane } : {}),
       ...(options.isDesignatedPane ? { isDesignatedPane: options.isDesignatedPane } : {}),
@@ -477,7 +486,17 @@ export class UnifiedPaneController {
       ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
       ...(options.observer ? { observer: options.observer } : {}),
     });
-    const historyRows = readTerminalScrollbackRows(options.incarnationKey, options.historyRows);
+    const initialPreferenceScope = options.preferenceScope
+      ?? (options.canRenameSession !== false
+        && options.initialIdentity
+        && options.initialIdentity.selector.name !== options.initialIdentity.sessionId
+        ? stableSessionPreferenceKey(
+          options.initialIdentity.selector.realm,
+          options.initialIdentity.selector.server,
+          options.initialIdentity.selector.name,
+        )
+        : undefined);
+    const historyRows = readTerminalScrollbackRowsWithFallback(initialPreferenceScope, options.incarnationKey, options.historyRows);
     this.lastControlHandle = mode === "control" ? options.initialHandle : undefined;
     this.lastControlHandleIdentity = mode === "control" ? options.incarnationKey : null;
     this.snapshotGeneration = options.initialSnapshotGeneration ?? 0;
@@ -499,7 +518,10 @@ export class UnifiedPaneController {
     this.page = new UnifiedTerminalPage({
       root, port: this.transport, capabilityMode: mode, styleNonce, historyRows,
       ...(options.incarnationKey ? { scrollbackScope: options.incarnationKey } : {}),
+      ...(initialPreferenceScope ? { preferenceScope: initialPreferenceScope } : {}),
       ...(options.fontScopeContext ? { fontScopeContext: options.fontScopeContext } : {}),
+      ...(options.canRenameSession !== undefined ? { canRenameSession: options.canRenameSession } : {}),
+      onSessionRenamed: (result) => this.handleSessionRenamed(result),
       ...(options.onScrollbackChanged ? { onScrollbackChanged: options.onScrollbackChanged } : {}),
       reloadRecordedHistory: () => {
         if (this.disposed || this.currentSource === null || this.refitPending || this.switchPending || this.reconnecting || this.transport.endpointReplacementBusy()) return false;
@@ -1236,7 +1258,10 @@ export class UnifiedPaneController {
 
   private prepareSessionSwitch(session: DashboardSession, abort: AbortController, csrf = csrfToken()): PreparedSessionSwitch {
     const identity = this.runtimeIdentity(session);
-    const historyRows = readTerminalScrollbackRows(session.draftScope);
+    const preferenceScope = this.options.canRenameSession === false
+      ? undefined
+      : stableSessionPreferenceKey(session.realm, session.server, session.name);
+    const historyRows = readTerminalScrollbackRowsWithFallback(preferenceScope, session.draftScope);
     // Another session's stream: nothing to resume.
     const endpoint = this.buildEndpoint(session.handles.control, historyRows, false, csrf);
     const presentation = Object.freeze({
@@ -1245,6 +1270,7 @@ export class UnifiedPaneController {
       // in-place switch never leaves A's alias standing over B's transcript.
       ...(identity.aliasLabel ? { aliasLabel: identity.aliasLabel } : {}),
       composerStorageScope: session.draftScope,
+      ...(preferenceScope ? { preferenceScope } : {}),
       historyRows,
       panePath: resolvablePanePath(session),
       panePathKnown: true,
@@ -1254,6 +1280,24 @@ export class UnifiedPaneController {
     });
     const replaceLocation = this.host.prepareLocation?.(session);
     return Object.freeze({ abort, session, identity, endpoint, presentation, ...(replaceLocation ? { replaceLocation } : {}) });
+  }
+
+  private handleSessionRenamed(result: SessionRenameSuccess): void {
+    if (this.disposed) return;
+    const prev = this.currentIdentity;
+    const nextSelector = Object.freeze({ realm: result.realm, server: result.server, name: result.name });
+    const nextResolved = prev.resolved
+      ? Object.freeze({ ...prev.resolved, selector: nextSelector, sessionId: result.sessionId })
+      : (prev.incarnationKey
+        ? Object.freeze({ selector: nextSelector, incarnationKey: prev.incarnationKey, sessionId: result.sessionId })
+        : undefined);
+    this.currentIdentity = Object.freeze({
+      ...prev,
+      ...(nextResolved ? { resolved: nextResolved } : {}),
+      sessionName: result.name,
+      ...(prev.session ? { session: Object.freeze({ ...prev.session, name: result.name }) } : {}),
+    });
+    this.host.onSessionRenamed?.(result);
   }
 
   private sessionSwitchState(): SessionSwitchBoundState {

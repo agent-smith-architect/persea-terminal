@@ -939,7 +939,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 
 .persea-quick-shell__keep-row {
   display: grid;
-  grid-template-columns: 5.4rem minmax(0, 1fr);
+  grid-template-columns: min(8.5rem, 42%) minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }

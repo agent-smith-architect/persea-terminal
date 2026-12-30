@@ -40,8 +40,9 @@ import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_
 import type { AgentEditDraft } from "./agent_edit_form";
 import { TerminalIdentityAgents } from "./terminal_identity_agents";
 import type { WorkspaceRecord } from "./workspace_api";
-import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
-import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
+import { createScrollbackControl, migrateRenamedSessionScrollback, readScrollbackRows, readTerminalScrollbackRowsWithFallback, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
+import { clampTerminalFontPx, migrateRenamedSessionFontOverrides, overrideForTerminalFontFit, readComposerHeightOverrideWithFallback, readTerminalFontOverrideWithFallback, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, stableSessionPreferenceKey, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
+import { renameSession, validateTmuxSessionName } from "./session_rename_client";
 import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { boundedFetch } from "./bounded_fetch";
 import { parseDashboardFavorites } from "./dashboard_favorites";
@@ -851,9 +852,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private knownSource?: string;
   private scrollbackRows: ScrollbackRows;
   private scrollbackScope: string | undefined;
+  private preferenceScope: string | undefined;
   private fontScopeContext: string | undefined;
   private scrollbackSelect?: HTMLSelectElement;
   private readonly shell: HTMLElement;
+  private renameInput!: HTMLInputElement;
+  private renameEditing = false;
+  private renameSummary!: HTMLElement;
+  private renameFields!: HTMLElement;
+  private renameEdit!: HTMLButtonElement;
+  private renameCancel!: HTMLButtonElement;
+  private renameSave!: HTMLButtonElement;
+  private renameStatus!: HTMLOutputElement;
+  private renameBusy = false;
   private aliasInput!: HTMLInputElement;
   private aliasEditing = false;
   private aliasSummary!: HTMLElement;
@@ -1038,8 +1049,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.agentGroupOrderCb = options.sessionSwitch?.agentGroupOrder;
     this.claimIntent = options.initialClaimIntent ?? true;
     this.scrollbackScope = options.scrollbackScope ?? options.composerStorageScope;
+    this.preferenceScope = options.preferenceScope;
     this.fontScopeContext = options.fontScopeContext;
-    this.scrollbackRows = readTerminalScrollbackRows(this.scrollbackScope, options.historyRows ?? readScrollbackRows());
+    this.scrollbackRows = readTerminalScrollbackRowsWithFallback(this.preferenceScope ?? this.scrollbackScope, this.scrollbackScope, options.historyRows ?? readScrollbackRows());
     this.sessionName = options.sessionName;
     this.sessionAlias = options.aliasLabel;
     this.sessionDraftScope = options.composerStorageScope ?? null;
@@ -1048,7 +1060,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.activeThemeID = initialTheme.id;
     this.defaultFont = initialPreferences?.preferences.fontSize ?? null;
     this.activeTerminalFont = initialPreferences?.preferences.terminalFont ?? DEFAULT_TERMINAL_FONT;
-    this.fontOverride = readTerminalFontOverride(this.fontScope());
+    this.fontOverride = readTerminalFontOverrideWithFallback(this.fontScope(), this.legacyFontScope());
+    readComposerHeightOverrideWithFallback(this.fontScope(), this.legacyFontScope());
     this.composerFontPreference = initialPreferences?.preferences.composerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
     const shell = document.createElement("section");
@@ -1156,6 +1169,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.identitySleepButton = sleepButton;
     identityBar.append(sleepButton);
+    const renameEditor = this.createSessionRenameEditor();
     const aliasEditor = this.createAliasEditor();
     this.identityAgents = new TerminalIdentityAgents({
       currentScope: () => this.pinnedAliasScope() ?? this.sessionDraftScope ?? null,
@@ -1195,7 +1209,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       },
       fallbackFocusTarget: () => this.identityTag,
     });
-    identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details);
+    identityInfoDrawer.append(renameEditor, aliasEditor, identityFacts, this.identityAgents.details);
     identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion);
     const tag = document.createElement("button");
     tag.type = "button";
@@ -3815,7 +3829,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
       if (this.closed) return;
       const increased = rows > this.scrollbackRows;
-      const saved = saveTerminalScrollbackRows(this.scrollbackScope, inherit ? undefined : rows);
+      const primaryScope = this.preferenceScope ?? this.scrollbackScope;
+      const saved = saveTerminalScrollbackRows(primaryScope, inherit ? undefined : rows, this.scrollbackScope);
       this.applyScrollbackRows(rows);
       scrollbackStatus.textContent = `${rows ? `${rows.toLocaleString()} rows` : "Screen only"}.${saved ? (inherit ? " Using this device's default." : " Saved for this terminal on this device.") : " Applied here; this browser could not save the setting."}${increased ? " Reload to restore available older rows." : ""}`;
     };
@@ -3852,16 +3867,168 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile, openLinkTile, previewTile });
   }
 
+  private createSessionRenameEditor(): HTMLFormElement {
+    const form = document.createElement("form"); form.className = "persea-unified-identity__rename";
+    form.hidden = this.options.canRenameSession === false || !(this.options.aliasSession || this.options.sessionSwitch);
+    const compact = document.createElement("div"); compact.className = "persea-unified-identity__rename-summary";
+    const caption = document.createElement("span"); caption.textContent = "Tmux session";
+    this.renameSummary = document.createElement("span"); this.renameSummary.className = "persea-unified-identity__rename-value";
+    this.renameEdit = document.createElement("button"); this.renameEdit.type = "button"; this.renameEdit.textContent = "Rename";
+    this.renameEdit.setAttribute("aria-label", "Rename current tmux session");
+    compact.append(caption, this.renameSummary, this.renameEdit);
+    this.renameFields = document.createElement("div"); this.renameFields.className = "persea-unified-identity__rename-fields";
+    const label = document.createElement("label"); label.textContent = "Tmux session name";
+    this.renameInput = document.createElement("input"); this.renameInput.type = "text";
+    this.renameInput.name = "session_name"; this.renameInput.maxLength = 64; this.renameInput.autocomplete = "off";
+    this.renameInput.spellcheck = false;
+    this.renameInput.setAttribute("autocapitalize", "off");
+    this.renameInput.setAttribute("autocorrect", "off");
+    this.renameInput.setAttribute("aria-label", "Tmux session name");
+    label.append(this.renameInput);
+    this.renameSave = document.createElement("button"); this.renameSave.type = "button"; this.renameSave.textContent = "Save";
+    this.renameSave.setAttribute("aria-label", "Save tmux session name");
+    this.renameCancel = document.createElement("button"); this.renameCancel.type = "button"; this.renameCancel.textContent = "Cancel";
+    this.renameCancel.setAttribute("aria-label", "Cancel renaming tmux session");
+    const actions = document.createElement("div"); actions.className = "persea-unified-identity__rename-actions";
+    actions.append(this.renameSave, this.renameCancel);
+    this.renameFields.append(label, actions);
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(this.renameEdit, () => {
+      this.renameEditing = true;
+      this.renameStatus.textContent = "";
+      this.renameInput.value = this.renameInput.defaultValue = this.aliasCurrentSession?.name ?? this.sessionName ?? "";
+      this.renderRenameControls();
+      this.renameInput.focus({ preventScroll: true });
+      this.renameInput.select();
+    }, () => !this.closed && !this.renameEdit.disabled, () => this.keyInteractionGeneration));
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(this.renameCancel, () => {
+      this.renameInput.value = this.renameInput.defaultValue = this.aliasCurrentSession?.name ?? this.sessionName ?? "";
+      this.renameEditing = false;
+      this.renameStatus.textContent = "";
+      this.renderRenameControls();
+      this.renameEdit.focus({ preventScroll: true });
+    }, () => !this.closed && !this.renameCancel.disabled, () => this.keyInteractionGeneration));
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(this.renameSave, () => {
+      void this.mutateCurrentSessionName(this.renameInput.value);
+    }, () => !this.closed && !this.renameSave.disabled, () => this.keyInteractionGeneration));
+    this.renameStatus = document.createElement("output");
+    this.renameStatus.setAttribute("role", "status");
+    this.renameStatus.setAttribute("aria-live", "polite");
+    form.append(compact, this.renameFields, this.renameStatus);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (event.isTrusted && !this.closed && !this.renameSave.disabled) {
+        void this.mutateCurrentSessionName(this.renameInput.value);
+      }
+    });
+    this.renderRenameControls();
+    return form;
+  }
+
+  private renderRenameControls(): void {
+    const disabled = this.renameBusy || !this.aliasCurrentSession || this.options.canRenameSession === false;
+    if (this.renameSummary.parentElement) this.renameSummary.parentElement.hidden = this.renameEditing;
+    this.renameFields.hidden = !this.renameEditing;
+    this.renameEdit.hidden = this.renameEditing;
+    this.renameEdit.disabled = disabled;
+    this.renameEdit.setAttribute("aria-expanded", String(this.renameEditing));
+    const shownName = this.aliasCurrentSession?.name ?? this.sessionName ?? "";
+    this.renameSummary.textContent = shownName || "Unknown";
+    this.renameSummary.title = this.renameSummary.textContent;
+    this.renameInput.disabled = disabled || !this.renameEditing;
+    this.renameSave.disabled = disabled || !this.renameEditing;
+    this.renameCancel.disabled = this.renameBusy;
+  }
+
+  private async mutateCurrentSessionName(rawName: string): Promise<void> {
+    const session = this.aliasCurrentSession;
+    if (this.closed || this.renameBusy || !session || this.options.canRenameSession === false) return;
+    const nextName = rawName.trim();
+    if (nextName === session.name) {
+      this.renameEditing = false;
+      this.renameStatus.textContent = "";
+      this.renderRenameControls();
+      this.renameEdit.focus({ preventScroll: true });
+      return;
+    }
+    const validationErr = validateTmuxSessionName(nextName);
+    if (validationErr) {
+      this.renameStatus.textContent = validationErr;
+      this.renameInput.focus({ preventScroll: true });
+      return;
+    }
+    const hadFocus = this.renameFields.contains(document.activeElement);
+    let succeeded = false;
+    this.renameBusy = true;
+    this.renderRenameControls();
+    this.renameStatus.textContent = "Renaming tmux session\u2026";
+    try {
+      const result = await renameSession(session.handles.alias, nextName);
+      this.aliasFence = nextInventoryReadOrder();
+      if (!result.ok) {
+        if (!this.closed && this.pinnedAliasScope() === session.draftScope) {
+          this.renameStatus.textContent = result.message;
+        }
+        return;
+      }
+      // On retry after a lost HTTP response, tmux already holds the new name so
+      // the server may report oldName === name; preserve the client's prior name
+      // so local preference/workspace rekeying still completes cleanly.
+      const effectiveOldName = result.oldName !== result.name ? result.oldName : session.name;
+      const effectiveResult = effectiveOldName !== result.oldName
+        ? Object.freeze({ ...result, oldName: effectiveOldName })
+        : result;
+      // Always migrate device-local preferences and notify host (workspace/app)
+      // on a committed rename even if the user switched panes while in flight.
+      migrateRenamedSessionFontOverrides(effectiveResult.realm, effectiveResult.server, effectiveResult.oldName, effectiveResult.name);
+      migrateRenamedSessionScrollback(effectiveResult.realm, effectiveResult.server, effectiveResult.oldName, effectiveResult.name);
+      const stillOnPane = !this.closed && this.pinnedAliasScope() === session.draftScope;
+      if (!stillOnPane) {
+        this.options.onSessionRenamed?.(effectiveResult);
+        return;
+      }
+      succeeded = true;
+      this.sessionName = effectiveResult.name;
+      this.aliasCurrentSession = Object.freeze({ ...session, name: effectiveResult.name });
+      this.preferenceScope = stableSessionPreferenceKey(effectiveResult.realm, effectiveResult.server, effectiveResult.name) ?? this.preferenceScope;
+      this.composer?.setHeightScope(this.fontScope());
+      this.renameInput.value = this.renameInput.defaultValue = effectiveResult.name;
+      this.renameEditing = false;
+      const updatedNames = effectiveResult.updatedWorkspaces.map((ws) => ws.name);
+      const skippedNames = effectiveResult.skippedWorkspaces.map((ws) => ws.name);
+      if (effectiveResult.workspaceSyncFailed) {
+        this.renameStatus.textContent = `Renamed to ${effectiveResult.name}. Saved workspaces could not be updated automatically.`;
+      } else if (skippedNames.length > 0) {
+        const updatedPart = updatedNames.length > 0 ? ` Updated ${updatedNames.join(", ")}.` : "";
+        this.renameStatus.textContent = `Renamed to ${effectiveResult.name}.${updatedPart} Skipped ${skippedNames.join(", ")} (already has a pane named ${effectiveResult.name}).`;
+      } else if (updatedNames.length > 0) {
+        this.renameStatus.textContent = `Renamed to ${effectiveResult.name} (updated ${updatedNames.join(", ")}).`;
+      } else {
+        this.renameStatus.textContent = `Renamed to ${effectiveResult.name}.`;
+      }
+      this.renderRenameControls();
+      this.renderSessionTag();
+      this.options.onSessionRenamed?.(effectiveResult);
+      await this.loadSessionInventory(true);
+    } finally {
+      this.renameBusy = false;
+      this.renderRenameControls();
+      if (hadFocus && !this.closed && this.pinnedAliasScope() === session.draftScope) {
+        if (succeeded) this.renameEdit.focus({ preventScroll: true });
+        else if (this.renameEditing) this.renameInput.focus({ preventScroll: true });
+      }
+    }
+  }
+
   private createAliasEditor(): HTMLFormElement {
     const form = document.createElement("form"); form.className = "persea-unified-identity__alias";
     form.hidden = !(this.options.aliasSession || this.options.sessionSwitch);
     const compact = document.createElement("div"); compact.className = "persea-unified-identity__alias-summary";
-    const caption = document.createElement("span"); caption.textContent = "Alias";
+    const caption = document.createElement("span"); caption.textContent = "Session alias";
     this.aliasSummary = document.createElement("span"); this.aliasSummary.className = "persea-unified-identity__alias-value";
     this.aliasEdit = document.createElement("button"); this.aliasEdit.type = "button"; this.aliasEdit.textContent = "Edit"; this.aliasEdit.setAttribute("aria-label", "Edit alias for current session");
     compact.append(caption, this.aliasSummary, this.aliasEdit);
     this.aliasFields = document.createElement("div"); this.aliasFields.className = "persea-unified-identity__alias-fields";
-    const label = document.createElement("label"); label.textContent = "Alias";
+    const label = document.createElement("label"); label.textContent = "Session alias";
     this.aliasInput = document.createElement("input"); this.aliasInput.type = "text";
     this.aliasInput.name = "display_alias"; this.aliasInput.maxLength = 128; this.aliasInput.autocomplete = "off";
     this.aliasInput.setAttribute("aria-label", "Alias for current session"); label.append(this.aliasInput);
@@ -3921,17 +4088,63 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private updateAliasSession(inventory: SessionSwitcherInventory): void {
     const key = this.pinnedAliasScope();
     const session = inventory.sessions.find(item => item.draftScope === key);
+    const prevName = this.aliasCurrentSession?.name ?? this.sessionName;
     const sameSession = this.aliasCurrentSession?.draftScope === session?.draftScope;
     this.aliasCurrentSession = session;
     if (session) {
+      // If the same pinned tmux incarnation now carries a different name (external
+      // `tmux rename-session` or rename from another tab, including on the first
+      // inventory read), idempotently migrate device-local preferences without
+      // clearing already-migrated targets and notify host so URL/state stay synced.
+      const externallyRenamed = Boolean(prevName && prevName !== session.name && this.options.canRenameSession !== false);
+      if (externallyRenamed && prevName) {
+        migrateRenamedSessionFontOverrides(session.realm, session.server, prevName, session.name, {
+          clearTargetIfSourceMissing: false,
+        });
+        migrateRenamedSessionScrollback(session.realm, session.server, prevName, session.name, false);
+        const nextPrefScope = stableSessionPreferenceKey(session.realm, session.server, session.name);
+        if (nextPrefScope && nextPrefScope !== this.preferenceScope) {
+          this.preferenceScope = nextPrefScope;
+          this.composer?.setHeightScope(this.fontScope());
+        }
+      }
       this.sessionName = session.name;
       this.aliasSaved = session.aliases[0];
       this.sessionAlias = this.aliasSaved?.displayAlias;
       if (!this.aliasBusy && (!sameSession || this.aliasInput.value === this.aliasInput.defaultValue)) {
         this.aliasBaseline = this.aliasSaved;
         this.aliasInput.value = this.aliasInput.defaultValue = this.aliasBaseline?.displayAlias ?? "";
+      } else if (
+        !this.aliasBusy
+        && sameSession
+        && this.aliasBaseline
+        && this.aliasSaved
+        && this.aliasBaseline.aliasId === this.aliasSaved.aliasId
+        && this.aliasBaseline.displayAlias === this.aliasSaved.displayAlias
+        && this.aliasBaseline.revision !== this.aliasSaved.revision
+      ) {
+        // Metadata-only revision bump (e.g. tmux rename): keep the user's dirty
+        // alias draft but advance the baseline revision so Save doesn't false-409.
+        this.aliasBaseline = this.aliasSaved;
+      }
+      if (!this.renameBusy && (!sameSession || this.renameInput.value === this.renameInput.defaultValue)) {
+        this.renameInput.value = this.renameInput.defaultValue = session.name;
+      }
+      if (externallyRenamed && prevName && !this.renameBusy) {
+        this.options.onSessionRenamed?.(Object.freeze({
+          ok: true as const,
+          realm: session.realm,
+          server: session.server,
+          oldName: prevName,
+          name: session.name,
+          sessionId: session.sessionId,
+          updatedWorkspaces: Object.freeze([]),
+          skippedWorkspaces: Object.freeze([]),
+          workspaceSyncFailed: false,
+        }));
       }
     }
+    this.renderRenameControls();
     this.renderAliasControls();
     this.renderSessionTag();
   }
@@ -4026,7 +4239,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const defaults = readScrollbackRows();
     const option = select.querySelector<HTMLOptionElement>('option[value="default"]');
     if (option) option.textContent = `Device default (${defaults ? `${defaults.toLocaleString()} rows` : "screen only"})`;
-    select.value = terminalScrollbackOverride(this.scrollbackScope) === undefined && this.scrollbackRows === defaults ? "default" : String(this.scrollbackRows);
+    select.value = terminalScrollbackOverride(this.preferenceScope ?? this.scrollbackScope) === undefined
+      && terminalScrollbackOverride(this.scrollbackScope) === undefined
+      && this.scrollbackRows === defaults ? "default" : String(this.scrollbackRows);
   }
 
   private applyScrollbackRows(rows: ScrollbackRows): void {
@@ -7066,6 +7281,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     sessionName: string;
     aliasLabel?: string;
     composerStorageScope: string;
+    preferenceScope?: string;
     historyRows?: ScrollbackRows;
     panePath?: string;
     panePathKnown?: boolean;
@@ -7086,14 +7302,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.emitTakeoverState(Object.freeze({ status: "idle" }));
     this.sessionName = value.sessionName;
     this.sessionAlias = value.aliasLabel;
+    this.renameEditing = false;
+    this.renameInput.value = this.renameInput.defaultValue = value.sessionName;
+    this.renameStatus.textContent = "";
     this.aliasEditing = false;
     this.aliasCurrentSession = undefined;
     this.aliasSaved = this.aliasBaseline = undefined;
     this.aliasInput.value = this.aliasInput.defaultValue = "";
     this.aliasStatus.textContent = "";
+    this.renderRenameControls();
     this.renderAliasControls();
     this.sessionDraftScope = value.composerStorageScope;
     this.scrollbackScope = value.composerStorageScope;
+    this.preferenceScope = value.preferenceScope;
     this.abortPanePathRefresh();
     this.panePathLastAttemptMs = 0;
     this.panePathStatus = value.panePathKnown || value.panePath !== undefined ? "known" : "unknown";
@@ -7103,6 +7324,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
     this.clearToast();
+    readComposerHeightOverrideWithFallback(this.fontScope(), this.legacyFontScope());
     this.composer?.rescope(value.composerStorageScope, value.stageImage, this.fontScope());
     this.prepared = undefined;
     this.committed = false;
@@ -7137,9 +7359,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.readerSplit.reset();
     this.fitWidthChipDismissedKey = "";
     this.fitWidthChip.hidden = true;
-    this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
+    this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRowsWithFallback(this.preferenceScope ?? this.scrollbackScope, this.scrollbackScope));
     const prevResolvedFont = this.resolvedFont();
-    this.fontOverride = readTerminalFontOverride(this.fontScope());
+    this.fontOverride = readTerminalFontOverrideWithFallback(this.fontScope(), this.legacyFontScope());
+    readComposerHeightOverrideWithFallback(this.fontScope(), this.legacyFontScope());
     const nextResolvedFont = this.resolvedFont();
     this.syncFontPresentation();
     if (!resolvedTerminalFontEqual(prevResolvedFont, nextResolvedFont)) {
@@ -10517,6 +10740,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private fontScope(): string | undefined {
+    return terminalFontScope(this.preferenceScope ?? this.scrollbackScope, this.fontScopeContext);
+  }
+
+  private legacyFontScope(): string | undefined {
+    if (!this.preferenceScope || !this.scrollbackScope || this.preferenceScope === this.scrollbackScope) return undefined;
     return terminalFontScope(this.scrollbackScope, this.fontScopeContext);
   }
 
@@ -10539,16 +10767,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const prevResolved = this.resolvedFont();
     const prevOverride = this.fontOverride;
     this.fontScopeContext = normalized;
-    const stored = readTerminalFontOverride(this.fontScope());
+    const stored = readTerminalFontOverrideWithFallback(this.fontScope(), this.legacyFontScope());
     if (stored !== null) {
       this.fontOverride = stored;
     } else if (options?.carry && prevOverride !== null) {
       this.fontOverride = prevOverride;
-      saveTerminalFontOverride(this.fontScope(), prevOverride);
+      saveTerminalFontOverride(this.fontScope(), prevOverride, undefined, this.legacyFontScope());
     } else {
       this.fontOverride = null;
     }
     const nextResolved = this.resolvedFont();
+    readComposerHeightOverrideWithFallback(this.fontScope(), this.legacyFontScope());
     this.composer?.setHeightScope(this.fontScope(), options);
     this.syncFontPresentation();
     if (!resolvedTerminalFontEqual(prevResolved, nextResolved)) {
@@ -10639,7 +10868,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.lastFitClamp = "none";
     this.fontOverride = overrideForTerminalFontFit(fit, this.defaultFont);
-    saveTerminalFontOverride(this.fontScope(), this.fontOverride);
+    saveTerminalFontOverride(this.fontScope(), this.fontOverride, undefined, this.legacyFontScope());
     this.syncFontPresentation();
     this.autoFitFont();
   }
@@ -10658,7 +10887,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.lastFitClamp = "none";
     const next = clampTerminalFontPx(value);
     this.fontOverride = Object.freeze({ mode: "px", px: next });
-    saveTerminalFontOverride(this.fontScope(), this.fontOverride);
+    saveTerminalFontOverride(this.fontScope(), this.fontOverride, undefined, this.legacyFontScope());
     this.syncFontPresentation();
     this.applyFontSize(next, this.captureAnchor());
   }
@@ -10671,7 +10900,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.lastFitClamp = "none";
     this.fontOverride = null;
-    saveTerminalFontOverride(this.fontScope(), null);
+    saveTerminalFontOverride(this.fontScope(), null, undefined, this.legacyFontScope());
     this.syncFontPresentation();
     if (this.defaultFont === null) this.autoFitFont();
     else this.applyFontSize(this.defaultFont, this.captureAnchor());
