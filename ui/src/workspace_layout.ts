@@ -262,6 +262,30 @@ export type SleepPresentationConfig = Readonly<{
 // whichever session is currently displayed inside that slot).
 export type SlotKey = string;
 
+export type WorkspaceCellTabItem = Readonly<{
+  key: string;
+  session: SessionSelector;
+  label: string;
+  isAnchor: boolean;
+  active: boolean;
+  agentBadge?: PaneAgentBadge;
+  tooltip?: string;
+}>;
+
+export type WorkspaceCellTabMenuAction = Readonly<{
+  id: string;
+  label: string;
+  hint?: string;
+  hintDecorative?: boolean;
+  dividerBefore?: boolean;
+  run: () => void;
+}>;
+
+export type WorkspaceCellTabsModel = Readonly<{
+  tabs: readonly WorkspaceCellTabItem[];
+  actions?: readonly WorkspaceCellTabMenuAction[];
+}>;
+
 export type WorkspaceCell = Readonly<{
   key: SlotKey;
   leaf: WorkspaceLeaf;
@@ -270,12 +294,15 @@ export type WorkspaceCell = Readonly<{
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
   setActiveSession(session: SessionSelector): void;
+  setTabs(model: WorkspaceCellTabsModel | undefined): void;
   setIdentity(identity: PaneIdentity): void;
   setState(state: PaneState): void;
   setTakeoverStatus(state: TakeoverUIState): void;
   setRetainedSurface(retained: boolean): void;
   setRetainedSleepSurface(retained: boolean): void;
   retainedSleepFrame(): SleepSnapshotFrame | undefined;
+  clearSleepingPreview(): void;
+  isFocusInTabsBar(): boolean;
   setSwitched(switched: boolean, viewingName?: string): void;
   setAgentBadge(badge: PaneAgentBadge | undefined): void;
   state(): PaneState;
@@ -294,6 +321,12 @@ export type WorkspaceLayoutHandlers = Readonly<{
   styleNonce?: string;
   onTreeChange?: (tree: WorkspaceNode, cause: "divider_drag" | "divider_nudge" | "divider_key", change?: WorkspaceWeightChange, phase?: WorkspaceTreeChangePhase) => void;
   onPaneDrop?: (fromKey: string, toKey: string, zone: DockZone) => void;
+  canCombineSlots?: (fromKey: SlotKey, toKey: SlotKey) => boolean;
+  onTabSelect?: (slotKey: SlotKey, memberKey: string) => void;
+  onTabRemove?: (slotKey: SlotKey, memberKey: string) => void;
+  onTabReorder?: (slotKey: SlotKey, memberKey: string, beforeKey?: string) => void;
+  onTabDrop?: (fromSlotKey: SlotKey, memberKey: string, toSlotKey: SlotKey, zone: DockZone) => void;
+  canDropTab?: (fromSlotKey: SlotKey, memberKey: string, toSlotKey: SlotKey, zone: DockZone) => boolean;
   onPaneZoom?: (key: string) => void;
   onAffordance?: (cell: WorkspaceCell, affordance: PaneAffordance) => void;
   onCellRetired?: (cell: WorkspaceCell) => void;
@@ -369,6 +402,14 @@ class CellView implements WorkspaceCell {
   private readonly sleepSurface = element("section", "ws-cell__sleep");
   private readonly sleepScreen = element("div", "ws-cell__sleep-screen");
   private readonly dropOverlay = element("div", "ws-cell__drop-overlay");
+  private readonly dropLabel = element("span", "ws-cell__drop-label");
+  private readonly tabsBar = element("div", "ws-cell__tabs-bar");
+  private readonly tablist = element("div", "ws-cell__tabs");
+  private readonly tabsMenuBtn = element("button", "ws-cell__tabs-menu");
+  private readonly tabsOverflowCount = element("span", "ws-cell__tabs-overflow");
+  private readonly tabsOverflowDot = element("span", "ws-cell__tabs-overflow-dot");
+  private readonly tabsMenuCaret = element("span", "ws-cell__tabs-caret", "\u25be");
+  private readonly tabsPopover = element("div", "ws-cell__tabs-popover");
   private readonly name = element("span", "ws-cell__name");
   private readonly hint = element("span", "ws-cell__hint");
   private readonly scope = element("span", "ws-cell__scope");
@@ -377,6 +418,12 @@ class CellView implements WorkspaceCell {
   private currentLeaf: WorkspaceLeaf;
   private currentActiveSession: SessionSelector;
   private currentIdentity: PaneIdentity;
+  private currentTabsModel?: WorkspaceCellTabsModel;
+  private lastScrolledTabKey?: string;
+  private tabsMenuOpen = false;
+  private tabsMenuDismissAbort?: AbortController;
+  private tabsResizeObserver?: ResizeObserver;
+  private tabsOverflowFrame?: number;
   private hasExplicitIdentity = false;
   private current: PaneState = Object.freeze({ kind: "resolving" });
   private retainedSurface = false;
@@ -401,6 +448,12 @@ class CellView implements WorkspaceCell {
     private readonly onAffordance: (cell: WorkspaceCell, affordance: PaneAffordance) => void,
     onGripPointerDown: (key: string, event: PointerEvent) => void,
     onZoomClick: (key: string) => void,
+    private readonly tabCallbacks?: Readonly<{
+      onSelect(slotKey: SlotKey, memberKey: string): void;
+      onRemove(slotKey: SlotKey, memberKey: string): void;
+      onReorder(slotKey: SlotKey, memberKey: string, beforeKey?: string): void;
+      onTabDragStart(slotKey: SlotKey, memberKey: string, event: PointerEvent): void;
+    }>,
   ) {
     this.currentKey = key;
     this.currentLeaf = leaf;
@@ -480,9 +533,34 @@ class CellView implements WorkspaceCell {
     this.sleepScreen.dataset.wsSleepT = String(this.sleepToken);
     this.sleepSurface.append(this.sleepScreen);
     this.dropOverlay.setAttribute("aria-hidden", "true");
+    this.dropOverlay.append(this.dropLabel);
+    this.tabsBar.hidden = true;
+    this.tabsBar.setAttribute("role", "region");
+    this.tabsBar.setAttribute("aria-label", "Pane tabs");
+    this.tablist.setAttribute("role", "tablist");
+    this.tablist.setAttribute("aria-label", "Sessions in this pane");
+    this.tablist.addEventListener("keydown", (event) => this.handleTabsKeyDown(event));
+    this.tablist.addEventListener("scroll", () => this.scheduleTabsOverflowSync(true), { passive: true });
+    this.tabsMenuBtn.type = "button";
+    this.tabsMenuBtn.setAttribute("aria-haspopup", "menu");
+    this.tabsMenuBtn.setAttribute("aria-expanded", "false");
+    this.tabsOverflowCount.hidden = true;
+    this.tabsOverflowDot.hidden = true;
+    this.tabsOverflowDot.setAttribute("aria-hidden", "true");
+    this.tabsMenuCaret.setAttribute("aria-hidden", "true");
+    this.tabsMenuBtn.append(this.tabsOverflowCount, this.tabsOverflowDot, this.tabsMenuCaret);
+    this.tabsMenuBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (this.tabsMenuOpen) this.closeTabsMenu(false);
+      else this.openTabsMenu(event.detail === 0);
+    });
+    this.tabsPopover.setAttribute("role", "menu");
+    this.tabsPopover.hidden = true;
+    this.tabsPopover.addEventListener("keydown", (event) => this.handleTabsPopoverKeyDown(event));
+    this.tabsBar.append(this.tablist, this.tabsMenuBtn);
     const body = element("div", "ws-cell__body");
     body.append(this.mount, this.slot, this.sleepSurface, this.notice);
-    this.element.append(this.header, body, this.dropOverlay);
+    this.element.append(this.tabsBar, this.header, body, this.dropOverlay, this.tabsPopover);
     this.setLeaf(this.currentLeaf);
     this.setState(this.current);
   }
@@ -490,6 +568,453 @@ class CellView implements WorkspaceCell {
   get key(): SlotKey { return this.currentKey; }
   get leaf(): WorkspaceLeaf { return this.currentLeaf; }
   get activeSession(): SessionSelector { return this.currentActiveSession; }
+  tabsContainer(): HTMLElement { return this.tablist; }
+
+  setDropHint(label: string | undefined): void {
+    this.dropLabel.textContent = label ?? "";
+    this.dropLabel.hidden = !label;
+  }
+
+  clearTabDropIndicators(): void {
+    for (const item of Array.from(this.tablist.querySelectorAll<HTMLElement>(".ws-cell__tab-item"))) {
+      delete item.dataset.wsTabDrop;
+    }
+  }
+
+  setTabs(model: WorkspaceCellTabsModel | undefined): void {
+    const prevTabs = this.currentTabsModel?.tabs ?? [];
+    const activeEl = document.activeElement;
+    const focusInTabs = activeEl instanceof HTMLElement && this.tabsBar.contains(activeEl);
+    const focusedTabKey = activeEl instanceof HTMLElement && this.tablist.contains(activeEl)
+      ? activeEl.closest<HTMLElement>(".ws-cell__tab-item")?.dataset.wsTabKey
+      : undefined;
+    const focusedTabIndex = focusedTabKey
+      ? prevTabs.findIndex((t) => t.key === focusedTabKey)
+      : -1;
+
+    this.currentTabsModel = model;
+    if (!model || model.tabs.length < 2) {
+      this.tabsBar.hidden = true;
+      delete this.element.dataset.wsStacked;
+      delete this.tabsBar.dataset.wsTabsCompact;
+      this.lastScrolledTabKey = undefined;
+      this.closeTabsMenu(false);
+      this.stopTabsResizeObserver();
+      this.tablist.replaceChildren();
+      if (focusInTabs) {
+        const xtermInput = this.mount.querySelector<HTMLElement>(".xterm-helper-textarea");
+        (xtermInput ?? this.header).focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    this.tabsBar.hidden = false;
+    this.element.dataset.wsStacked = "true";
+    this.ensureTabsResizeObserver();
+
+    const existingItems = new Map<string, HTMLElement>();
+    for (const child of Array.from(this.tablist.children)) {
+      if (child instanceof HTMLElement && child.dataset.wsTabKey) {
+        existingItems.set(child.dataset.wsTabKey, child);
+      }
+    }
+
+    let activeItemEl: HTMLElement | undefined;
+    const nextChildren: HTMLElement[] = [];
+    for (const tab of model.tabs) {
+      let item = existingItems.get(tab.key);
+      let tabBtn: HTMLButtonElement;
+      let agentEl: HTMLSpanElement;
+      let labelEl: HTMLSpanElement;
+      let closeBtn: HTMLButtonElement;
+      if (item) {
+        tabBtn = item.querySelector<HTMLButtonElement>(".ws-cell__tab")!;
+        agentEl = item.querySelector<HTMLSpanElement>(".ws-cell__tab-agent")!;
+        labelEl = item.querySelector<HTMLSpanElement>(".ws-cell__tab-label")!;
+        closeBtn = item.querySelector<HTMLButtonElement>(".ws-cell__tab-close")!;
+      } else {
+        item = element("div", "ws-cell__tab-item");
+        item.dataset.wsTabKey = tab.key;
+        tabBtn = element("button", "ws-cell__tab");
+        tabBtn.type = "button";
+        tabBtn.setAttribute("role", "tab");
+        agentEl = element("span", "ws-cell__tab-agent");
+        agentEl.setAttribute("role", "img");
+        agentEl.hidden = true;
+        labelEl = element("span", "ws-cell__tab-label");
+        tabBtn.append(agentEl, labelEl);
+        tabBtn.addEventListener("pointerdown", (event) => {
+          const memberKey = item!.dataset.wsTabKey;
+          if (!memberKey || event.pointerType === "touch") return;
+          this.tabCallbacks?.onTabDragStart(this.currentKey, memberKey, event);
+        });
+        tabBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const memberKey = item!.dataset.wsTabKey;
+          if (memberKey) this.tabCallbacks?.onSelect(this.currentKey, memberKey);
+        });
+        closeBtn = element("button", "ws-cell__tab-close", "\u00d7");
+        closeBtn.type = "button";
+        closeBtn.title = "Remove tab from pane (keeps tmux session running)";
+        closeBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const memberKey = item!.dataset.wsTabKey;
+          if (memberKey) this.tabCallbacks?.onRemove(this.currentKey, memberKey);
+        });
+        item.append(tabBtn, closeBtn);
+      }
+      if (tab.active) {
+        item.dataset.wsTabActive = "true";
+        activeItemEl = item;
+      } else {
+        delete item.dataset.wsTabActive;
+      }
+      if (tab.isAnchor) item.dataset.wsTabAnchor = "true";
+      else delete item.dataset.wsTabAnchor;
+      tabBtn.setAttribute("aria-selected", String(tab.active));
+      tabBtn.tabIndex = tab.active ? 0 : -1;
+      tabBtn.title = tab.tooltip ?? `${tab.label} · ${tab.session.realm} · ${tab.session.server}`;
+      labelEl.textContent = tab.label;
+      if (tab.agentBadge) {
+        agentEl.hidden = false;
+        agentEl.textContent = tab.agentBadge.monogram;
+        agentEl.dataset.agentTone = tab.agentBadge.tone;
+        if (tab.agentBadge.finished) agentEl.dataset.agentFinished = "true";
+        else delete agentEl.dataset.agentFinished;
+        agentEl.setAttribute("aria-label", `${tab.agentBadge.providerLabel}, ${tab.agentBadge.stateLabel}`);
+        agentEl.title = tab.agentBadge.tooltip;
+      } else {
+        agentEl.hidden = true;
+        agentEl.textContent = "";
+        delete agentEl.dataset.agentTone;
+        delete agentEl.dataset.agentFinished;
+        agentEl.removeAttribute("aria-label");
+        agentEl.removeAttribute("title");
+      }
+      closeBtn.tabIndex = tab.active ? 0 : -1;
+      closeBtn.setAttribute("aria-label", `Remove tab ${tab.label} from pane`);
+      nextChildren.push(item);
+    }
+
+    // Reconcile children without detaching already in-order items.
+    const sameOrder = this.tablist.children.length === nextChildren.length
+      && nextChildren.every((el, idx) => this.tablist.children[idx] === el);
+    if (!sameOrder) {
+      this.tablist.replaceChildren(...nextChildren);
+    }
+    if (focusedTabKey) {
+      const exactBtn = this.tablist.querySelector<HTMLButtonElement>(`.ws-cell__tab-item[data-ws-tab-key="${CSS.escape(focusedTabKey)}"] .ws-cell__tab`);
+      if (exactBtn) {
+        if (document.activeElement !== exactBtn) exactBtn.focus({ preventScroll: true });
+      } else {
+        const fallbackIdx = focusedTabIndex >= 0 ? Math.min(focusedTabIndex, model.tabs.length - 1) : 0;
+        const fallbackKey = model.tabs[fallbackIdx]?.key;
+        const fallbackBtn = fallbackKey
+          ? this.tablist.querySelector<HTMLButtonElement>(`.ws-cell__tab-item[data-ws-tab-key="${CSS.escape(fallbackKey)}"] .ws-cell__tab`)
+          : null;
+        (fallbackBtn ?? this.tabsMenuBtn).focus({ preventScroll: true });
+      }
+    }
+
+    const activeTab = model.tabs.find((t) => t.active);
+    const activeChanged = Boolean(activeTab && this.lastScrolledTabKey !== activeTab.key);
+    if (activeTab && activeItemEl && activeChanged) {
+      this.lastScrolledTabKey = activeTab.key;
+      try { activeItemEl.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* detached */ }
+    }
+    this.syncTabsOverflow(!activeChanged);
+    if (this.tabsMenuOpen) this.renderTabsPopoverItems();
+  }
+
+  private handleTabsKeyDown(event: KeyboardEvent): void {
+    const model = this.currentTabsModel;
+    if (!model || model.tabs.length < 2) return;
+    const buttons = Array.from(this.tablist.querySelectorAll<HTMLButtonElement>('.ws-cell__tab[role="tab"]'));
+    const idx = buttons.findIndex((btn) => btn === document.activeElement);
+    if (idx < 0) return;
+    const currentKey = buttons[idx]?.closest<HTMLElement>(".ws-cell__tab-item")?.dataset.wsTabKey;
+    if (!currentKey) return;
+
+    if (event.key === "Delete") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.tabCallbacks?.onRemove(this.currentKey, currentKey);
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.tabCallbacks?.onSelect(this.currentKey, currentKey);
+      return;
+    }
+    if (event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      event.stopPropagation();
+      const step = event.key === "ArrowRight" ? 1 : -1;
+      const targetIdx = idx + step;
+      if (targetIdx < 0 || targetIdx >= model.tabs.length) return;
+      const beforeKey = step < 0 ? model.tabs[targetIdx]?.key : model.tabs[targetIdx + 1]?.key;
+      this.tabCallbacks?.onReorder(this.currentKey, currentKey, beforeKey);
+      return;
+    }
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % buttons.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + buttons.length) % buttons.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = buttons.length - 1;
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      buttons[nextIdx]?.focus({ preventScroll: true });
+      buttons[nextIdx]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  private ensureTabsResizeObserver(): void {
+    if (this.tabsResizeObserver || typeof ResizeObserver === "undefined") return;
+    this.tabsResizeObserver = new ResizeObserver(() => this.scheduleTabsOverflowSync());
+    this.tabsResizeObserver.observe(this.tabsBar);
+  }
+
+  private stopTabsResizeObserver(): void {
+    if (this.tabsOverflowFrame !== undefined) {
+      cancelAnimationFrame(this.tabsOverflowFrame);
+      this.tabsOverflowFrame = undefined;
+    }
+    this.tabsResizeObserver?.disconnect();
+    this.tabsResizeObserver = undefined;
+  }
+
+  private scheduleTabsOverflowSync(preserveScroll = false): void {
+    if (this.tabsOverflowFrame !== undefined) return;
+    this.tabsOverflowFrame = requestAnimationFrame(() => {
+      this.tabsOverflowFrame = undefined;
+      this.syncTabsOverflow(preserveScroll);
+    });
+  }
+
+  private syncTabsOverflow(preserveScroll = false): void {
+    const model = this.currentTabsModel;
+    if (!model || model.tabs.length < 2) return;
+    delete this.tabsBar.dataset.wsTabsCompact;
+    const barWidth = this.tabsBar.clientWidth;
+    let hiddenTabs: WorkspaceCellTabItem[] = [];
+    if (barWidth > 0 && barWidth < 210) {
+      // Transfer keyboard focus off an unselected tab before compact mode hides it.
+      const focused = document.activeElement;
+      const activeItem = this.tablist.querySelector<HTMLElement>('.ws-cell__tab-item[data-ws-tab-active="true"]');
+      if (focused instanceof HTMLElement && this.tablist.contains(focused) && (!activeItem || !activeItem.contains(focused))) {
+        const activeBtn = activeItem?.querySelector<HTMLButtonElement>(".ws-cell__tab");
+        (activeBtn ?? this.tabsMenuBtn).focus({ preventScroll: true });
+      }
+      this.tabsBar.dataset.wsTabsCompact = "true";
+      hiddenTabs = model.tabs.filter((tab) => !tab.active);
+    } else {
+      const listRect = this.tablist.getBoundingClientRect();
+      if (listRect.width > 0 && this.tablist.scrollWidth > this.tablist.clientWidth + 2) {
+        if (!preserveScroll) {
+          const activeItem = this.tablist.querySelector<HTMLElement>('.ws-cell__tab-item[data-ws-tab-active="true"]');
+          if (activeItem) {
+            const ar = activeItem.getBoundingClientRect();
+            if (ar.left < listRect.left - 1 || ar.right > listRect.right + 1) {
+              try { activeItem.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* detached */ }
+            }
+          }
+        }
+        const updatedListRect = this.tablist.getBoundingClientRect();
+        const items = Array.from(this.tablist.querySelectorAll<HTMLElement>(".ws-cell__tab-item"));
+        const hiddenKeys = new Set<string>();
+        for (const item of items) {
+          const r = item.getBoundingClientRect();
+          if (r.width === 0 || r.left < updatedListRect.left - 2 || r.right > updatedListRect.right + 2) {
+            if (item.dataset.wsTabKey) hiddenKeys.add(item.dataset.wsTabKey);
+          }
+        }
+        hiddenTabs = model.tabs.filter((tab) => hiddenKeys.has(tab.key));
+      }
+    }
+
+    const overflowCount = hiddenTabs.length;
+    this.tabsOverflowCount.hidden = overflowCount === 0;
+    this.tabsOverflowCount.textContent = overflowCount > 0 ? `+${overflowCount}` : "";
+    this.tabsMenuBtn.toggleAttribute("data-ws-has-overflow", overflowCount > 0);
+
+    let urgentTone: "attention" | "working" | undefined;
+    for (const hidden of hiddenTabs) {
+      const tone = hidden.agentBadge?.tone;
+      if (tone === "attention") { urgentTone = "attention"; break; }
+      if (tone === "working") urgentTone = "working";
+    }
+    if (urgentTone) {
+      this.tabsOverflowDot.hidden = false;
+      this.tabsOverflowDot.dataset.agentTone = urgentTone;
+    } else {
+      this.tabsOverflowDot.hidden = true;
+      delete this.tabsOverflowDot.dataset.agentTone;
+    }
+
+    const toneNote = urgentTone === "attention"
+      ? ", waiting for input"
+      : urgentTone === "working"
+        ? ", agent running"
+        : "";
+    const activeTab = model.tabs.find((t) => t.active);
+    const activeLabel = activeTab?.label ?? this.currentActiveSession.name;
+    this.tabsMenuBtn.setAttribute(
+      "aria-label",
+      overflowCount > 0
+        ? `Pane tabs (${overflowCount} more${toneNote}) and actions for ${activeLabel}`
+        : `Pane tabs and actions for ${activeLabel}`,
+    );
+    this.tabsMenuBtn.title = overflowCount > 0
+      ? `${model.tabs.length} tabs in this pane (${overflowCount} more${toneNote})`
+      : `${model.tabs.length} tabs in this pane`;
+  }
+
+  private renderTabsPopoverItems(): void {
+    const model = this.currentTabsModel;
+    if (!model) {
+      this.tabsPopover.replaceChildren();
+      return;
+    }
+    const nodes: HTMLElement[] = [];
+    for (const tab of model.tabs) {
+      const btn = element("button", "ws-cell__tabs-menu-item");
+      btn.type = "button";
+      btn.setAttribute("role", "menuitemradio");
+      btn.setAttribute("aria-checked", String(tab.active));
+      btn.dataset.wsTabKey = tab.key;
+      if (tab.active) btn.dataset.wsTabActive = "true";
+      const labelEl = element("span", "ws-cell__tabs-menu-name", tab.label);
+      btn.append(labelEl);
+      const statusText = tab.active
+        ? "Active"
+        : tab.agentBadge
+          ? `${tab.agentBadge.monogram} \u00b7 ${tab.agentBadge.stateLabel}`
+          : undefined;
+      if (statusText) {
+        btn.append(element("span", "ws-cell__tabs-menu-meta", statusText));
+      }
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.closeTabsMenu(false);
+        this.tabCallbacks?.onSelect(this.currentKey, tab.key);
+      });
+      nodes.push(btn);
+    }
+    if (model.actions && model.actions.length > 0) {
+      let placedDivider = false;
+      for (const action of model.actions) {
+        if ((!placedDivider && nodes.length > 0) || action.dividerBefore) {
+          placedDivider = true;
+          const sep = element("div", "ws-cell__tabs-menu-sep");
+          sep.setAttribute("role", "separator");
+          nodes.push(sep);
+        }
+        const btn = element("button", "ws-cell__tabs-menu-item");
+        btn.type = "button";
+        btn.setAttribute("role", "menuitem");
+        btn.dataset.wsAction = action.id;
+        btn.append(element("span", "ws-cell__tabs-menu-name", action.label));
+        if (action.hint) {
+          const hintEl = element("span", "ws-cell__tabs-menu-meta", action.hint);
+          if (action.hintDecorative) hintEl.setAttribute("aria-hidden", "true");
+          btn.append(hintEl);
+        }
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.closeTabsMenu(false);
+          action.run();
+        });
+        nodes.push(btn);
+      }
+    }
+    const activeEl = document.activeElement;
+    const focusedTabKey = activeEl instanceof HTMLElement && this.tabsPopover.contains(activeEl)
+      ? activeEl.dataset.wsTabKey
+      : undefined;
+    const focusedActionId = activeEl instanceof HTMLElement && this.tabsPopover.contains(activeEl)
+      ? activeEl.dataset.wsAction
+      : undefined;
+    this.tabsPopover.replaceChildren(...nodes);
+    if (focusedTabKey || focusedActionId) {
+      const target = focusedTabKey
+        ? this.tabsPopover.querySelector<HTMLButtonElement>(`button[data-ws-tab-key="${CSS.escape(focusedTabKey)}"]`)
+        : focusedActionId
+          ? this.tabsPopover.querySelector<HTMLButtonElement>(`button[data-ws-action="${CSS.escape(focusedActionId)}"]`)
+          : null;
+      const fallback = target ?? this.tabsPopover.querySelector<HTMLButtonElement>('button[role="menuitem"], button[role="menuitemradio"]');
+      if (fallback && document.activeElement !== fallback) {
+        fallback.focus({ preventScroll: true });
+        try { fallback.scrollIntoView({ block: "nearest" }); } catch { /* detached */ }
+      }
+    }
+  }
+
+  private openTabsMenu(byKeyboard: boolean): void {
+    if (!this.currentTabsModel || this.currentTabsModel.tabs.length < 2) return;
+    this.renderTabsPopoverItems();
+    this.tabsMenuOpen = true;
+    this.tabsPopover.hidden = false;
+    this.tabsMenuBtn.setAttribute("aria-expanded", "true");
+    this.element.dataset.wsTabsMenuOpen = "true";
+    this.tabsMenuDismissAbort?.abort();
+    const abort = new AbortController();
+    this.tabsMenuDismissAbort = abort;
+    document.addEventListener("pointerdown", (event) => {
+      const target = event.target;
+      if (target instanceof Node && (this.tabsPopover.contains(target) || this.tabsMenuBtn.contains(target))) return;
+      this.closeTabsMenu(false);
+    }, { capture: true, signal: abort.signal });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.closeTabsMenu(true);
+    }, { capture: true, signal: abort.signal });
+    if (byKeyboard) {
+      this.tabsPopover.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+    }
+  }
+
+  private closeTabsMenu(restoreFocus: boolean): void {
+    if (!this.tabsMenuOpen) return;
+    this.tabsMenuOpen = false;
+    this.tabsMenuDismissAbort?.abort();
+    this.tabsMenuDismissAbort = undefined;
+    this.tabsPopover.hidden = true;
+    this.tabsMenuBtn.setAttribute("aria-expanded", "false");
+    delete this.element.dataset.wsTabsMenuOpen;
+    if (restoreFocus) this.tabsMenuBtn.focus({ preventScroll: true });
+  }
+
+  private handleTabsPopoverKeyDown(event: KeyboardEvent): void {
+    const items = Array.from(this.tabsPopover.querySelectorAll<HTMLButtonElement>('button[role="menuitem"], button[role="menuitemradio"]'));
+    if (items.length === 0) return;
+    const idx = items.findIndex((btn) => btn === document.activeElement);
+    let target: HTMLButtonElement | undefined;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      target = items[(idx + 1 + items.length) % items.length];
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      target = items[(idx - 1 + items.length) % items.length];
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      target = items[0];
+    } else if (event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      target = items[items.length - 1];
+    }
+    if (target) {
+      target.focus({ preventScroll: true });
+      try { target.scrollIntoView({ block: "nearest" }); } catch { /* detached */ }
+    }
+  }
   setAgentBadge(badge: PaneAgentBadge | undefined): void {
     if (!badge) {
       this.agentBadge.hidden = true;
@@ -643,6 +1168,22 @@ class CellView implements WorkspaceCell {
 
   retainedSleepFrame(): SleepSnapshotFrame | undefined {
     return this.activeSleepFrame();
+  }
+
+  clearSleepingPreview(): void {
+    this.lastRenderedSleepFrame = undefined;
+    this.lastSleepPreviewInput = undefined;
+    this.cachedPreviewFrame = undefined;
+    this.exactTypographyValid = false;
+    this.sleepScreen.replaceChildren();
+    if (this.current.kind === "sleeping") {
+      this.current = Object.freeze({ kind: "sleeping", loading: true });
+    }
+  }
+
+  isFocusInTabsBar(): boolean {
+    const active = document.activeElement;
+    return active instanceof Node && this.tabsBar.contains(active);
   }
 
   private showsLiveSurface(): boolean {
@@ -1027,6 +1568,8 @@ class CellView implements WorkspaceCell {
   }
 
   dispose(): void {
+    this.closeTabsMenu(false);
+    this.stopTabsResizeObserver();
     this.stopSleepResizeObserver();
     this.sleepSheet.release(this.sleepToken);
   }
@@ -1079,12 +1622,16 @@ class CellView implements WorkspaceCell {
 type DragState = { pointerId: number; path: NodePath; divider: number; dividerElement: HTMLElement; before: HTMLElement; after: HTMLElement; size: number; moved: boolean };
 type PaneDragState = {
   pointerId: number;
+  kind: "slot" | "tab";
   fromKey: string;
+  memberKey?: string;
   startX: number;
   startY: number;
   active: boolean;
   targetKey?: string;
   zone?: DockZone;
+  reorderBeforeKey?: string;
+  reorderActive?: boolean;
 };
 
 // --- The view.
@@ -1228,6 +1775,7 @@ export class WorkspaceLayoutView {
     if (!this.cells.has(fromKey)) return;
     this.paneDrag = {
       pointerId: event.pointerId,
+      kind: "slot",
       fromKey,
       startX: event.clientX,
       startY: event.clientY,
@@ -1239,6 +1787,61 @@ export class WorkspaceLayoutView {
     window.addEventListener("keydown", this.onWindowKeyDown, true);
   }
 
+  // Starts dragging a single stacked tab (reorder inside its slot strip, move
+  // onto another slot's center, or split out onto any slot's edge).
+  beginTabDrag(fromSlotKey: SlotKey, memberKey: string, event: PointerEvent): void {
+    if (!this.dockingEnabled || this.zoomed !== undefined) return;
+    if (event.button !== 0 || !event.isPrimary || event.pointerType === "touch") return;
+    if (this.drag !== undefined || this.paneDrag !== undefined) return;
+    if (!this.cells.has(fromSlotKey)) return;
+    this.paneDrag = {
+      pointerId: event.pointerId,
+      kind: "tab",
+      fromKey: fromSlotKey,
+      memberKey,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+    };
+    window.addEventListener("pointermove", this.onWindowPointerMove, true);
+    window.addEventListener("pointerup", this.onWindowPointerUp, true);
+    window.addEventListener("pointercancel", this.onWindowPointerCancel, true);
+    window.addEventListener("keydown", this.onWindowKeyDown, true);
+  }
+
+  private slotDropAllowed(fromKey: string, targetKey: string, zone: DockZone): boolean {
+    if (zone === "center" && this.handlers.canCombineSlots && !this.handlers.canCombineSlots(fromKey, targetKey)) {
+      return false;
+    }
+    return canMoveLeaf(this.current, fromKey, targetKey, zone);
+  }
+
+  private tabDropAllowed(fromSlotKey: SlotKey, memberKey: string, targetKey: SlotKey, zone: DockZone): boolean {
+    if (this.handlers.canDropTab) return this.handlers.canDropTab(fromSlotKey, memberKey, targetKey, zone);
+    return zone !== "center" || fromSlotKey !== targetKey;
+  }
+
+  private legalZonesForDrag(drag: PaneDragState, targetKey: SlotKey): readonly DockZone[] {
+    if (drag.kind === "slot") {
+      if (drag.fromKey === targetKey) return [];
+      return legalDockZones(this.current, drag.fromKey, targetKey)
+        .filter((zone) => this.slotDropAllowed(drag.fromKey, targetKey, zone));
+    }
+    if (!drag.memberKey) return [];
+    const all: readonly DockZone[] = ["left", "right", "top", "bottom", "center"];
+    return all.filter((zone) => this.tabDropAllowed(drag.fromKey, drag.memberKey!, targetKey, zone));
+  }
+
+  private dropHintLabel(drag: PaneDragState, target: CellView, zone: DockZone): string {
+    const name = target.activeSession.name;
+    if (drag.kind === "tab") {
+      if (zone === "center") return `Move tab to ${name}`;
+      return `Split tab ${zone} of ${name}`;
+    }
+    if (zone === "center") return `Stack with ${name}`;
+    return `Dock ${zone} of ${name}`;
+  }
+
   private movePaneDrag(event: PointerEvent): void {
     const drag = this.paneDrag;
     if (!drag || event.pointerId !== drag.pointerId) return;
@@ -1247,34 +1850,94 @@ export class WorkspaceLayoutView {
       drag.active = true;
       this.root.dataset.wsDragActive = "true";
       const source = this.cells.get(drag.fromKey);
-      if (source) source.element.dataset.wsDragSource = "true";
+      if (source && drag.kind === "slot") source.element.dataset.wsDragSource = "true";
       for (const [key, cell] of this.cells) {
-        if (key === drag.fromKey) continue;
-        cell.element.dataset.wsLegalZones = legalDockZones(this.current, drag.fromKey, key).join(" ");
+        const zones = this.legalZonesForDrag(drag, key);
+        if (zones.length > 0) cell.element.dataset.wsLegalZones = zones.join(" ");
       }
       try { this.root.setPointerCapture(drag.pointerId); } catch { /* capture is best-effort for synthetic pointer streams */ }
     }
     event.preventDefault();
-    const hit = this.resolveDropTarget(drag.fromKey, event.clientX, event.clientY);
+
+    // Check same-slot tab strip reorder first when dragging a single tab.
+    if (drag.kind === "tab" && drag.memberKey) {
+      const sourceCell = this.cells.get(drag.fromKey);
+      if (sourceCell) {
+        sourceCell.clearTabDropIndicators();
+        const stripRect = sourceCell.tabsContainer().getBoundingClientRect();
+        if (
+          stripRect.width > 0
+          && event.clientX >= stripRect.left - 8
+          && event.clientX <= stripRect.right + 8
+          && event.clientY >= stripRect.top - 8
+          && event.clientY <= stripRect.bottom + 8
+        ) {
+          if (drag.targetKey) {
+            const prior = this.cells.get(drag.targetKey);
+            if (prior) {
+              delete prior.element.dataset.wsDropZone;
+              prior.setDropHint(undefined);
+            }
+          }
+          drag.targetKey = undefined;
+          drag.zone = undefined;
+          const items = Array.from(sourceCell.tabsContainer().querySelectorAll<HTMLElement>(".ws-cell__tab-item"));
+          let beforeKey: string | undefined;
+          let markEl: HTMLElement | undefined;
+          let markPos: "before" | "after" = "after";
+          for (const item of items) {
+            const r = item.getBoundingClientRect();
+            if (event.clientX < r.left + r.width / 2) {
+              beforeKey = item.dataset.wsTabKey;
+              markEl = item;
+              markPos = "before";
+              break;
+            }
+            markEl = item;
+            markPos = "after";
+          }
+          if (markEl && markEl.dataset.wsTabKey !== drag.memberKey) {
+            markEl.dataset.wsTabDrop = markPos;
+          }
+          drag.reorderActive = true;
+          drag.reorderBeforeKey = beforeKey;
+          return;
+        }
+      }
+      drag.reorderActive = false;
+      drag.reorderBeforeKey = undefined;
+    }
+
+    const hit = this.resolveDropTarget(drag, event.clientX, event.clientY);
     if (drag.targetKey === hit?.key && drag.zone === hit?.zone) return;
     if (drag.targetKey) {
       const prior = this.cells.get(drag.targetKey);
-      if (prior) delete prior.element.dataset.wsDropZone;
+      if (prior) {
+        delete prior.element.dataset.wsDropZone;
+        prior.setDropHint(undefined);
+      }
     }
     drag.targetKey = hit?.key;
     drag.zone = hit?.zone;
     if (hit) {
       const target = this.cells.get(hit.key);
-      if (target) target.element.dataset.wsDropZone = hit.zone;
+      if (target) {
+        target.element.dataset.wsDropZone = hit.zone;
+        target.setDropHint(this.dropHintLabel(drag, target, hit.zone));
+      }
     }
   }
 
-  private resolveDropTarget(fromKey: string, clientX: number, clientY: number): Readonly<{ key: string; zone: DockZone }> | undefined {
+  private resolveDropTarget(drag: PaneDragState, clientX: number, clientY: number): Readonly<{ key: string; zone: DockZone }> | undefined {
     for (const [key, cell] of this.cells) {
-      if (key === fromKey) continue;
+      if (drag.kind === "slot" && key === drag.fromKey) continue;
       const rect = cell.element.getBoundingClientRect();
       if (dockZoneAt(rect, clientX, clientY) === undefined) continue;
-      const zone = legalDockZoneAt(rect, clientX, clientY, (candidate) => canMoveLeaf(this.current, fromKey, key, candidate));
+      const zone = legalDockZoneAt(rect, clientX, clientY, (candidate) => (
+        drag.kind === "slot"
+          ? this.slotDropAllowed(drag.fromKey, key, candidate)
+          : (drag.memberKey !== undefined && this.tabDropAllowed(drag.fromKey, drag.memberKey, key, candidate))
+      ));
       return zone && { key, zone };
     }
     return undefined;
@@ -1283,14 +1946,20 @@ export class WorkspaceLayoutView {
   private finishPaneDrag(event: PointerEvent, commit: boolean): void {
     const drag = this.paneDrag;
     if (!drag || event.pointerId !== drag.pointerId) return;
-    const active = drag.active;
-    const fromKey = drag.fromKey;
-    const targetKey = drag.targetKey;
-    const zone = drag.zone;
+    const { active, kind, fromKey, memberKey, targetKey, zone, reorderActive, reorderBeforeKey } = drag;
     this.cancelPaneDrag();
     if (active) {
       this.lastPaneDragEndedAt = Date.now();
-      if (commit && targetKey && zone && canMoveLeaf(this.current, fromKey, targetKey, zone)) {
+      if (!commit) return;
+      if (kind === "tab" && memberKey) {
+        if (reorderActive) {
+          this.handlers.onTabReorder?.(fromKey, memberKey, reorderBeforeKey);
+        } else if (targetKey && zone && this.tabDropAllowed(fromKey, memberKey, targetKey, zone)) {
+          this.handlers.onTabDrop?.(fromKey, memberKey, targetKey, zone);
+        }
+        return;
+      }
+      if (targetKey && zone && this.slotDropAllowed(fromKey, targetKey, zone)) {
         this.handlers.onPaneDrop?.(fromKey, targetKey, zone);
       }
     }
@@ -1309,6 +1978,8 @@ export class WorkspaceLayoutView {
       delete cell.element.dataset.wsDragSource;
       delete cell.element.dataset.wsDropZone;
       delete cell.element.dataset.wsLegalZones;
+      cell.setDropHint(undefined);
+      cell.clearTabDropIndicators();
     }
     try {
       if (this.root.hasPointerCapture(drag.pointerId)) this.root.releasePointerCapture(drag.pointerId);
@@ -1393,6 +2064,16 @@ export class WorkspaceLayoutView {
     this.parked.delete(key);
     cell.dispose();
     this.handlers.onCellRetired?.(cell);
+    cell.element.remove();
+    return true;
+  }
+
+  /** Drops an empty parked cell wrapper after its controller was reparented elsewhere (does not fire onCellRetired). */
+  dropParkedCellWrapper(key: string): boolean {
+    const cell = this.parked.get(key);
+    if (!cell) return false;
+    this.parked.delete(key);
+    cell.dispose();
     cell.element.remove();
     return true;
   }
@@ -1518,6 +2199,12 @@ export class WorkspaceLayoutView {
             (target, affordance) => this.handlers.onAffordance?.(target, affordance),
             (fromKey, event) => this.beginPaneDrag(fromKey, event),
             (targetKey) => this.handlers.onPaneZoom?.(targetKey),
+            {
+              onSelect: (slotKey, memberKey) => this.handlers.onTabSelect?.(slotKey, memberKey),
+              onRemove: (slotKey, memberKey) => this.handlers.onTabRemove?.(slotKey, memberKey),
+              onReorder: (slotKey, memberKey, beforeKey) => this.handlers.onTabReorder?.(slotKey, memberKey, beforeKey),
+              onTabDragStart: (slotKey, memberKey, event) => this.beginTabDrag(slotKey, memberKey, event),
+            },
           );
           this.cells.set(key, cell);
         }
@@ -1692,13 +2379,27 @@ export class WorkspaceLayoutView {
 // the caller from its inventory snapshot. Zero cells, zero transports.
 import { PHONE_STATE_NOTICE } from "./workspace_posture";
 export { PHONE_STATE_NOTICE };
-export type PhoneLeafEntry = Readonly<{ leaf: WorkspaceLeaf; href?: string; state: PaneState }>;
+export type PhoneStackedMember = Readonly<{
+  session: SessionSelector;
+  href?: string;
+  state: PaneState;
+}>;
+export type PhoneLeafEntry = Readonly<{
+  leaf: WorkspaceLeaf;
+  href?: string;
+  state: PaneState;
+  stackedMembers?: readonly PhoneStackedMember[];
+}>;
 
 export function renderWorkspacePhoneState(host: HTMLElement, name: string, leaves: readonly PhoneLeafEntry[]): void {
   const panel = element("section", "ws-phone");
   panel.setAttribute("aria-label", `Workspace ${name}`);
   panel.dataset.wsPosture = "phone";
-  const summary = element("p", "ws-phone__summary", `${leaves.length} ${leaves.length === 1 ? "pane" : "panes"} in this workspace`);
+  const extraCount = leaves.reduce((sum, entry) => sum + (entry.stackedMembers?.length ?? 0), 0);
+  const summaryText = extraCount > 0
+    ? `${leaves.length} ${leaves.length === 1 ? "pane" : "panes"} (${leaves.length + extraCount} sessions) in this workspace`
+    : `${leaves.length} ${leaves.length === 1 ? "pane" : "panes"} in this workspace`;
+  const summary = element("p", "ws-phone__summary", summaryText);
   panel.append(element("p", "ws-phone__eyebrow", "Workspace"), element("h1", "ws-phone__title", name), summary, element("p", "ws-phone__notice", PHONE_STATE_NOTICE));
   const list = element("ul", "ws-phone__leaves");
   leaves.forEach((entry, index) => {
@@ -1717,6 +2418,29 @@ export function renderWorkspacePhoneState(host: HTMLElement, name: string, leave
       link.href = entry.href;
       link.setAttribute("aria-label", `Open pane ${index + 1}: ${session.name} as a single terminal`);
       item.append(link);
+    }
+    if (entry.stackedMembers && entry.stackedMembers.length > 0) {
+      const stackList = element("ul", "ws-phone__stack");
+      stackList.setAttribute("aria-label", `Stacked tabs in pane ${index + 1}`);
+      for (const extra of entry.stackedMembers) {
+        const sub = element("li", "ws-phone__stack-member");
+        sub.dataset.wsSession = extra.session.name;
+        const subCopy = paneStateCopy(extra.state);
+        sub.dataset.wsState = extra.state.kind;
+        sub.append(
+          element("span", "ws-phone__leaf-name", extra.session.name),
+          element("span", "ws-phone__leaf-scope", `${extra.session.realm} · ${extra.session.server}`),
+          element("span", "ws-phone__leaf-state", subCopy.badge),
+        );
+        if (extra.href !== undefined) {
+          const link = element("a", "ws-phone__leaf-link", "Open as a single terminal");
+          link.href = extra.href;
+          link.setAttribute("aria-label", `Open stacked tab ${extra.session.name} as a single terminal`);
+          sub.append(link);
+        }
+        stackList.append(sub);
+      }
+      item.append(stackList);
     }
     list.append(item);
   });

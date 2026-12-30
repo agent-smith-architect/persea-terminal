@@ -28,6 +28,7 @@ import { WorkspaceAPI, type WorkspaceRecord } from "./workspace_api";
 import { workspacePosture } from "./workspace_layout";
 import { leaf, leafCount, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
 import { migrateWorkspaceDeviceStateForSessionRename } from "./workspace_sleep_preferences";
+import { migrateWorkspaceStacksForSessionRename } from "./workspace_stacks";
 import { stablePostureEnvironment } from "./workspace_posture";
 import { bootWorkspace, generateScratchId, safeSessionStorage, workspaceSaveBlock, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
 import { dispatchAgentPatched, patchAgentSession } from "./agent_registry_client";
@@ -1018,9 +1019,12 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     onSessionRenamed: (result) => {
       currentName = result.name;
       if (result.oldName && result.oldName !== result.name) {
-        const oldKey = sessionKey({ realm: result.realm, server: result.server, name: result.oldName });
-        const newKey = sessionKey({ realm: result.realm, server: result.server, name: result.name });
+        const oldSelector = { realm: result.realm, server: result.server, name: result.oldName };
+        const newSelector = { realm: result.realm, server: result.server, name: result.name };
+        const oldKey = sessionKey(oldSelector);
+        const newKey = sessionKey(newSelector);
         migrateWorkspaceDeviceStateForSessionRename(oldKey, newKey, window);
+        migrateWorkspaceStacksForSessionRename(oldSelector, newSelector, window);
       }
       try {
         const current = new URL(window.location.href);

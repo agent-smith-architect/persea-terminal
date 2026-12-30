@@ -1044,6 +1044,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(options.sessionSwitch?.focusSibling ? { focusSibling: options.sessionSwitch.focusSibling } : {}),
       ...(options.sessionSwitch?.canSplitSession ? { canSplitSession: options.sessionSwitch.canSplitSession } : {}),
       ...(options.sessionSwitch?.splitSession ? { splitSession: options.sessionSwitch.splitSession } : {}),
+      ...(options.sessionSwitch?.canOpenSessionAsTab ? { canOpenSessionAsTab: options.sessionSwitch.canOpenSessionAsTab } : {}),
+      ...(options.sessionSwitch?.openSessionAsTab ? { openSessionAsTab: options.sessionSwitch.openSessionAsTab } : {}),
       ...(options.sessionSwitch?.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
     });
     this.agentGroupOrderCb = options.sessionSwitch?.agentGroupOrder;
@@ -9859,6 +9861,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.sessionSwitchHostCallbacks.splitSession?.(session, direction);
         },
       } : {}),
+      ...(callbacks.canOpenSessionAsTab ? { canOpenSessionAsTab: callbacks.canOpenSessionAsTab } : {}),
+      ...(callbacks.openSessionAsTab ? {
+        openSessionAsTab: (session: DashboardSession) => {
+          this.setIdentityDetails(false);
+          this.sessionSwitchHostCallbacks.openSessionAsTab?.(session);
+        },
+      } : {}),
       ...(callbacks.loadWorkspaces ? { loadWorkspaces: callbacks.loadWorkspaces } : {}),
       ...(callbacks.workspaceNamesForSession ? { workspaceNamesForSession: callbacks.workspaceNamesForSession } : {}),
       ...(callbacks.activeWorkspaceLabel ? { activeWorkspaceLabel: callbacks.activeWorkspaceLabel } : {}),
@@ -10208,6 +10217,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     focusSibling?: SessionSwitcherHostCallbacks["focusSibling"];
     canSplitSession?: SessionSwitcherHostCallbacks["canSplitSession"];
     splitSession?: SessionSwitcherHostCallbacks["splitSession"];
+    canOpenSessionAsTab?: SessionSwitcherHostCallbacks["canOpenSessionAsTab"];
+    openSessionAsTab?: SessionSwitcherHostCallbacks["openSessionAsTab"];
     loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
     workspaceNamesForSession?: SessionSwitcherHostCallbacks["workspaceNamesForSession"];
     activeWorkspaceLabel?: SessionSwitcherHostCallbacks["activeWorkspaceLabel"];
@@ -10249,6 +10260,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(next.focusSibling ? { focusSibling: next.focusSibling } : {}),
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
+      ...(next.canOpenSessionAsTab ? { canOpenSessionAsTab: next.canOpenSessionAsTab } : {}),
+      ...(next.openSessionAsTab ? { openSessionAsTab: next.openSessionAsTab } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),

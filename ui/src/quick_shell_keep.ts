@@ -21,6 +21,13 @@ import {
   type WorkspaceNode,
 } from "./workspace_model";
 import type { WorkspaceSaveQueueState } from "./workspace_save_queue";
+import {
+  WORKSPACE_STACK_MEMBER_CAP,
+  readStoredWorkspaceStacks,
+  reconcileWorkspaceStacks,
+  totalWorkspaceMemberCount,
+  workspaceHasSelector,
+} from "./workspace_stacks";
 
 const SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const CONTROL_CHARACTER_RE = /\p{Cc}/u;
@@ -41,7 +48,7 @@ export type KeepDestination =
   | Readonly<{ kind: "none" }>;
 
 /** Why a workspace cannot take a pane now. */
-export type KeepBlock = "busy" | "saving" | "conflict" | "failed" | "unsaved";
+export type KeepBlock = "busy" | "saving" | "conflict" | "failed" | "unsaved" | "stack_full";
 
 export type KeepContext = Readonly<{
   /** The open workspace, saved or scratch. */
@@ -61,6 +68,7 @@ const BLOCK_LABELS: Readonly<Record<KeepBlock, string>> = {
   conflict: "changed elsewhere",
   failed: "save failed",
   unsaved: "unsaved changes",
+  stack_full: `${WORKSPACE_STACK_MEMBER_CAP}-session limit`,
 };
 
 export function keepOptions(context: KeepContext): Readonly<{ options: readonly KeepOption[]; initial: string }> {
@@ -252,6 +260,7 @@ const BLOCK_REASONS: Readonly<Record<KeepBlock, string>> = {
   conflict: "it changed elsewhere, and that must be resolved first",
   failed: "its last save failed",
   unsaved: "it has unsaved changes",
+  stack_full: `it already has ${WORKSPACE_STACK_MEMBER_CAP} sessions open including stacked tabs`,
 };
 
 const ALIAS_REASONS: Readonly<Record<AliasErrorCode, string>> = {
@@ -323,6 +332,16 @@ async function addToWorkspace(
     const block = ports.workspaceBlock?.(record.workspaceId);
     if (block) return refused(BLOCK_REASONS[block]);
     if (leafCount(record.tree) >= PANE_CAP) return refused(FULL);
+    const reconciledStacks = reconcileWorkspaceStacks(
+      record.tree,
+      readStoredWorkspaceStacks({ kind: "saved", id: record.workspaceId }),
+    );
+    if (workspaceHasSelector(reconciledStacks, selector)) {
+      if (updates === 0) return refused(duplicate(session.name));
+    }
+    if (totalWorkspaceMemberCount(reconciledStacks) >= WORKSPACE_STACK_MEMBER_CAP) {
+      return refused(BLOCK_REASONS.stack_full);
+    }
     const tree = withPane(record.tree, selector);
     if (!tree) return refused(NO_ROOM);
     updates += 1;

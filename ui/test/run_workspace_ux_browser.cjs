@@ -1207,17 +1207,46 @@ async function main() {
         await page.mouse.up();
       };
 
-      // 12a. Drag ws01 cell grip to center of ws02 -> swaps ws01 and ws02 live with ZERO reconnect AND auto-saves!
+      // 12a. Drag ws01 cell grip to center of ws02 -> combines ws01 into ws02's slot as a tab with ZERO reconnect,
+      //      Undo restores both panes with their EXACT original live sockets, and Swap (Shift+ArrowRight) swaps ws01 and ws02!
       await dragToZone(page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__drag-grip'), "ws02", 0.5, 0.5);
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 1
+        && document.querySelectorAll(".ws-cell .ws-cell__tab-item").length === 2
+        && document.querySelector('.ws-cell .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws01"));
+      const afterCombineSnap = await waitFixture("center-drop combine auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.name === "DockDesk");
+        return w?.tree?.kind === "leaf" && w?.tree?.session?.name === "ws02";
+      });
+      assert.equal(liveIds(afterCombineSnap).get("ws01"), ids0.get("ws01"), "center-drop combine must preserve ws01 socket");
+      assert.equal(liveIds(afterCombineSnap).get("ws02"), ids0.get("ws02"), "center-drop combine must keep ws02 warm in tab pool");
+      assert.ok(afterCombineSnap.attachments.every((a) => a.resizes === 0) && afterCombineSnap.counters.refits === 0,
+        "center-drop combine must emit zero RESIZE_REQUEST and zero refits");
+
+      // Undo after combine restores row(ws01, ws02) with BOTH exact original live sockets!
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws01,ws02");
+      const afterCombineUndoSnap = await waitFixture("undo combine auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.name === "DockDesk");
+        return w?.tree?.children?.map((c) => c.session?.name).join(",") === "ws01,ws02";
+      });
+      assert.equal(liveIds(afterCombineUndoSnap).get("ws01"), ids0.get("ws01"), "undo after combine must preserve ws01 socket");
+      assert.equal(liveIds(afterCombineUndoSnap).get("ws02"), ids0.get("ws02"), "undo after combine must preserve ws02 socket");
+
+      // Swap panes via Alt+Shift+F6 -> Shift+ArrowRight (explicit Swap gesture) -> swaps ws01 and ws02 live with ZERO reconnect AND auto-saves!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.locator('.ws-pane-picker[data-ws-picker-mode="overlay"]').waitFor({ state: "visible" });
+      await page.keyboard.press("Shift+ArrowRight");
       await page.waitForFunction(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws02,ws01");
-      const afterSwapSnap = await waitFixture("dock swap auto-saved", (d) => {
+      await page.keyboard.press("Escape");
+      const afterSwapSnap = await waitFixture("keyboard swap auto-saved", (d) => {
         const w = d.workspaces.find((x) => x.name === "DockDesk");
         return w?.tree?.children?.map((c) => c.session?.name).join(",") === "ws02,ws01";
       });
-      assert.equal(liveIds(afterSwapSnap).get("ws01"), ids0.get("ws01"), "docking swap must preserve ws01 socket");
-      assert.equal(liveIds(afterSwapSnap).get("ws02"), ids0.get("ws02"), "docking swap must preserve ws02 socket");
+      assert.equal(liveIds(afterSwapSnap).get("ws01"), ids0.get("ws01"), "keyboard swap must preserve ws01 socket");
+      assert.equal(liveIds(afterSwapSnap).get("ws02"), ids0.get("ws02"), "keyboard swap must preserve ws02 socket");
       assert.ok(afterSwapSnap.attachments.every((a) => a.resizes === 0) && afterSwapSnap.counters.refits === 0,
-        "docking swap must emit zero RESIZE_REQUEST and zero refits");
+        "keyboard swap must emit zero RESIZE_REQUEST and zero refits");
       assert.equal(await page.locator(".ws-workspace-save-layout").count(), 0, "no manual Save layout button under autosave");
       assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo stays visible after swap auto-saves");
 
@@ -7304,6 +7333,784 @@ async function main() {
       assert.equal(shellPaused, true, `Quick Shell early typing did not pause typing (${ENGINE})`);
 
       assert.deepEqual(errors, [], `v0.1.96 cold-open/Wake early typing errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+
+    // --- 25. Workspace Tabbed Slot Placements (device-local stacks, Warm pool reuse,
+    // zero server writes on tab flip, reload cold inactive tabs, × anchor promotion,
+    // narrow +N collapse + Next waiting jump, uniqueness, rename, scratch Save As, phone card) ---
+    if (!ONLY_OVERLAY && !ONLY_SIZING && !ONLY_SLEEP) {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "StackDesk",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "OtherStack",
+          tree: leaf("ws05"),
+        },
+      });
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1400, height: 860 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=StackDesk`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // 25a. Single-tab slot hides tab bar completely (zero extra chrome) and leaves zero inline styles.
+      assert.equal(await page.locator(".ws-cell__tabs-bar:not([hidden])").count(), 0,
+        "1-tab workspace panes must keep .ws-cell__tabs-bar hidden");
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll(".ws-root [style]")].filter((el) => !el.closest(".persea-unified-terminal")).length), 0,
+        "workspace chrome must have zero inline [style] attributes");
+
+      const liveIds = (s) => new Map(s.attachments.filter((a) => a.live).map((a) => [a.session, a.id]));
+      const idsBefore = liveIds(await snap());
+      const writesBeforeTab = (await snap()).counters.workspaceWrites;
+      const revBeforeTab = (await snap()).workspaces.find((w) => w.name === "StackDesk").revision;
+
+      // 25b. Session Switcher "Open as tab here" opens ws03 as tab 2 in ws01's slot:
+      // zero server writes, zero "Switched" banner, and ws01 stays warm in the shared pool!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const openTabWs03 = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws03 as tab here"]');
+      await openTabWs03.waitFor({ state: "visible" });
+      await openTabWs03.click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item').length === 2
+        && document.querySelector('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws03")
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live");
+      await page.waitForTimeout(350);
+      const afterTabOpenSnap = await snap();
+      assert.equal(afterTabOpenSnap.counters.workspaceWrites, writesBeforeTab, "opening a tab must issue ZERO server workspace PUTs");
+      assert.equal(afterTabOpenSnap.workspaces.find((w) => w.name === "StackDesk").revision, revBeforeTab, "server workspace revision must stay unchanged");
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws03"][data-ws-switched="true"]').count(), 0,
+        "opening a slot tab must NOT show Switched / Save switch state");
+      assert.equal(liveIds(afterTabOpenSnap).get("ws01"), idsBefore.get("ws01"), "ws01 must stay warm in the shared tab pool");
+      const ws03Id = liveIds(afterTabOpenSnap).get("ws03");
+      assert.ok(ws03Id, "ws03 must attach live in the slot");
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll(".ws-root [style]")].filter((el) => !el.closest(".persea-unified-terminal")).length), 0,
+        "visible tab bar must still have zero inline [style] attributes under strict CSP");
+
+      // 25c. Global uniqueness: ws03 (already stacked in slot 1) cannot be opened as a duplicate tab in slot 2!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      const ws02Menu = page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden])');
+      await ws02Menu.waitFor({ state: "visible" });
+      assert.equal(await ws02Menu.locator('button[aria-label="Open ws03 as tab here"]').isVisible(), false,
+        "already-stacked session ws03 must not offer duplicate Open as tab here in another slot");
+      await page.keyboard.press("Escape");
+
+      // 25d. Flipping back and forth between ws01 and ws03 reuses exact Warm WebSockets (0 reconnect, 0 resize, 0 server writes)!
+      await page.locator('.ws-cell[data-ws-session="ws03"] .ws-cell__tab', { hasText: "ws01" }).click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws01")
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__tab', { hasText: "ws03" }).click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws03")
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live");
+      const afterFlipSnap = await snap();
+      assert.equal(liveIds(afterFlipSnap).get("ws01"), idsBefore.get("ws01"), "flipping to ws01 must reuse exact warm WebSocket");
+      assert.equal(liveIds(afterFlipSnap).get("ws03"), ws03Id, "flipping back to ws03 must reuse exact warm WebSocket");
+      assert.ok(afterFlipSnap.attachments.every((a) => a.resizes === 0) && afterFlipSnap.counters.refits === 0,
+        "tab flipping must emit zero RESIZE_REQUEST and zero refits");
+      assert.equal(afterFlipSnap.counters.workspaceWrites, writesBeforeTab, "tab flipping must issue zero workspace PUTs");
+
+      // 25e. Picking an unrelated session (ws04) via Session Switcher STILL triggers Switched / Save switch!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws04"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsSwitched === "true");
+      // Return ws02 back to ws02.
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws02"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsSwitched !== "true");
+
+      // 25f. Browser reload attaches ONLY each slot's active tab (ws03 and ws02); inactive tab ws01 stays COLD!
+      const ws01AttachCountBeforeReload = (await snap()).attachments.filter((a) => a.session === "ws01").length;
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2
+        && document.querySelector('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws03"));
+      await page.waitForTimeout(250);
+      const afterReloadSnap = await snap();
+      const ws01AttachCountAfterReload = afterReloadSnap.attachments.filter((a) => a.session === "ws01").length;
+      assert.equal(ws01AttachCountAfterReload, ws01AttachCountBeforeReload,
+        "reload must keep inactive stacked tab ws01 cold (no new attachment until clicked)");
+
+      // 25g. Narrow slot collapse +N with urgent agent dot & Next waiting jump to hidden stacked tab!
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws04 as tab here"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-session="ws04"] .ws-cell__tab-item').length === 3);
+      await control({
+        agents: {
+          ws01: {
+            kind: "codex",
+            id: "11111111-2222-4333-8444-555555555555",
+            handle: "ag_k7v2aaaa",
+            alias: "StackedWaiter",
+            state: "attention",
+            presence: "reported",
+            revision: 1,
+            launch_cwd: "/srv/project",
+            first_seen_at: Math.floor(Date.now() / 1000) - 600,
+            last_active_at: Math.floor(Date.now() / 1000) - 5,
+            reported_at: Math.floor(Date.now() / 1000) - 5,
+          },
+        },
+      });
+      await page.setViewportSize({ width: 780, height: 860 });
+      // Drag the split divider left so slot 1 shrinks below 210px and enters compact +N overflow mode.
+      const divBox = await page.locator(".ws-divider").first().boundingBox();
+      assert.ok(divBox, "split divider must be visible for narrow compact test");
+      await page.mouse.move(divBox.x + divBox.width / 2, divBox.y + divBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(180, divBox.y + divBox.height / 2, { steps: 6 });
+      await page.mouse.up();
+      // Trigger an immediate inventory refresh via the Agents menu button so attention state reflects without waiting for the background poll interval.
+      await page.locator("button.ws-workspace-agents").click();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => {
+        const bar = document.querySelector('.ws-cell[data-ws-session="ws04"] .ws-cell__tabs-bar');
+        const dot = bar?.querySelector(".ws-cell__tabs-overflow-dot");
+        const count = bar?.querySelector(".ws-cell__tabs-overflow");
+        return Boolean(bar && !bar.hidden && bar.dataset.wsTabsCompact === "true"
+          && count && count.textContent === "+2"
+          && dot && !dot.hidden && dot.dataset.agentTone === "attention");
+      }, null, { timeout: 6000 });
+      // Verify accessible menuitemradio in slot popover AND Next waiting activates hidden stacked tab ws01!
+      await page.locator('.ws-cell[data-ws-session="ws04"] .ws-cell__tabs-menu').click();
+      const popover = page.locator('.ws-cell[data-ws-session="ws04"] .ws-cell__tabs-popover:not([hidden])');
+      await popover.waitFor({ state: "visible" });
+      assert.equal(await popover.locator('[role="menuitemradio"]').count(), 3, "slot popover lists all 3 tabs as menuitemradio");
+      assert.equal(await popover.locator('[role="menuitemradio"][aria-checked="true"]').count(), 1, "exactly one tab is aria-checked=true");
+      await page.keyboard.press("Escape");
+
+      await page.locator("button.ws-workspace-next-attn").click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws01")
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 6000 });
+
+      await page.setViewportSize({ width: 1400, height: 860 });
+      const resetDivBox = await page.locator(".ws-divider").first().boundingBox();
+      if (resetDivBox) {
+        await page.mouse.move(resetDivBox.x + resetDivBox.width / 2, resetDivBox.y + resetDivBox.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(700, resetDivBox.y + resetDivBox.height / 2, { steps: 6 });
+        await page.mouse.up();
+      }
+      await control({ agents: {} });
+
+      // 25h. Removing the anchor tab (ws01) with × NEVER kills tmux ws01, promotes next tab (ws03) to anchor leaf, and autosaves!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__tab-item[data-ws-tab-active="true"] .ws-cell__tab-close').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws03"]') !== null
+        && document.querySelectorAll('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item').length === 2);
+      const afterPromoteSnap = await waitFixture("anchor removal promoted ws03 and auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.name === "StackDesk");
+        return w?.tree?.children?.map((c) => c.session?.name).join(",") === "ws03,ws02";
+      });
+      assert.ok(afterPromoteSnap.sessions.some((s) => s.name === "ws01"), "removing anchor tab with × must NEVER kill tmux session ws01");
+
+      // 25i. Renaming a stacked tmux session (ws04 -> ws04-renamed) updates live & stored stack cleanly!
+      await page.locator('.ws-cell[data-ws-session="ws03"] .ws-cell__tab', { hasText: "ws04" }).click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws04"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws04")
+        && document.querySelector('.ws-cell[data-ws-session="ws04"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__bar-btn', { hasText: "Info" }).click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] button[aria-label="Rename current tmux session"]').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__rename input[name="session_name"]').fill("ws04-renamed");
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__rename button[aria-label="Save tmux session name"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws04-renamed"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("ws04-renamed"), null, { timeout: 6000 });
+      const storedAfterRename = await page.evaluate(() => localStorage.getItem("persea-ws-stacks-v1") ?? "");
+      assert.ok(storedAfterRename.includes("ws04-renamed") && !storedAfterRename.includes('"ws04"'),
+        `localStorage stack must rewrite renamed stacked session (${storedAfterRename})`);
+
+      // 25j. Phone workspace card lists stacked members as >= 44px links with zero terminal transports!
+      const storedStacks = await page.evaluate(() => localStorage.getItem("persea-ws-stacks-v1"));
+      const phoneCtx = await browser.newContext(contextOptions({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: ENGINE !== "firefox" }));
+      const phonePage = await phoneCtx.newPage();
+      const phoneErrors = [];
+      phonePage.on("pageerror", (e) => phoneErrors.push(String(e)));
+      phonePage.on("console", (m) => { if (m.type() === "error") phoneErrors.push(m.text()); });
+      await phonePage.addInitScript((raw) => { if (raw) localStorage.setItem("persea-ws-stacks-v1", raw); }, storedStacks);
+      await phonePage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=StackDesk`);
+      await phonePage.locator(".ws-phone__stack-member a").waitFor({ state: "visible", timeout: 6000 });
+      const phoneCheck = await phonePage.evaluate(() => {
+        const items = [...document.querySelectorAll(".ws-phone__stack-member")];
+        const links = [...document.querySelectorAll(".ws-phone__stack-member a")];
+        return {
+          texts: items.map((li) => li.textContent?.trim() ?? ""),
+          minHeight: Math.min(...links.map((a) => a.getBoundingClientRect().height)),
+          xterms: document.querySelectorAll(".xterm").length,
+        };
+      });
+      assert.ok(phoneCheck.texts.some((t) => t.includes("ws04-renamed")), `phone card must list stacked member (${JSON.stringify(phoneCheck)})`);
+      assert.ok(phoneCheck.minHeight >= 44, `phone stacked member link must be >= 44px (${JSON.stringify(phoneCheck)})`);
+      assert.equal(phoneCheck.xterms, 0, "phone workspace card must open zero terminal transports");
+      assert.deepEqual(phoneErrors, [], `phone workspace stacked card errors: ${JSON.stringify(phoneErrors)}`);
+      await phoneCtx.close();
+
+      // 25k. Scratch workspace stacks persist in sessionStorage and migrate to localStorage on Save as workspace!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => location.hash.startsWith("#scratch=")
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+      await page.locator(".ws-cell .persea-unified-tag").first().click();
+      await page.locator('.ws-cell .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws05 as tab here"]').click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell .ws-cell__tab-item").length === 2
+        && document.querySelector('.ws-cell[data-ws-session="ws05"]')?.dataset.wsState === "live");
+      const scratchRaw = await page.evaluate(() => sessionStorage.getItem("persea-ws-stacks-scratch-v1") ?? "");
+      assert.ok(scratchRaw.includes("ws05"), `scratch stack must persist in sessionStorage (${scratchRaw})`);
+      await page.locator(".ws-workspace-save-as").click();
+      const saveAsName = page.locator('.ws-editor input[name="workspace_name"]');
+      await saveAsName.waitFor({ state: "visible" });
+      await saveAsName.fill("SavedFromScratch");
+      await page.locator(".ws-editor__save").click();
+      await waitFixture("Save as workspace created SavedFromScratch", (d) =>
+        d.workspaces.some((w) => w.name === "SavedFromScratch"));
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "SavedFromScratch");
+      const migratedLocal = await page.evaluate(() => localStorage.getItem("persea-ws-stacks-v1") ?? "");
+      assert.ok(migratedLocal.includes("ws05"), `Save as workspace must migrate scratch stack into localStorage (${migratedLocal})`);
+      assert.equal(await page.locator(".ws-cell .ws-cell__tab-item").count(), 2,
+        "Save as workspace must keep stacked tabs visible without dropping them");
+
+      // 25l–25s. Opus review regression suite (H1, H2, H3, M1, M2, M3, M4, M5, M6, M7, M9, L1).
+      await page.goto("about:blank");
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "OpusReg",
+          tree: {
+            kind: "split",
+            direction: "row",
+            weights: [50, 50],
+            children: [{ ...leaf("ws01"), alias_hint: "PROD-DB" }, leaf("ws02")],
+          },
+        },
+      });
+      await control({
+        workspace: {
+          name: "OtherReg",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws05")] },
+        },
+      });
+      const regSnap0 = await snap();
+      const otherRegId = regSnap0.workspaces.find((w) => w.name === "OtherReg").workspace_id;
+      const sk = (name) => JSON.stringify(["local", "private", name]);
+      const slotSel = (name) => `.ws-cell[data-ws-slot='${sk(name)}']`;
+      const tabSel = (slotName, tabName) => `${slotSel(slotName)} .ws-cell__tab-item[data-ws-tab-key='${sk(tabName)}']`;
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=OpusReg`);
+      await page.evaluate(({ otherId, ws01Key }) => {
+        localStorage.removeItem("persea-ws-stacks-v1");
+        sessionStorage.removeItem("persea-ws-stacks-scratch-v1");
+        // Seed OtherReg with ws01 sleeping so M1 checks single-workspace isolation.
+        localStorage.setItem("persea-workspace-sleeping-panes-v1", JSON.stringify({
+          [otherId]: [ws01Key],
+        }));
+      }, { otherId: otherRegId, ws01Key: sk("ws01") });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // Open ws03 as tab 2 in ws01's slot ([ws01("PROD-DB"), ws03]), then activate anchor ws01.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws03 as tab here"]').click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.ws-cell[data-ws-session="ws03"] .ws-cell__tab-item').length === 2
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws03"] .ws-cell__tab', { hasText: "PROD-DB" }).click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__tab-item[data-ws-tab-active="true"]')?.textContent?.includes("PROD-DB")
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live");
+
+      // 25l (H1 + M6 + H3): Split active ANCHOR tab (ws01 / PROD-DB) out right via slot tab menu!
+      // Surviving pane (ws03) must stay live (NOT stuck on "Resolving"), split-out ws01 must stay
+      // live and carry "PROD-DB", while promoted ws03 must NOT inherit "PROD-DB".
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__tabs-menu').click();
+      const splitAnchorRight = page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__tabs-popover:not([hidden]) button[data-ws-action="split-right"]');
+      await splitAnchorRight.waitFor({ state: "visible" });
+      await splitAnchorRight.click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]') !== null
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]') !== null);
+      const afterSplitAnchor = await page.evaluate(() => ({
+        ws01Pill: document.querySelector('.ws-pane-pill[data-ws-session="ws01"]')?.textContent?.trim() ?? "",
+        ws03Pill: document.querySelector('.ws-pane-pill[data-ws-session="ws03"]')?.textContent?.trim() ?? "",
+        otherSleep: JSON.parse(localStorage.getItem("persea-workspace-sleeping-panes-v1") ?? "{}"),
+      }));
+      assert.ok(afterSplitAnchor.ws01Pill.includes("PROD-DB"), `split-out anchor ws01 must carry PROD-DB label (${JSON.stringify(afterSplitAnchor)})`);
+      assert.equal(afterSplitAnchor.ws03Pill.includes("PROD-DB"), false, `promoted sibling ws03 must NOT inherit departing anchor aliasHint (${JSON.stringify(afterSplitAnchor)})`);
+      assert.deepEqual(afterSplitAnchor.otherSleep[otherRegId], [sk("ws01")],
+        `M1: anchor promotion in OpusReg must NOT rewrite OtherReg's sleep list (${JSON.stringify(afterSplitAnchor.otherSleep)})`);
+      const findTreeLeaf = (node, name) => {
+        if (!node) return undefined;
+        if (node.kind === "leaf") return node.session?.name === name ? node : undefined;
+        for (const child of node.children || []) {
+          const hit = findTreeLeaf(child, name);
+          if (hit) return hit;
+        }
+        return undefined;
+      };
+      const splitSavedSnap = await waitFixture("H3: split-out anchor saved with PROD-DB on ws01 and cleared on ws03", (d) => {
+        const w = d.workspaces.find((x) => x.name === "OpusReg");
+        return w && findTreeLeaf(w.tree, "ws01")?.alias_hint === "PROD-DB" && findTreeLeaf(w.tree, "ws03")?.alias_hint === undefined;
+      });
+      assert.ok(splitSavedSnap, "saved workspace tree must preserve PROD-DB on ws01 and clear it on promoted ws03");
+
+      // Undo split-out restores [ws01("PROD-DB"), ws03] in slot 1 cleanly; verify M4 unrelated tab survives Undo!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws05 as tab here"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-session="ws05"] .ws-cell__tab-item').length === 2);
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 2
+        && document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      assert.equal(await page.locator(`${slotSel("ws02")} .ws-cell__tab-item`).count(), 2,
+        "M4: unrelated extra tab ws05 opened on surviving slot ws02 must survive Undo");
+
+      // 25m (H3 + M1 + M5): While viewing ws03 in [ws01("PROD-DB"), ws03], removing inactive anchor ws01
+      // clears alias_hint on promoted ws03, leaves OtherReg sleep untouched, AND Undo reuses ws03's exact
+      // live WebSocket without control_displaced reconnect!
+      await page.locator(`${slotSel("ws01")} .ws-cell__tab`, { hasText: "ws03" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live");
+      const ws03LiveIdBeforeRemove = liveIds(await snap()).get("ws03");
+      assert.ok(ws03LiveIdBeforeRemove, "ws03 must have a live attachment before anchor removal");
+      await page.locator(`${tabSel("ws01", "ws01")} .ws-cell__tab`).focus();
+      await page.locator(`${tabSel("ws01", "ws01")} .ws-cell__tab-close`).click();
+      await page.waitForFunction(({ ws01Slot, ws03Slot }) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws03Slot}']`)?.dataset.wsState === "live"
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`) === null, { ws01Slot: sk("ws01"), ws03Slot: sk("ws03") });
+      const afterRemoveAnchor = await page.evaluate((oid) => ({
+        ws03Pill: document.querySelector('.ws-pane-pill[data-ws-session="ws03"]')?.textContent?.trim() ?? "",
+        otherSleep: JSON.parse(localStorage.getItem("persea-workspace-sleeping-panes-v1") ?? "{}")[oid],
+      }), otherRegId);
+      assert.equal(afterRemoveAnchor.ws03Pill.includes("PROD-DB"), false, `H3: anchor removal must not leak PROD-DB onto promoted ws03 (${JSON.stringify(afterRemoveAnchor)})`);
+      assert.deepEqual(afterRemoveAnchor.otherSleep, [sk("ws01")], `M1: anchor removal must not rewrite OtherReg sleep list`);
+      await waitFixture("H3: anchor removal saved with cleared alias_hint on ws03", (d) => {
+        const w = d.workspaces.find((x) => x.name === "OpusReg");
+        return w && !findTreeLeaf(w.tree, "ws01") && findTreeLeaf(w.tree, "ws03")?.alias_hint === undefined;
+      });
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'][data-ws-session="ws03"]`)?.dataset.wsState === "live"
+        && document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      assert.equal(liveIds(await snap()).get("ws03"), ws03LiveIdBeforeRemove,
+        "M5: Undo after anchor removal must reuse ws03's exact live WebSocket without control_displaced reconnect");
+
+      // 25n (M2): Sleep a stacked slot with both ws01 & ws03 visited -> BOTH sockets retire ->
+      // Wake reattaches cleanly with zero "Take control" displaced conflict!
+      await page.locator(`${slotSel("ws01")} .ws-cell__tab`, { hasText: "PROD-DB" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live");
+      await page.locator(`${slotSel("ws01")} .ws-cell__tab`, { hasText: "ws03" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__sleep-btn').click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "sleeping", sk("ws01"));
+      await waitFixture("M2: sleeping stacked slot retires both ws01 and ws03 live attachments", (d) =>
+        d.attachments.filter((a) => a.live && (a.session === "ws01" || a.session === "ws03")).length === 0, 5000);
+      await page.locator(`${slotSel("ws01")} [data-ws-affordance="wake"]`).click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "live", sk("ws01"), { timeout: 8000 });
+      assert.equal(await page.locator(`${slotSel("ws01")}[data-ws-state="displaced"]`).count(), 0,
+        "M2: waking a stacked slot must never trigger a displaced Take control conflict");
+
+      // 25o (M3 + M4): Switch session on non-anchor tab ws03 -> ws04 + Save switch replaces ONLY
+      // ws03 inside [ws01, ws04] (anchor ws01 intact, zero server PUTs); then anchor Save switch
+      // on slot 2 (ws02 -> ws06) + Undo restores ws02 cleanly!
+      const writesBeforeNonAnchorSaveSwitch = (await snap()).counters.workspaceWrites;
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws04"]').click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched === "true", sk("ws01"));
+      await page.locator(".ws-workspace-save-switch").click();
+      await page.waitForFunction(({ ws01Slot, expectedKeys }) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched !== "true"
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'][data-ws-session="ws04"]`) !== null
+        && [...document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`)].map((el) => el.dataset.wsTabKey).join("|") === expectedKeys,
+        { ws01Slot: sk("ws01"), expectedKeys: `${sk("ws01")}|${sk("ws04")}` });
+      await page.waitForTimeout(250);
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeNonAnchorSaveSwitch,
+        "M3: Save switch on non-anchor stacked tab must update local stack without touching server workspace");
+
+      // Anchor Save switch on slot 2 (ws02 -> ws06) -> Undo restores ws02 cleanly (M4).
+      await page.locator(`${slotSel("ws02")} .ws-cell__tab`, { hasText: "ws02" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws06"]').click();
+      await page.waitForFunction((ws02Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws02Slot}']`)?.dataset.wsSwitched === "true", sk("ws02"));
+      await page.locator(".ws-workspace-save-switch").click();
+      await page.waitForFunction((ws06Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws06Slot}']`)?.dataset.wsState === "live", sk("ws06"));
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction((ws02Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws02Slot}'][data-ws-session="ws02"]`)?.dataset.wsState === "live", sk("ws02"));
+
+      // 25q (M9): Delete on focused inactive tab keeps focus on neighbouring tab, never document.body!
+      // Add ws03 as a 3rd tab so slot 1 has [ws01, ws04, ws03] (ws03 active), focus inactive ws04, press Delete.
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws03 as tab here"]').click();
+      await page.waitForFunction((ws01Slot) => document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 3, sk("ws01"));
+      const ws04TabBtn = page.locator(`${tabSel("ws01", "ws04")} .ws-cell__tab`);
+      await ws04TabBtn.focus();
+      await page.keyboard.press("Delete");
+      await page.waitForFunction((ws01Slot) => document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      const focusAfterDeleteTab = await page.evaluate(() => ({
+        tag: document.activeElement?.tagName ?? "",
+        cls: document.activeElement?.className ?? "",
+        isBody: document.activeElement === document.body,
+      }));
+      assert.equal(focusAfterDeleteTab.isBody, false, `M9: Delete on focused inactive tab must not drop focus to body (${JSON.stringify(focusAfterDeleteTab)})`);
+      assert.ok(focusAfterDeleteTab.cls.includes("ws-cell__tab"), `M9: focus must transfer to neighbouring tab (${JSON.stringify(focusAfterDeleteTab)})`);
+
+      // Delete the remaining extra tab (ws03) so tab bar hides (< 2 tabs) -> focus must move into pane, never body!
+      const ws03TabBtn = page.locator(`${tabSel("ws01", "ws03")} .ws-cell__tab`);
+      await ws03TabBtn.focus();
+      await page.keyboard.press("Delete");
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tabs-bar`)?.hidden === true, sk("ws01"));
+      const focusAfterStripHidden = await page.evaluate((ws01Slot) => ({
+        tag: document.activeElement?.tagName ?? "",
+        cls: document.activeElement?.className ?? "",
+        inCell: Boolean(document.activeElement?.closest(`.ws-cell[data-ws-slot='${ws01Slot}']`)),
+        isBody: document.activeElement === document.body,
+      }), sk("ws01"));
+      assert.equal(focusAfterStripHidden.isBody, false, `M9: hiding tab strip on Delete must not drop focus to body (${JSON.stringify(focusAfterStripHidden)})`);
+      assert.equal(focusAfterStripHidden.inCell, true, `M9: focus must land inside the surviving pane (${JSON.stringify(focusAfterStripHidden)})`);
+
+      // 25p (M7): Lower-row pane in a 2×2 grid at 1280×720 opens slot tab menu cleanly without
+      // clipping the last item (`Remove … from pane`) and with zero inline [style] attributes!
+      await page.goto("about:blank");
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06", "ws07"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "Grid2x2",
+          tree: {
+            kind: "split",
+            direction: "column",
+            weights: [50, 50],
+            children: [
+              { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+              { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+            ],
+          },
+        },
+      });
+      await control({
+        workspace: {
+          name: "LeaveScratch",
+          tree: leaf("ws01"),
+        },
+      });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Grid2x2`);
+      await page.evaluate(() => localStorage.removeItem("persea-ws-stacks-v1"));
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4);
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws05 as tab here"]').click();
+      await page.waitForFunction((ws03Slot) => document.querySelectorAll(`.ws-cell[data-ws-slot='${ws03Slot}'] .ws-cell__tab-item`).length === 2, sk("ws03"));
+      await page.locator(`${slotSel("ws03")} .ws-cell__tabs-menu`).click();
+      const lowerPopover = page.locator(`${slotSel("ws03")} .ws-cell__tabs-popover:not([hidden])`);
+      await lowerPopover.waitFor({ state: "visible" });
+      const removeAction = lowerPopover.locator('button[data-ws-action="remove-tab"]');
+      await removeAction.scrollIntoViewIfNeeded();
+      const lowerCheck = await page.evaluate((ws03Slot) => {
+        const pop = document.querySelector(`.ws-cell[data-ws-slot='${ws03Slot}'] .ws-cell__tabs-popover`);
+        const btn = pop?.querySelector('button[data-ws-action="remove-tab"]');
+        const pr = pop?.getBoundingClientRect();
+        const br = btn?.getBoundingClientRect();
+        return {
+          inCellDirectly: pop?.parentElement?.classList.contains("ws-cell") === true,
+          popHeight: pr?.height ?? 0,
+          popBottom: pr?.bottom ?? 0,
+          btnBottom: br?.bottom ?? 0,
+          viewportHeight: window.innerHeight,
+          inlineStyles: [...document.querySelectorAll(".ws-root [style]")].filter((el) => !el.closest(".persea-unified-terminal")).length,
+        };
+      }, sk("ws03"));
+      assert.equal(lowerCheck.inCellDirectly, true, `M7: tabs popover must mount directly inside .ws-cell (${JSON.stringify(lowerCheck)})`);
+      assert.ok(lowerCheck.popHeight > 80 && lowerCheck.btnBottom <= lowerCheck.viewportHeight + 1,
+        `M7: lower 2x2 pane tab menu Remove item must be reachable within viewport (${JSON.stringify(lowerCheck)})`);
+      assert.equal(lowerCheck.inlineStyles, 0, "M7: popover must use pure CSS with zero inline [style] attributes");
+      await page.keyboard.press("Escape");
+
+      // 25r (H2): Rapid tab switching between two unvisited adoptable tabs under delayed PREPARE
+      // must cancel superseded mount tokens so final terminal & typing hit ONLY the active tab!
+      await page.locator(`${slotSel("ws03")} .persea-unified-tag`).click();
+      await page.locator(`${slotSel("ws03")} .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws06 as tab here"]`).click();
+      await page.waitForFunction((ws03Slot) => document.querySelectorAll(`.ws-cell[data-ws-slot='${ws03Slot}'] .ws-cell__tab-item`).length === 3, sk("ws03"));
+      // Reload so ws03 and ws05 are BOTH unvisited/cold while ws06 is active.
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction((ws03Slot) =>
+        document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws03Slot}']`)?.dataset.wsSession === "ws06", sk("ws03"));
+      await control({ session: "ws03", holdPrepareMs: 450 });
+      await control({ session: "ws05", holdPrepareMs: 120 });
+      const ws03InputsBeforeRace = (await snap()).attachments.filter((a) => a.session === "ws03").flatMap((a) => a.inputs).join("");
+      // Click ws03 (slow 450ms PREPARE) then immediately flip to ws05 (faster 120ms PREPARE).
+      await page.locator(`${slotSel("ws03")} .ws-cell__tab`, { hasText: "ws03" }).click();
+      await page.waitForTimeout(60);
+      await page.locator(`${slotSel("ws03")} .ws-cell__tab`, { hasText: "ws05" }).click();
+      await page.waitForFunction((ws03Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws03Slot}']`)?.dataset.wsSession === "ws05"
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws03Slot}']`)?.dataset.wsState === "live", sk("ws03"), { timeout: 6000 });
+      // Wait past ws03's delayed 450ms PREPARE so a stale attach would have raced in if unguarded!
+      await page.waitForTimeout(600);
+      assert.equal(await page.locator(slotSel("ws03")).getAttribute("data-ws-session"), "ws05",
+        "H2: superseded ws03 mount must not overwrite active tab ws05");
+      await page.locator(`${slotSel("ws03")} .xterm-helper-textarea`).focus();
+      await page.keyboard.type("only-ws05");
+      await page.waitForTimeout(150);
+      const afterRaceSnap = await snap();
+      const ws03InputsAfterRace = afterRaceSnap.attachments.filter((a) => a.session === "ws03").flatMap((a) => a.inputs).join("");
+      const ws05InputsAfterRace = afterRaceSnap.attachments.filter((a) => a.session === "ws05").flatMap((a) => a.inputs).join("");
+      assert.equal(ws03InputsAfterRace, ws03InputsBeforeRace, `H2: superseded tab ws03 must receive ZERO keystrokes (${JSON.stringify(ws03InputsAfterRace)})`);
+      assert.ok(ws05InputsAfterRace.includes("only-ws05"), `H2: active tab ws05 must receive typed keystrokes (${JSON.stringify(ws05InputsAfterRace)})`);
+      await control({ session: "ws03", holdPrepareMs: 0 });
+      await control({ session: "ws05", holdPrepareMs: 0 });
+
+      // 25s (L1): Leaving a scratch workspace evicts its parked scratch tabs cleanly!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => location.hash.startsWith("#scratch=")
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+      // Open ws07 (never opened in Grid2x2) as a tab in scratch, then flip back to anchor so ws07 is warm-parked under scratch:<id>.
+      const scratchAnchorName = await page.locator(".ws-cell").first().getAttribute("data-ws-session");
+      await page.locator(".ws-cell .persea-unified-tag").first().click();
+      await page.locator('.ws-cell .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws07 as tab here"]').click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll(".ws-cell .ws-cell__tab-item").length === 2
+        && document.querySelector('.ws-cell[data-ws-session="ws07"]')?.dataset.wsState === "live");
+      await page.locator(".ws-cell .ws-cell__tab", { hasText: scratchAnchorName }).click();
+      await page.waitForFunction((anchor) =>
+        document.querySelector(`.ws-cell[data-ws-session="${anchor}"]`)?.dataset.wsState === "live", scratchAnchorName);
+      assert.equal((await snap()).attachments.filter((a) => a.live && a.session === "ws07").length, 1,
+        "ws07 must be warm-parked while still inside scratch workspace");
+      // Switch away to saved workspace LeaveScratch -> must evict parked scratch tab ws07!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="LeaveScratch"]').waitFor({ state: "visible", timeout: 6000 });
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="LeaveScratch"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector(".ws-workspace-title")?.textContent === "LeaveScratch"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live");
+      await waitFixture("L1: leaving scratch workspace evicts scratch-only parked tabs", (d) =>
+        d.attachments.filter((a) => a.live && a.session === "ws07").length === 0, 5000);
+
+      // 25t. Astra review regression suite (H1, H3, H4, H7, M1, M2, M3, M4, M7, M8, L1, L2).
+      await page.goto("about:blank");
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06", "ws07"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "AstraReg",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        session: "ws01",
+        previewRows: ["WS01_SLEEP_ROW"],
+        previewAnsiRows: ["WS01_SLEEP_ROW"],
+      });
+      await control({
+        session: "ws03",
+        previewRows: ["WS03_SLEEP_ROW"],
+        previewAnsiRows: ["WS03_SLEEP_ROW"],
+      });
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AstraReg`);
+      await page.evaluate(() => {
+        localStorage.removeItem("persea-ws-stacks-v1");
+        localStorage.removeItem("persea-workspace-sleeping-panes-v1");
+        sessionStorage.removeItem("persea-ws-stacks-scratch-v1");
+      });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // Build [ws01, ws03, ws05] in slot 1 (ws05 active).
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws03 as tab here"]').click();
+      await page.waitForFunction((ws01Slot) => document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws05 as tab here"]').click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 3
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'][data-ws-session="ws05"]`)?.dataset.wsState === "live", sk("ws01"));
+
+      // H7: Deleting the ACTIVE tab (ws05) via Delete key from a 3-tab stack keeps focus inside
+      // the still-visible tablist so a following ArrowLeft moves tab focus and sends ZERO input to tmux!
+      const inputsBeforeDel = (await snap()).attachments.flatMap((a) => a.inputs).join("");
+      await page.locator(`${tabSel("ws01", "ws05")} .ws-cell__tab`).focus();
+      await page.keyboard.press("Delete");
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'][data-ws-session="ws03"]`)?.dataset.wsState === "live", sk("ws01"));
+      await page.keyboard.press("ArrowLeft");
+      await page.waitForTimeout(120);
+      const inputsAfterArrow = (await snap()).attachments.flatMap((a) => a.inputs).join("");
+      const focusAfterArrow = await page.evaluate((ws01Slot) => ({
+        inTabsBar: Boolean(document.activeElement?.closest(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tabs-bar`)),
+        cls: document.activeElement?.className ?? "",
+      }), sk("ws01"));
+      assert.equal(inputsAfterArrow, inputsBeforeDel, `H7: ArrowLeft after Delete on active tab must send ZERO input to tmux (${JSON.stringify(inputsAfterArrow.slice(inputsBeforeDel.length))})`);
+      assert.equal(focusAfterArrow.inTabsBar, true, `H7: focus must stay in visible tablist after Delete on active tab (${JSON.stringify(focusAfterArrow)})`);
+
+      // H3 + H4 + M3 (Edit): Switch non-anchor ws03 -> ws04 without saving, open Edit ->
+      // (a) ws04 checkbox is disabled (H4: cannot attach duplicate controller to switched session),
+      // (b) Use current replaces ONLY ws03 -> ws04 keeping [ws01, ws04] intact (H3),
+      // (c) Removing ws01 slot & clicking Revert restores [ws01, ws04] (M3)!
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws04"]').click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched === "true", sk("ws01"));
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor:not([hidden])").waitFor({ state: "visible" });
+      assert.equal(await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input[type="checkbox"]').isDisabled(), true,
+        "H4: switched live session ws04 checkbox must be disabled in Edit");
+      await page.locator(".ws-editor__use-current").click();
+      await page.waitForFunction(({ ws01Slot, expected }) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched !== "true"
+        && [...document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`)].map((el) => el.dataset.wsTabKey).join("|") === expected,
+        { ws01Slot: sk("ws01"), expected: `${sk("ws01")}|${sk("ws04")}` });
+      await page.locator(".ws-workspace-edit").click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor:not([hidden])"));
+
+      // Re-open Edit (capturing [ws01, ws04] as entryStacks), remove ws01 slot, click Revert -> [ws01, ws04] restored!
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor:not([hidden])").waitFor({ state: "visible" });
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws01"] input[type="checkbox"]').uncheck();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 1);
+      await page.locator(".ws-editor__revert").click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelectorAll(".ws-cell").length === 2
+        && document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      await page.locator(".ws-workspace-edit").click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor:not([hidden])"));
+
+      // L2: Dashboard overlay offers "Focus pane" for hidden stacked tab ws01 and activates it!
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      const ws01HiddenFocusBtn = page.locator('.ws-dashboard-overlay .session-card[data-in-active-workspace="true"]')
+        .filter({ has: page.locator(".session-name", { hasText: /^ws01$/ }) })
+        .locator('button[data-overlay-action="focus"]')
+        .first();
+      await ws01HiddenFocusBtn.waitFor({ state: "visible", timeout: 5000 });
+      await ws01HiddenFocusBtn.click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false"
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSession === "ws01"
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "live", sk("ws01"));
+
+      // M4: Split a new pane (ws06), replace non-anchor ws04 -> ws05 via Save switch,
+      // then Undo the split -> ws04 must NOT be resurrected (slot 1 stays [ws01, ws05])!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws06"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 3);
+      await page.locator(`${slotSel("ws01")} .ws-cell__tab`, { hasText: "ws04" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws04"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws05"]').click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched === "true", sk("ws01"));
+      await page.locator(".ws-workspace-save-switch").click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsSwitched !== "true", sk("ws01"));
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction(({ ws01Slot, expected }) =>
+        document.querySelectorAll(".ws-cell").length === 2
+        && [...document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`)].map((el) => el.dataset.wsTabKey).join("|") === expected,
+        { ws01Slot: sk("ws01"), expected: `${sk("ws01")}|${sk("ws05")}` });
+
+      // H1 + M2: Sleep [ws01, ws05] (activating ws05 first), remove anchor ws01 while sleeping,
+      // mark ws05 with foreignHolder, click Undo -> H1 verifies restored slot ws01 STAYS sleeping
+      // with ZERO foreign takeover/displacement!
+      await page.locator(`${slotSel("ws01")} .ws-cell__tab`, { hasText: "ws05" }).click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws05"]')?.dataset.wsState === "live");
+      await page.locator('.ws-cell[data-ws-session="ws05"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws05"] .persea-unified-identity__sleep-btn').click();
+      await page.waitForFunction((ws01Slot) => document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "sleeping", sk("ws01"));
+      await waitFixture("H1 setup: ws01 and ws05 detached while sleeping", (d) =>
+        d.attachments.filter((a) => a.live && (a.session === "ws01" || a.session === "ws05")).length === 0, 5000);
+      // Remove anchor ws01 while sleeping -> promotes ws05 while keeping slot sleeping!
+      await page.locator(`${tabSel("ws01", "ws01")} .ws-cell__tab`).focus();
+      await page.locator(`${tabSel("ws01", "ws01")} .ws-cell__tab-close`).click();
+      await page.waitForFunction((ws05Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws05Slot}']`)?.dataset.wsState === "sleeping", sk("ws05"));
+      await control({ session: "ws05", foreignHolder: true });
+      const displacedBeforeUndo = (await snap()).sessions.find((s) => s.name === "ws05").displacedForeign;
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "sleeping"
+        && document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 2, sk("ws01"));
+      await page.waitForTimeout(250);
+      const afterSleepingUndo = await snap();
+      assert.equal(afterSleepingUndo.sessions.find((s) => s.name === "ws05").displacedForeign, displacedBeforeUndo,
+        "H1: Undo after removing anchor of a sleeping stack must NOT take over or displace a foreign holder");
+      assert.equal(afterSleepingUndo.attachments.filter((a) => a.live && (a.session === "ws01" || a.session === "ws05")).length, 0,
+        "H1: restored sleeping stacked slot must keep zero live attachments");
+      await control({ session: "ws05", foreignHolder: false });
+
+      // M1: Moving a live tab (ws07) into sleeping slot ws01 MUST retire ws07's live socket
+      // immediately so clicking Wake on slot 1 attaches cleanly with zero lease_held conflict!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__details:not([hidden]) button[aria-label="Open ws07 as tab here"]').click();
+      await page.waitForFunction((ws02Slot) =>
+        document.querySelectorAll(`.ws-cell[data-ws-slot='${ws02Slot}'] .ws-cell__tab-item`).length === 2
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws02Slot}'][data-ws-session="ws07"]`)?.dataset.wsState === "live", sk("ws02"));
+      await page.locator(`${slotSel("ws02")} .ws-cell__tabs-menu`).click();
+      const moveWs07ToWs01 = page.locator(`${slotSel("ws02")} .ws-cell__tabs-popover:not([hidden]) button[data-ws-action='move-to:${sk("ws01")}']`);
+      await moveWs07ToWs01.waitFor({ state: "visible" });
+      await moveWs07ToWs01.click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelectorAll(`.ws-cell[data-ws-slot='${ws01Slot}'] .ws-cell__tab-item`).length === 3
+        && document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}']`)?.dataset.wsState === "sleeping", sk("ws01"));
+      await waitFixture("M1: moving live tab ws07 into sleeping slot retires ws07 socket immediately", (d) =>
+        d.attachments.filter((a) => a.live && a.session === "ws07").length === 0, 5000);
+      await page.locator(`${slotSel("ws01")} [data-ws-affordance="wake"]`).click();
+      await page.waitForFunction((ws01Slot) =>
+        document.querySelector(`.ws-cell[data-ws-slot='${ws01Slot}'][data-ws-session="ws07"]`)?.dataset.wsState === "live", sk("ws01"), { timeout: 8000 });
+      assert.equal(await page.locator(`${slotSel("ws01")}[data-ws-state="displaced"]`).count(), 0,
+        "M1: waking moved tab in sleeping slot must never trigger displaced lease_held conflict");
+
+      // L1 + M7: New scratch from a stacked pane clears stale tab chrome immediately,
+      // and opening + dismissing the workspace switcher does NOT evict a Warm scratch tab!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => location.hash.startsWith("#scratch=") && document.querySelectorAll(".ws-cell").length === 1);
+      assert.equal(await page.locator(".ws-cell__tabs-bar:not([hidden])").count(), 0,
+        "L1: starting scratch from a stacked pane must immediately hide stale tab chrome");
+      const scAnchor = await page.locator(".ws-cell").first().getAttribute("data-ws-session");
+      const scExtra = scAnchor === "ws07" ? "ws06" : "ws07";
+      await page.locator(".ws-cell .persea-unified-tag").first().click();
+      await page.locator(`.ws-cell .persea-unified-identity__details:not([hidden]) button[aria-label="Open ${scExtra} as tab here"]`).click();
+      await page.waitForFunction((extra) =>
+        document.querySelectorAll(".ws-cell .ws-cell__tab-item").length === 2
+        && document.querySelector(`.ws-cell[data-ws-session="${extra}"]`)?.dataset.wsState === "live", scExtra);
+      const scExtraLiveId = liveIds(await snap()).get(scExtra);
+      await page.locator(".ws-cell .ws-cell__tab", { hasText: scAnchor }).click();
+      await page.waitForFunction((anchor) => document.querySelector(`.ws-cell[data-ws-session="${anchor}"]`)?.dataset.wsState === "live", scAnchor);
+      // Open & dismiss workspace switcher (triggers refreshWorkspaceList -> evictDeletedWorkspaces).
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      await page.waitForTimeout(250);
+      await page.keyboard.press("Escape");
+      // Flip back to scExtra -> must reuse exact Warm WebSocket (NOT evicted by switcher refresh)!
+      await page.locator(".ws-cell .ws-cell__tab", { hasText: scExtra }).click();
+      await page.waitForFunction((extra) => document.querySelector(`.ws-cell[data-ws-session="${extra}"]`)?.dataset.wsState === "live", scExtra);
+      assert.equal(liveIds(await snap()).get(scExtra), scExtraLiveId,
+        "M7: opening and dismissing workspace switcher must NOT evict Warm scratch tabs");
+
+      assert.deepEqual(errors, [], `Stage 2B workspace slot tabs errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
     }
 

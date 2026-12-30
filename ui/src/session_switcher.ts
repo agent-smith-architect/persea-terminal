@@ -16,6 +16,7 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import {
   arrowRightIcon,
   chevronDownIcon,
+  openAsTabIcon,
   previewEyeIcon,
   refreshIcon,
   sortIcon,
@@ -294,6 +295,8 @@ export type SessionSwitcherViewOptions = Readonly<{
   // so depth-limited trees never enable an impossible split axis.
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  canOpenSessionAsTab?: (session: DashboardSession) => boolean;
+  openSessionAsTab?: (session: DashboardSession) => void;
   // Optional saved-workspace loader for the single-terminal Sessions |
   // Workspaces view toggle. Loaded lazily when the operator switches to
   // Workspaces so normal session switching incurs zero extra network traffic.
@@ -436,6 +439,8 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   focusSibling?: (session: DashboardSession) => void;
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  canOpenSessionAsTab?: (session: DashboardSession) => boolean;
+  openSessionAsTab?: (session: DashboardSession) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => AgentRefInsertResult;
   getDestinationRealm?: () => string | undefined;
@@ -549,6 +554,8 @@ export class SessionSwitcherView {
       ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
       ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
       ...(options.splitSession ? { splitSession: options.splitSession } : {}),
+      ...(options.canOpenSessionAsTab ? { canOpenSessionAsTab: options.canOpenSessionAsTab } : {}),
+      ...(options.openSessionAsTab ? { openSessionAsTab: options.openSessionAsTab } : {}),
       ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
       ...(options.insertReference ? { insertReference: options.insertReference } : {}),
       ...(options.getDestinationRealm ? { getDestinationRealm: options.getDestinationRealm } : {}),
@@ -2537,6 +2544,13 @@ export class SessionSwitcherView {
         previewFooter.append(previewInfo, previewRefresh);
         previewPanel.append(previewScreen, previewFooter);
 
+        const openAsTabButton = document.createElement("button");
+        openAsTabButton.type = "button";
+        openAsTabButton.className = "persea-session-switcher__split-btn persea-session-switcher__tab-btn";
+        openAsTabButton.dataset.openAsTab = "true";
+        openAsTabButton.append(openAsTabIcon());
+        openAsTabButton.hidden = true;
+
         const splitRowButton = document.createElement("button");
         splitRowButton.type = "button";
         splitRowButton.className = "persea-session-switcher__split-btn";
@@ -2553,7 +2567,7 @@ export class SessionSwitcherView {
 
         const rowActions = document.createElement("span");
         rowActions.className = "persea-session-switcher__row-actions";
-        rowActions.append(splitRowButton, splitColumnButton, previewButton);
+        rowActions.append(openAsTabButton, splitRowButton, splitColumnButton, previewButton);
 
         itemBar.append(button, rowActions);
         item.append(itemBar, previewPanel);
@@ -2567,6 +2581,9 @@ export class SessionSwitcherView {
           }
           this.options.select(current.session);
         }, () => undefined, () => current.selectable && !current.current && button.isConnected, this.options.interactionGeneration);
+        const disposeOpenAsTab = bindTapActivation(openAsTabButton, () => {
+          if (!openAsTabButton.hidden) this.hostCallbacks.openSessionAsTab?.(current.session);
+        }, () => undefined, () => !openAsTabButton.hidden && openAsTabButton.isConnected, this.options.interactionGeneration);
         const disposeSplitRow = bindTapActivation(splitRowButton, () => {
           if (!splitRowButton.hidden) this.hostCallbacks.splitSession?.(current.session, "row");
         }, () => undefined, () => !splitRowButton.hidden && splitRowButton.isConnected, this.options.interactionGeneration);
@@ -2653,6 +2670,14 @@ export class SessionSwitcherView {
             badges.hidden = activity.hidden && currentChip.hidden && siblingChip.hidden;
             meta.hidden = next.selectable;
             meta.textContent = next.selectable ? "" : next.reason;
+            const tabEligible = this.hostCallbacks.openSessionAsTab !== undefined
+              && next.selectable
+              && !next.current
+              && !siblingLive;
+            const canOpenAsTab = tabEligible && (this.hostCallbacks.canOpenSessionAsTab ? this.hostCallbacks.canOpenSessionAsTab(next.session) : true);
+            openAsTabButton.hidden = !canOpenAsTab;
+            openAsTabButton.title = `Open ${next.session.name} as tab here`;
+            openAsTabButton.setAttribute("aria-label", `Open ${next.session.name} as tab here`);
             const splitEligible = this.hostCallbacks.splitSession !== undefined
               && next.selectable
               && !next.current
@@ -2669,10 +2694,11 @@ export class SessionSwitcherView {
             previewScreen.setAttribute("aria-label", `Output preview of ${next.session.name}`);
             previewRefresh.setAttribute("aria-label", `Refresh preview of ${next.session.name}`);
             previewRefresh.title = `Refresh preview of ${next.session.name}`;
-            rowActions.hidden = splitRowButton.hidden && splitColumnButton.hidden && previewButton.hidden;
+            rowActions.hidden = openAsTabButton.hidden && splitRowButton.hidden && splitColumnButton.hidden && previewButton.hidden;
           },
           dispose: () => {
             disposeSwitch();
+            disposeOpenAsTab();
             disposeSplitRow();
             disposeSplitCol();
             disposePreview();

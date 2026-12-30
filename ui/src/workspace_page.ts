@@ -44,6 +44,7 @@ import {
 } from "./terminal_preview";
 import {
   migrateSleepingPanePreferences,
+  migrateSingleWorkspaceDeviceStateForLeafPromotion,
   migrateWorkspaceDeviceStateForSessionRename,
   pruneSleepingLeaves,
   pruneSleepingSavedWorkspaces,
@@ -63,8 +64,42 @@ import {
 } from "./workspace_model";
 import {
   WorkspaceLayoutView, paneStateFromClose, paneStateFromProjection, paneStateCopy, renderWorkspacePhoneState, renderWorkspaceUnavailable, workspacePosture, workspaceRefusalNotice,
-  type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type SlotKey, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
+  type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type PhoneStackedMember, type SlotKey, type WorkspaceCell, type WorkspaceCellTabItem, type WorkspaceCellTabMenuAction, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
+import {
+  WORKSPACE_STACK_MEMBER_CAP,
+  activateTabInSlot,
+  addTabToSlot,
+  canAddTabToSlot,
+  combineSlotIntoTarget,
+  mergeSurvivingExtraTabs,
+  migrateWorkspaceStacks,
+  migrateWorkspaceStacksForSessionRename,
+  moveTabBetweenSlots,
+  pruneWorkspaceStacksSavedWorkspaces,
+  readStoredWorkspaceStacks,
+  reconcileWorkspaceStacks,
+  removeMemberFromStoredStacks,
+  removeTabFromSlot,
+  renameSessionInStacksState,
+  renameSessionInStoredStacks,
+  reorderTabInSlot,
+  replaceAnchorInStacksState,
+  replaceMemberInSlot,
+  replaceMemberInStoredStacks,
+  serializeWorkspaceStacks,
+  slotActiveSelector,
+  slotMembers,
+  slotOfSelector,
+  splitTabOutOfSlot,
+  storedWorkspaceTotalMembers,
+  totalWorkspaceMemberCount,
+  workspaceHasSelector,
+  writeStoredWorkspaceStacks,
+  type StoredWorkspaceStacksMap,
+  type WorkspaceStacksScope,
+  type WorkspaceStacksState,
+} from "./workspace_stacks";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuPreviewTarget } from "./agents_menu";
@@ -706,7 +741,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
       const list = await listing;
       if (disposed || gen !== hostGeneration) return;
       if (posture === "phone") {
-        renderPhone(root, "Scratch workspace", arrangement, snapshot, win);
+        renderPhone(root, "Scratch workspace", arrangement, snapshot, win, Object.freeze({ kind: "scratch", id: verdict.scratchId }));
         return;
       }
       bootPrefSub?.dispose();
@@ -835,7 +870,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
       ? applyStoredWeights(activeQueue.desiredSnapshot.tree, readDeviceWeights(safeLocalStorage(win), effectiveRecord.workspaceId))
       : record.tree;
     if (posture === "phone") {
-      renderPhone(root, effectiveRecord.name, arrangement, snapshot, win);
+      renderPhone(root, effectiveRecord.name, arrangement, snapshot, win, Object.freeze({ kind: "saved", id: effectiveRecord.workspaceId }));
       return;
     }
     bootPrefSub?.dispose();
@@ -944,21 +979,51 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
 }
 
 // The honest phone-class state: the workspace name, the
-// notice, one single-terminal link per resolved leaf with its resolution
-// state beside it. Zero transports, zero xterms.
-function renderPhone(root: HTMLElement, name: string, arrangement: WorkspaceNode | undefined, snapshot: InventorySnapshot, win: Window): void {
-  const entries: PhoneLeafEntry[] = arrangement === undefined ? [] : leafEntries(arrangement).map((entry) => {
-    const resolution = resolveLeaf(snapshot, entry.leaf.session);
+// notice, one single-terminal link per resolved leaf (plus any device-local
+// stacked tabs under that slot) with its resolution state beside it.
+// Zero transports, zero xterms.
+function renderPhone(
+  root: HTMLElement,
+  name: string,
+  arrangement: WorkspaceNode | undefined,
+  snapshot: InventorySnapshot,
+  win: Window,
+  stacksScope?: WorkspaceStacksScope,
+): void {
+  const stacks = arrangement !== undefined
+    ? reconcileWorkspaceStacks(arrangement, readStoredWorkspaceStacks(stacksScope, win))
+    : undefined;
+  const resolveMember = (sel: SessionSelector, onMissing: WorkspaceLeaf["onMissing"]): Readonly<{ state: PaneState; href?: string }> => {
+    const resolution = resolveLeaf(snapshot, sel);
     const linkable = resolution.kind === "resolved" && resolution.session.unified !== undefined
       && (resolution.session.unified.state === "open" || resolution.session.unified.state === "adoptable");
-    // A session that could be attached is "not opened on this device" here —
-    // never "connecting": this posture opens no transport. Missing,
-    // ambiguous, and blocked projections stay what they are: inventory facts.
-    const state: PaneState = linkable ? Object.freeze({ kind: "not_opened" }) : resolutionPaneState(resolution, entry.leaf);
+    const state: PaneState = linkable
+      ? Object.freeze({ kind: "not_opened" })
+      : resolutionPaneState(resolution, Object.freeze({ kind: "leaf", session: sel, onMissing }));
     return Object.freeze({
-      leaf: entry.leaf,
       state,
       ...(linkable ? { href: unifiedTerminalURL(win.location.href, resolution.session.handles.control, resolution.session) } : {}),
+    });
+  };
+  const entries: PhoneLeafEntry[] = arrangement === undefined ? [] : leafEntries(arrangement).map((entry) => {
+    const primary = resolveMember(entry.leaf.session, entry.leaf.onMissing);
+    const extras: PhoneStackedMember[] = [];
+    if (stacks) {
+      for (const member of slotMembers(stacks, entry.key)) {
+        if (sameSession(member, entry.leaf.session)) continue;
+        const resolved = resolveMember(member, entry.leaf.onMissing);
+        extras.push(Object.freeze({
+          session: member,
+          state: resolved.state,
+          ...(resolved.href !== undefined ? { href: resolved.href } : {}),
+        }));
+      }
+    }
+    return Object.freeze({
+      leaf: entry.leaf,
+      state: primary.state,
+      ...(primary.href !== undefined ? { href: primary.href } : {}),
+      ...(extras.length > 0 ? { stackedMembers: Object.freeze(extras) } : {}),
     });
   });
   renderWorkspacePhoneState(root, name, entries);
@@ -987,15 +1052,17 @@ type PaneRuntime = {
   sleepTarget?: SessionPreviewTarget;
   wakeExpectedIncarnation?: string;
   wakeToken?: number;
+  mountToken?: number;
 };
 
-type PooledPaneOrigin = "undo" | "workspace";
+type PooledPaneOrigin = "undo" | "workspace" | "tab";
 
 type PooledPaneEntry = {
   readonly poolKey: string;
   readonly origin: PooledPaneOrigin;
-  readonly workspaceId?: string;
+  workspaceId?: string;
   readonly pane: PaneRuntime;
+  readonly detachedHost?: HTMLDivElement;
   lastUsedAt: number;
   warm: boolean;
   warmTimer?: number;
@@ -1004,6 +1071,8 @@ type PooledPaneEntry = {
 type LayoutUndoEntry = Readonly<{
   liveTree: WorkspaceNode;
   durableTree: WorkspaceNode;
+  stacks?: StoredWorkspaceStacksMap;
+  promotion?: Readonly<{ oldSlotKey: string; newSlotKey: string }>;
 }>;
 
 type SavedWorkspaceViewState = {
@@ -1077,6 +1146,8 @@ export class WorkspacePage {
   private readonly inventory: WorkspaceInventory;
   private view?: WorkspaceLayoutView;
   private readonly panes = new Map<string, PaneRuntime>();
+  /** Device-local stacked tabs per anchor SlotKey (never persisted to server workspaces.json). */
+  private stacks: WorkspaceStacksState = new Map();
   // Unified session-identity pool for hidden detached panes:
   // - origin "undo": bounded Undo/Revert/Edit tombstones (active + undo <= PANE_CAP, sockets stay live)
   // - origin "workspace": two-tier Warm -> Cool pool for visited saved desktop workspaces:
@@ -1089,6 +1160,11 @@ export class WorkspacePage {
   private readonly warmMaxPanes: number;
   private readonly warmIdleMs: number;
   private poolSequence = 0;
+  private paneMountSeq = 0;
+  // Preserves leaf-level aliasHint/role across combine -> split-out within the
+  // current page session so dragging a labelled pane into a stack and splitting
+  // it back out keeps its label without leaking it onto promoted siblings.
+  private readonly stackedLeafMeta = new Map<string, Readonly<{ aliasHint?: string; role?: string }>>();
   // One live working tree: direct docking, switcher splits, divider drags, and
   // editor controls all operate on this single tree instead of diverging from
   // a hidden draft copy.
@@ -1098,6 +1174,7 @@ export class WorkspacePage {
     readonly entryDurable: WorkspaceSnapshot;
     readonly entryLive: WorkspaceNode;
     readonly entryDeviceWeights: ReadonlyMap<string, readonly number[]>;
+    entryStacks?: StoredWorkspaceStacksMap;
     sessionMutated: boolean;
     revertedInSession: boolean;
     savedInSession: boolean;
@@ -1776,6 +1853,7 @@ export class WorkspacePage {
               targetStorage: safeLocalStorage(this.win) ?? null,
             });
             migrateSleepingPanePreferences({ kind: "scratch", id: scratchId }, { kind: "saved", id: created.workspaceId }, this.win);
+      migrateWorkspaceStacks({ kind: "scratch", id: scratchId }, { kind: "saved", id: created.workspaceId }, this.win);
           }
           if (this.torndown) return;
           if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
@@ -2333,6 +2411,12 @@ export class WorkspacePage {
       onAffordance: (cell, affordance) => { void this.affordance(cell, affordance); },
       onCellRetired: (cell) => this.retire(cell),
       onPaneDrop: (fromKey, toKey, zone) => this.dockPane(fromKey, toKey, zone),
+      canCombineSlots: (fromKey, toKey) => this.canCombineSlots(fromKey, toKey),
+      onTabSelect: (slotKey, memberKey) => this.selectSlotTab(slotKey, memberKey, true),
+      onTabRemove: (slotKey, memberKey) => this.removeSlotTab(slotKey, memberKey),
+      onTabReorder: (slotKey, memberKey, beforeKey) => this.reorderSlotTab(slotKey, memberKey, beforeKey),
+      onTabDrop: (fromSlotKey, memberKey, toSlotKey, zone) => this.dropTabOnSlot(fromSlotKey, memberKey, toSlotKey, zone),
+      canDropTab: (fromSlotKey, memberKey, toSlotKey, zone) => this.canDropTabOnSlot(fromSlotKey, memberKey, toSlotKey, zone),
       onPaneZoom: (key) => this.togglePaneZoom(key),
       onTreeChange: (next, _cause, weightChange, phase) => {
         this.handleLiveWeightChange(next, weightChange, phase);
@@ -2399,6 +2483,7 @@ export class WorkspacePage {
       : tree;
     const entries = leafEntries(initialTree);
     const view = this.mountWorkspaceShell(initialTree);
+    this.stacks = reconcileWorkspaceStacks(initialTree, readStoredWorkspaceStacks(this.currentStacksScope(), this.win));
     const sleepingKeys = readSleepingPaneKeys(this.currentSleepScope(), this.win);
     this.designated = entries.find((entry) => !sleepingKeys.has(entry.key))?.key ?? entries[0]?.key;
     const initialTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
@@ -2406,7 +2491,9 @@ export class WorkspacePage {
     for (const entry of entries) {
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const activeSel = slotActiveSelector(this.stacks, entry.key) ?? entry.leaf.session;
+      cell.setActiveSession(activeSel);
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: activeSel, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (sleepingKeys.has(entry.key)) {
         cell.setState(Object.freeze({ kind: "sleeping", loading: true }));
@@ -2417,6 +2504,7 @@ export class WorkspacePage {
       }
     }
     this.persistScratchIfActive(initialTree);
+    this.renderAllSlotTabs();
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
@@ -2457,6 +2545,7 @@ export class WorkspacePage {
     this.opened = true;
     const entries = leafEntries(handoff.tree);
     const view = this.mountWorkspaceShell(handoff.tree);
+    this.stacks = reconcileWorkspaceStacks(handoff.tree, readStoredWorkspaceStacks(this.currentStacksScope(), this.win));
     const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
     if (this.torndown) return;
     const navGen = this.navigationGeneration;
@@ -2700,7 +2789,7 @@ export class WorkspacePage {
       const neighborIndex = ((activeIndex + delta) % pills.length + pills.length) % pills.length;
       const fromKey = pills[activeIndex]?.dataset.wsPaneKey;
       const toKey = pills[neighborIndex]?.dataset.wsPaneKey;
-      if (fromKey && toKey && fromKey !== toKey) this.dockPane(fromKey, toKey, "center");
+      if (fromKey && toKey && fromKey !== toKey) this.swapPanes(fromKey, toKey);
       return;
     }
     if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); moveTo(activeIndex + 1); return; }
@@ -2731,7 +2820,7 @@ export class WorkspacePage {
       const neighborIndex = (activeIndex + 1) % pills.length;
       const fromKey = pills[activeIndex]?.dataset.wsPaneKey;
       const toKey = pills[neighborIndex]?.dataset.wsPaneKey;
-      if (fromKey && toKey && fromKey !== toKey) this.dockPane(fromKey, toKey, "center");
+      if (fromKey && toKey && fromKey !== toKey) this.swapPanes(fromKey, toKey);
       return;
     }
     if ((event.key === "u" || event.key === "U") && this.undoStack.length > 0) {
@@ -2877,6 +2966,7 @@ export class WorkspacePage {
       this.syncPaneIdentity(pane, snap);
     }
     this.syncAgentAttentionAndBadges(snap);
+    this.renderAllSlotTabs(snap);
   }
 
   private resolveSleepFontMode = (cell: WorkspaceCell): ResolvedTerminalFont => {
@@ -3287,6 +3377,7 @@ export class WorkspacePage {
   private siblingLiveScopesFor(self: PaneRuntime): ReadonlySet<string> {
     const scopes = new Set<string>();
     const snap = this.inventory.latest();
+    const selfLiveScope = this.resolvedPaneScope(self, snap);
     for (const other of this.panes.values()) {
       if (other === self) continue;
       if (other.live && other.identity) {
@@ -3296,6 +3387,20 @@ export class WorkspacePage {
       if (other.cell.state().kind === "sleeping") {
         const scope = this.resolvedPaneScope(other, snap);
         if (scope) scopes.add(scope);
+      }
+    }
+    // Include hidden stacked members across ALL slots (and this slot's OTHER stacked tabs,
+    // never its own switched-away active session) so Session Switcher activates them
+    // instead of duplicating them while still letting a switched pane return home.
+    if (snap) {
+      for (const [slotKey, stack] of this.stacks) {
+        for (const member of stack.members) {
+          if (slotKey === self.cell.key && sameSession(member, self.activeSession)) continue;
+          const resolved = resolveLeaf(snap, member);
+          if (resolved.kind !== "resolved") continue;
+          if (resolved.identity.incarnationKey === selfLiveScope) continue;
+          scopes.add(resolved.identity.incarnationKey);
+        }
       }
     }
     return scopes;
@@ -3316,6 +3421,25 @@ export class WorkspacePage {
           void this.wakePane(pane, incarnationKey);
         }
         return true;
+      }
+    }
+    // Check hidden stacked tabs across all slots: activate the hidden tab directly!
+    if (snap) {
+      for (const [slotKey, stack] of this.stacks.entries()) {
+        for (const member of stack.members) {
+          const resolved = resolveLeaf(snap, member);
+          if (resolved.kind === "resolved" && resolved.identity.incarnationKey === incarnationKey) {
+            const pane = this.panes.get(slotKey);
+            if (!pane) continue;
+            const memberKey = sessionKey(member);
+            this.selectSlotTab(slotKey, memberKey, true);
+            this.activatePaneFromHeader(slotKey, beforeFocus);
+            if (pane.cell.state().kind === "sleeping") {
+              void this.wakePane(pane, incarnationKey);
+            }
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -3966,8 +4090,13 @@ export class WorkspacePage {
   private retireParkedEntry(poolKey: string, entry: PooledPaneEntry): void {
     this.clearWarmTimer(entry);
     this.parkedPanes.delete(poolKey);
-    this.view?.retireParkedCell(poolKey);
-    entry.pane.controller?.dispose("retired");
+    if (entry.detachedHost) {
+      entry.pane.controller?.dispose("retired");
+      entry.detachedHost.replaceChildren();
+    } else {
+      this.view?.retireParkedCell(poolKey);
+      entry.pane.controller?.dispose("retired");
+    }
   }
 
   private workspacePoolState(workspaceId: string): "warm" | "cool" | undefined {
@@ -4080,7 +4209,7 @@ export class WorkspacePage {
 
   private demoteWarmEntry(poolKey: string, refreshUi = true): void {
     const entry = this.parkedPanes.get(poolKey);
-    if (!entry || entry.origin !== "workspace" || !entry.warm) return;
+    if (!entry || (entry.origin !== "workspace" && entry.origin !== "tab") || !entry.warm) return;
     this.clearWarmTimer(entry);
     entry.warm = false;
     entry.pane.live = false;
@@ -4112,7 +4241,7 @@ export class WorkspacePage {
       const parked = this.findParkedEntryByPane(pane);
       if (parked && parked.warm) {
         if (closeClass === "transient" || closeClass === "reattach") {
-          if (parked.origin === "workspace") {
+          if (parked.origin === "workspace" || parked.origin === "tab") {
             // Demote seamlessly to Cool Pool so hidden parked panes never run
             // background reconnect loops or linger on a closed/ended socket,
             // and catch up cleanly on return.
@@ -4155,7 +4284,7 @@ export class WorkspacePage {
     const now = Date.now();
     let demoted = false;
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
-      if (entry.origin !== "workspace" || !entry.warm) continue;
+      if ((entry.origin !== "workspace" && entry.origin !== "tab") || !entry.warm) continue;
       if (now - entry.lastUsedAt < this.warmIdleMs) continue;
       this.demoteWarmEntry(poolKey, false);
       demoted = true;
@@ -4173,6 +4302,7 @@ export class WorkspacePage {
     const knownIds = new Set(authoritative.map((item) => item.workspaceId));
     pruneWorkspaceFontContexts(knownIds, safeLocalStorage(this.win) ?? null);
     pruneSleepingSavedWorkspaces(knownIds, this.win);
+    pruneWorkspaceStacksSavedWorkspaces(knownIds, this.win);
     for (const workspaceId of Array.from(this.workspaceViewStates.keys())) {
       if (!knownIds.has(workspaceId)) {
         this.workspaceViewStates.delete(workspaceId);
@@ -4184,8 +4314,10 @@ export class WorkspacePage {
         this.saveQueues.delete(workspaceId);
       }
     }
+    const currentOwner = this.currentPoolOwnerId();
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
-      if (entry.origin !== "workspace" || !entry.workspaceId) continue;
+      if ((entry.origin !== "workspace" && entry.origin !== "tab") || !entry.workspaceId) continue;
+      if (entry.workspaceId === currentOwner || entry.workspaceId.startsWith("scratch:")) continue;
       if (!knownIds.has(entry.workspaceId)) {
         this.retireParkedEntry(poolKey, entry);
       }
@@ -4195,42 +4327,29 @@ export class WorkspacePage {
   private evictWorkspacePool(workspaceId: string): void {
     this.workspaceViewStates.delete(workspaceId);
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
-      if (entry.origin !== "workspace" || entry.workspaceId !== workspaceId) continue;
+      if ((entry.origin !== "workspace" && entry.origin !== "tab") || entry.workspaceId !== workspaceId) continue;
       this.retireParkedEntry(poolKey, entry);
     }
   }
 
   private enforceWorkspacePoolBudget(): void {
-    // Tier 1: Demote oldest Warm workspace panes to Cool Pool when exceeding
+    // Tier 1: Demote oldest Warm workspace/tab panes to Cool Pool when exceeding
     // the warm live-socket budget so total live sockets stay tightly bounded.
-    const warmByWorkspace = new Map<string, { lastUsedAt: number; keys: string[] }>();
-    let totalWarmPanes = 0;
-    for (const [poolKey, entry] of this.parkedPanes.entries()) {
-      if (entry.origin !== "workspace" || !entry.workspaceId || !entry.warm) continue;
-      totalWarmPanes += 1;
-      const bucket = warmByWorkspace.get(entry.workspaceId) ?? { lastUsedAt: entry.lastUsedAt, keys: [] };
-      bucket.lastUsedAt = Math.max(bucket.lastUsedAt, entry.lastUsedAt);
-      bucket.keys.push(poolKey);
-      warmByWorkspace.set(entry.workspaceId, bucket);
-    }
-    if (totalWarmPanes > this.warmMaxPanes) {
-      const orderedWarmWorkspaces = [...warmByWorkspace.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-      while (totalWarmPanes > this.warmMaxPanes && orderedWarmWorkspaces.length > 0) {
-        const oldest = orderedWarmWorkspaces.shift();
-        if (!oldest) break;
-        for (const key of oldest[1].keys) {
-          if (totalWarmPanes <= this.warmMaxPanes) break;
-          this.demoteWarmEntry(key, false);
-          totalWarmPanes -= 1;
-        }
-      }
+    const warmEntries = [...this.parkedPanes.entries()]
+      .filter(([, entry]) => (entry.origin === "workspace" || entry.origin === "tab") && entry.warm)
+      .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+    let totalWarmPanes = warmEntries.length;
+    for (const [key] of warmEntries) {
+      if (totalWarmPanes <= this.warmMaxPanes) break;
+      this.demoteWarmEntry(key, false);
+      totalWarmPanes -= 1;
     }
 
     // Tier 2: Enforce total Warm + Cool pooled workspace and pane caps.
     const byWorkspace = new Map<string, { lastUsedAt: number; keys: string[] }>();
     let totalWorkspacePanes = 0;
     for (const [poolKey, entry] of this.parkedPanes.entries()) {
-      if (entry.origin !== "workspace" || !entry.workspaceId) continue;
+      if ((entry.origin !== "workspace" && entry.origin !== "tab") || !entry.workspaceId) continue;
       totalWorkspacePanes += 1;
       const bucket = byWorkspace.get(entry.workspaceId) ?? { lastUsedAt: entry.lastUsedAt, keys: [] };
       bucket.lastUsedAt = Math.max(bucket.lastUsedAt, entry.lastUsedAt);
@@ -4246,7 +4365,7 @@ export class WorkspacePage {
     }
     if (totalWorkspacePanes > WORKSPACE_POOL_MAX_PANES) {
       const remaining = [...this.parkedPanes.values()]
-        .filter((entry) => entry.origin === "workspace")
+        .filter((entry) => entry.origin === "workspace" || entry.origin === "tab")
         .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
       for (const entry of remaining) {
         if (totalWorkspacePanes <= WORKSPACE_POOL_MAX_PANES) break;
@@ -4426,6 +4545,25 @@ export class WorkspacePage {
     const destEntries = verdict.value;
     const cachedSnapshot = this.inventory.latest();
     const destSleepScope: SleepScope = Object.freeze({ kind: "saved", id: target.workspaceId });
+    const destStacksScope: WorkspaceStacksScope = Object.freeze({ kind: "saved", id: target.workspaceId });
+    let destStacks = reconcileWorkspaceStacks(destTree, readStoredWorkspaceStacks(destStacksScope, this.win));
+    // If jumping directly to a waiting/selected session that is a hidden stacked
+    // tab in the destination workspace, activate that tab before attaching!
+    if (options?.focusDraftScope && cachedSnapshot) {
+      for (const [slotKey, stack] of destStacks.entries()) {
+        for (const member of stack.members) {
+          const resolved = resolveLeaf(cachedSnapshot, member);
+          if (resolved.kind === "resolved" && resolved.identity.incarnationKey === options.focusDraftScope) {
+            const memberKey = sessionKey(member);
+            if (stack.activeKey !== memberKey) {
+              destStacks = activateTabInSlot(destStacks, slotKey, memberKey);
+              writeStoredWorkspaceStacks(destStacksScope, destStacks, this.win);
+            }
+            break;
+          }
+        }
+      }
+    }
     const destSleepingKeys = readSleepingPaneKeys(destSleepScope, this.win);
     const sleepingDestSelectors: SessionSelector[] = [];
 
@@ -4443,6 +4581,7 @@ export class WorkspacePage {
     // Flush undo tombstones from the departing workspace without disturbing
     // workspace-pooled entries.
     this.flushParkedPanes("undo");
+    this.stackedLeafMeta.clear();
     this.undoStack.length = 0;
     if (useSavedState && savedState.undoStack.length > 0) {
       this.undoStack.push(...savedState.undoStack);
@@ -4450,19 +4589,26 @@ export class WorkspacePage {
 
     // Match each destination slot at most once: first check explicit sleep
     // intent (sleeping panes MUST NOT inherit live/pooled controllers), then
-    // match against active live panes (zero reconnect) and Cool Pool.
+    // match against active live panes (zero reconnect) and Warm/Cool Pool.
     const claimedOldKeys = new Set<string>();
     const claimedPoolKeys = new Set<string>();
-    const activeMatches: Array<{ oldKey: string; newKey: string; pane: PaneRuntime; nextLeaf: WorkspaceLeaf }> = [];
-    const poolMatches: Array<{ poolEntry: PooledPaneEntry; newKey: string; nextLeaf: WorkspaceLeaf }> = [];
+    const activeMatches: Array<{ oldKey: string; newKey: string; pane: PaneRuntime; nextLeaf: WorkspaceLeaf; activeSel: SessionSelector }> = [];
+    const poolMatches: Array<{ poolEntry: PooledPaneEntry; newKey: string; nextLeaf: WorkspaceLeaf; activeSel: SessionSelector }> = [];
+    const detachedPoolMatches: Array<{ poolEntry: PooledPaneEntry; newKey: string; nextLeaf: WorkspaceLeaf; activeSel: SessionSelector }> = [];
     const matchedDestKeys = new Set<string>();
 
     for (const entry of destEntries) {
+      const activeSel = slotActiveSelector(destStacks, entry.key) ?? entry.leaf.session;
       if (destSleepingKeys.has(entry.key)) {
-        sleepingDestSelectors.push(entry.leaf.session);
+        const destStack = destStacks.get(entry.key);
+        if (destStack) {
+          for (const member of destStack.members) sleepingDestSelectors.push(member);
+        } else {
+          sleepingDestSelectors.push(activeSel);
+        }
         continue;
       }
-      const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, entry.leaf.session) : undefined;
+      const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, activeSel) : undefined;
       const targetIncarnation = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
       let matched = false;
       for (const [oldKey, pane] of this.panes) {
@@ -4472,28 +4618,35 @@ export class WorkspacePage {
         if (pane.controller.capabilityMode() !== "control") continue;
         const identityMatches = targetIncarnation !== undefined
           ? pane.identity.incarnationKey === targetIncarnation
-          : sameSession(pane.identity.selector, entry.leaf.session);
+          : sameSession(pane.identity.selector, activeSel);
         if (!identityMatches) continue;
         claimedOldKeys.add(oldKey);
         matchedDestKeys.add(entry.key);
-        activeMatches.push({ oldKey, newKey: entry.key, pane, nextLeaf: entry.leaf });
+        activeMatches.push({ oldKey, newKey: entry.key, pane, nextLeaf: entry.leaf, activeSel });
         matched = true;
         break;
       }
       if (matched) continue;
-      const pooled = this.findReusablePoolEntry(entry.leaf.session, targetIncarnation, claimedPoolKeys);
+      const pooled = this.findReusablePoolEntry(activeSel, targetIncarnation, claimedPoolKeys);
       if (pooled) {
         claimedPoolKeys.add(pooled.poolKey);
         matchedDestKeys.add(entry.key);
-        poolMatches.push({ poolEntry: pooled, newKey: entry.key, nextLeaf: entry.leaf });
+        if (pooled.detachedHost) {
+          detachedPoolMatches.push({ poolEntry: pooled, newKey: entry.key, nextLeaf: entry.leaf, activeSel });
+        } else {
+          poolMatches.push({ poolEntry: pooled, newKey: entry.key, nextLeaf: entry.leaf, activeSel });
+        }
       }
     }
 
     // Retire any parked Warm/Cool entries whose session is explicitly sleeping
-    // in the destination workspace so zero hidden socket or lease remains open.
-    if (sleepingDestSelectors.length > 0) {
+    // in the destination workspace, plus any unclaimed parked tabs belonging to
+    // a departing scratch workspace (which cannot be switched back to).
+    const departingScratchOwner = this.scratchId ? `scratch:${this.scratchId}` : undefined;
+    if (sleepingDestSelectors.length > 0 || departingScratchOwner) {
       this.retireParkedMatching((entry) => {
         if (claimedPoolKeys.has(entry.poolKey)) return false;
+        if (departingScratchOwner && entry.workspaceId === departingScratchOwner) return true;
         const sel = this.paneLiveSelector(entry.pane);
         return sleepingDestSelectors.some((targetSel) => sameSession(sel, targetSel));
       });
@@ -4561,18 +4714,20 @@ export class WorkspacePage {
     const previousDesignated = this.designated;
     let nextDesignated: string | undefined;
     for (const { oldKey } of activeMatches) this.panes.delete(oldKey);
-    for (const { oldKey, newKey, pane, nextLeaf } of activeMatches) {
+    for (const { oldKey, newKey, pane, nextLeaf, activeSel } of activeMatches) {
       // Cancel any in-flight session switch, takeover claim, or width refit
       // started in the departing workspace so a reused controller cannot switch
       // the destination slot to a different session after the workspace changes.
       pane.controller?.cancelPendingAuthority();
-      this.syncPaneAnchorLeaf(pane, nextLeaf);
+      pane.leaf = nextLeaf;
+      pane.activeSession = activeSel;
+      pane.cell.setActiveSession(activeSel);
       this.panes.set(newKey, pane);
       if (previousDesignated === oldKey) nextDesignated = newKey;
     }
 
     const restoredPooledPanes: Array<{ pane: PaneRuntime; parkedAt: number }> = [];
-    for (const { poolEntry, newKey, nextLeaf } of poolMatches) {
+    for (const { poolEntry, newKey, nextLeaf, activeSel } of poolMatches) {
       this.clearWarmTimer(poolEntry);
       this.parkedPanes.delete(poolEntry.poolKey);
       const restoredCell = view.restoreParkedCell(poolEntry.poolKey, newKey, nextLeaf);
@@ -4582,7 +4737,9 @@ export class WorkspacePage {
         continue;
       }
       const pane = poolEntry.pane;
-      this.syncPaneAnchorLeaf(pane, nextLeaf);
+      pane.leaf = nextLeaf;
+      pane.activeSession = activeSel;
+      pane.cell.setActiveSession(activeSel);
       this.panes.set(newKey, pane);
       restoredPooledPanes.push({ pane, parkedAt: poolEntry.lastUsedAt });
     }
@@ -4595,6 +4752,7 @@ export class WorkspacePage {
     // ownership is fully committed.
     this.updateViewPreservingScroll(destTree);
     this.workingTree = destTree;
+    this.stacks = destStacks;
     this.scratchId = undefined;
     this.record = target;
     this.workspaceName = target.name;
@@ -4603,6 +4761,39 @@ export class WorkspacePage {
     this.updateWorkspaceLocation(target.name, "push");
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     this.notesDrawer?.setWorkspaceContextLabel(target.name);
+    for (const { poolEntry, newKey, nextLeaf, activeSel } of detachedPoolMatches) {
+      this.clearWarmTimer(poolEntry);
+      this.parkedPanes.delete(poolEntry.poolKey);
+      const cell = view.cell(newKey);
+      const controller = poolEntry.pane.controller;
+      if (!cell || !controller || controller.state().disposed) {
+        controller?.dispose("retired");
+        matchedDestKeys.delete(newKey);
+        continue;
+      }
+      cell.setActiveSession(activeSel);
+      const pane: PaneRuntime = {
+        cell,
+        leaf: nextLeaf,
+        activeSession: activeSel,
+        controller,
+        identity: poolEntry.pane.identity,
+        committedIncarnation: poolEntry.pane.committedIncarnation,
+        columns: poolEntry.pane.columns,
+        rows: poolEntry.pane.rows,
+        live: poolEntry.pane.live,
+        controlMode: poolEntry.pane.controlMode,
+        adoptAttempts: 0,
+        lastClose: poolEntry.pane.lastClose,
+        transportGeneration: poolEntry.pane.transportGeneration,
+        projectionDetail: poolEntry.pane.projectionDetail,
+      };
+      this.panes.set(newKey, pane);
+      controller.reparentTo(cell.mount, true);
+      controller.setHostPolicy(this.paneHostPolicy(pane), cachedSnapshot?.generation);
+      cell.setRetainedSurface(this.hasRetainedSurface(pane));
+      restoredPooledPanes.push({ pane, parkedAt: poolEntry.lastUsedAt });
+    }
     const nextFontContext = this.currentFontScopeContext();
     let switchBatchReadAfter: number | undefined;
     const sharedBatchReadAfter = (): number => (switchBatchReadAfter ??= nextInventoryReadOrder());
@@ -4637,7 +4828,9 @@ export class WorkspacePage {
       if (matchedDestKeys.has(entry.key)) continue;
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      const activeSel = slotActiveSelector(destStacks, entry.key) ?? entry.leaf.session;
+      cell.setActiveSession(activeSel);
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: activeSel, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (destSleepingKeys.has(entry.key)) {
         sleepingTargets.push(pane);
@@ -4645,7 +4838,7 @@ export class WorkspacePage {
         this.hydrateSleepingPane(pane, cachedSnapshot, navGen, false);
         continue;
       }
-      const cachedResolved = freshCached ? resolveLeaf(freshCached, entry.leaf.session) : undefined;
+      const cachedResolved = freshCached ? resolveLeaf(freshCached, activeSel) : undefined;
       if (cachedResolved && cachedResolved.kind === "resolved" && cachedResolved.session.unified?.state === "open") {
         cell.setState(Object.freeze({ kind: "connecting" as const, ...(cachedResolved.session.unified.detail ? { detail: cachedResolved.session.unified.detail } : {}) }));
       } else {
@@ -4664,7 +4857,8 @@ export class WorkspacePage {
       }
       if (!requestedFocusKey && cachedSnapshot) {
         for (const entry of destEntries) {
-          const resolved = resolveLeaf(cachedSnapshot, entry.leaf.session);
+          const activeSel = slotActiveSelector(destStacks, entry.key) ?? entry.leaf.session;
+          const resolved = resolveLeaf(cachedSnapshot, activeSel);
           if (resolved.kind === "resolved" && resolved.identity.incarnationKey === focusDraftScope && this.panes.has(entry.key)) {
             requestedFocusKey = entry.key;
             break;
@@ -4807,10 +5001,13 @@ export class WorkspacePage {
     const nextKey = sessionKey(selector);
     const nextTree: WorkspaceNode = nextLeaf;
     const nextScratchId = generateScratchId(this.win);
+    const departingScratchOwner = this.scratchId ? `scratch:${this.scratchId}` : undefined;
     this.switchRequestGeneration += 1;
     this.navigationGeneration += 1;
     this.clearResumeTimers();
     this.flushParkedPanes("undo");
+    this.stackedLeafMeta.clear();
+    if (departingScratchOwner) this.evictWorkspacePool(departingScratchOwner);
     this.undoStack.length = 0;
 
     const surviving = activePane.controller && !activePane.controller.state().disposed;
@@ -4843,8 +5040,10 @@ export class WorkspacePage {
       }
     }
     this.workingTree = nextTree;
+    this.stacks = reconcileWorkspaceStacks(nextTree);
     this.record = undefined;
     this.scratchId = nextScratchId;
+    this.renderAllSlotTabs();
     this.workspaceName = "Scratch workspace";
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     this.notesDrawer?.setWorkspaceContextLabel(undefined);
@@ -5011,10 +5210,20 @@ export class WorkspacePage {
         targetStorage: safeLocalStorage(this.win) ?? null,
       });
       migrateSleepingPanePreferences({ kind: "scratch", id: scratchId }, { kind: "saved", id: created.workspaceId }, this.win);
+      const stacksMigrated = migrateWorkspaceStacks({ kind: "scratch", id: scratchId }, { kind: "saved", id: created.workspaceId }, this.win);
       if (this.torndown || navGen !== this.navigationGeneration || this.scratchId !== scratchId) return;
+      if (!stacksMigrated) {
+        this.setHeaderNotice("Saved workspace, but local stacked tabs could not be persisted in browser storage.");
+      }
       writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
       this.scratchId = undefined;
       this.record = created;
+      const oldScratchOwner = `scratch:${scratchId}`;
+      for (const entry of this.parkedPanes.values()) {
+        if (entry.workspaceId === oldScratchOwner) {
+          entry.workspaceId = created.workspaceId;
+        }
+      }
       void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
       for (const pane of this.panes.values()) {
         pane.controller?.setFontScopeContext(promotedFontContext, { carry: true });
@@ -5240,18 +5449,26 @@ export class WorkspacePage {
     this.sleepPreviewInFlight += 1;
     try {
       if (this.paneIsActive(pane, navGen) && this.isKeySleeping(key)) {
+        const expectedMountToken = pane.mountToken;
+        const expectedMemberKey = sessionKey(pane.activeSession);
+        const stillSameSleepingMember = (): boolean =>
+          this.paneIsActive(pane, navGen)
+          && this.isKeySleeping(key)
+          && pane.mountToken === expectedMountToken
+          && sessionKey(pane.activeSession) === expectedMemberKey;
         let snap = this.inventory.latest();
         let target = this.resolveSleepPreviewTarget(pane, snap);
         if (!target && !snap) {
           try {
             snap = await this.inventory.snapshot(undefined, -1);
-            if (!this.paneIsActive(pane, navGen) || !this.isKeySleeping(key)) return;
+            if (!stillSameSleepingMember()) return;
             this.syncAllPaneIdentities(snap);
             target = this.resolveSleepPreviewTarget(pane, snap);
           } catch {
             target = undefined;
           }
         }
+        if (!stillSameSleepingMember()) return;
         if (!target) {
           const prevFrame = this.existingSleepFrame(pane);
           this.sleepPreviewFetchedAt.set(key, Date.now());
@@ -5275,7 +5492,7 @@ export class WorkspacePage {
             try {
               const outcome = await fetchSessionPreview(target, abort.signal);
               if (this.sleepPreviewAborts.get(key) === abort) this.sleepPreviewAborts.delete(key);
-              if (!this.paneIsActive(pane, navGen) || !this.isKeySleeping(key)) return;
+              if (!stillSameSleepingMember()) return;
               const prevFrame = this.existingSleepFrame(pane);
               if (outcome.ok) {
                 const nextFrame = sleepFrameFromPreview(outcome.preview);
@@ -5381,8 +5598,9 @@ export class WorkspacePage {
     this.syncPaneIdentity(pane, this.inventory.latest());
     this.syncSleepPresentation();
 
-    // Tear down any live or pooled controller for this pane's session so zero
-    // WebSocket and zero server control lease remain open.
+    // Tear down any live or pooled controller for this pane and EVERY stacked
+    // member of its slot so zero WebSocket and zero server control lease remain open.
+    pane.mountToken = ++this.paneMountSeq;
     pane.controller = undefined;
     pane.live = false;
     pane.identity = undefined;
@@ -5392,9 +5610,11 @@ export class WorkspacePage {
     pane.cell.setRetainedSurface(false);
     pane.cell.setRetainedSleepSurface(false);
     pane.cell.mount.replaceChildren();
+    const slotStack = this.stacks.get(pane.cell.key);
+    const retiringMembers = slotStack ? slotStack.members : [pane.activeSession];
     this.retireParkedMatching((entry) => {
       const sel = this.paneLiveSelector(entry.pane);
-      return sameSession(sel, pane.activeSession);
+      return sameSession(sel, pane.activeSession) || retiringMembers.some((m) => sameSession(sel, m));
     });
 
     if (liveFrame) {
@@ -5535,7 +5755,7 @@ export class WorkspacePage {
   }
 
   private async attachTargetsBounded(
-    targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime }>[],
+    targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime; mountToken?: number }>[],
     snapshot: InventorySnapshot,
     navGen: number,
     allowAdopt: boolean,
@@ -5553,7 +5773,7 @@ export class WorkspacePage {
         if (this.torndown || navGen !== this.navigationGeneration) return;
         const item = ordered[cursor]!;
         cursor += 1;
-        await this.attachLeaf(item.entry, snapshot, navGen, item.pane, allowAdopt);
+        await this.attachLeaf(item.entry, snapshot, navGen, item.pane, allowAdopt, undefined, undefined, item.mountToken);
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
@@ -5581,11 +5801,14 @@ export class WorkspacePage {
     allowAdopt = true,
     expectedIncarnationKey?: string,
     expectedWakeToken?: number,
+    expectedMountToken?: number,
   ): Promise<void> {
     const pane = expectedPane ?? this.panes.get(entry.key);
+    const mountToken = expectedMountToken ?? pane?.mountToken;
     const canContinue = (): boolean =>
       pane !== undefined
       && this.paneCanAttach(pane, navGen)
+      && pane.mountToken === mountToken
       && (expectedWakeToken === undefined || (this.wakingKeys.has(pane.cell.key) && pane.wakeToken === expectedWakeToken));
     if (!pane || pane.controller !== undefined || !canContinue()) return;
     const targetIncarnation = expectedIncarnationKey ?? pane.wakeExpectedIncarnation;
@@ -5620,7 +5843,7 @@ export class WorkspacePage {
           if (!canContinue() || pane.controller !== undefined) return;
           void this.inventory.snapshot(undefined, snapshot.generation).then((nextSnap) => {
             if (!canContinue() || pane.controller !== undefined) return;
-            return this.attachLeaf(entry, nextSnap, navGen, pane, allowAdopt, targetIncarnation, expectedWakeToken);
+            return this.attachLeaf(entry, nextSnap, navGen, pane, allowAdopt, targetIncarnation, expectedWakeToken, mountToken);
           }).catch(() => undefined);
         }, delay);
         this.recoverTimers.add(timerId);
@@ -5631,7 +5854,7 @@ export class WorkspacePage {
     pane.recoverAttempts = 0;
     pane.identity = resolution.identity;
     if (projection.state === "adoptable") {
-      const adopted = await this.adopt(pane, resolution.identity, navGen, expectedWakeToken);
+      const adopted = await this.adopt(pane, resolution.identity, navGen, expectedWakeToken, mountToken);
       if (!adopted || pane.controller !== undefined || !canContinue()) return;
     }
     if (pane.controller !== undefined || !canContinue()) return;
@@ -5710,9 +5933,12 @@ export class WorkspacePage {
     identity: ResolvedPaneIdentity,
     navGen = this.navigationGeneration,
     expectedWakeToken?: number,
+    expectedMountToken?: number,
   ): Promise<boolean> {
+    const mountToken = expectedMountToken ?? pane.mountToken;
     const canContinue = (): boolean =>
       this.paneCanAttach(pane, navGen)
+      && pane.mountToken === mountToken
       && (expectedWakeToken === undefined || (this.wakingKeys.has(pane.cell.key) && pane.wakeToken === expectedWakeToken));
     const authority = authorityFromDraftScope(identity.incarnationKey);
     while (canContinue()) {
@@ -5785,6 +6011,8 @@ export class WorkspacePage {
       focusSibling: (target: DashboardSession) => this.focusSiblingByScope(target.draftScope),
       canSplitSession: (target: DashboardSession, direction: SplitDirection) => this.canSplitPaneWithSession(pane, target, direction),
       splitSession: (target: DashboardSession, direction: SplitDirection) => this.splitPaneWithSession(pane, target, direction),
+      canOpenSessionAsTab: (target: DashboardSession) => this.canOpenSessionAsTabInPane(pane, target),
+      openSessionAsTab: (target: DashboardSession) => this.openSessionAsTabInPane(pane, target),
       workspaceNamesForSession: (target: DashboardSession) => this.workspaceNamesForSession(target),
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
@@ -5931,7 +6159,7 @@ export class WorkspacePage {
             pane.cell.setState(terminalState);
             if (!isActive) {
               const parked = this.findParkedEntryByPane(pane);
-              if (parked && parked.origin === "workspace" && parked.warm) {
+              if (parked && (parked.origin === "workspace" || parked.origin === "tab") && parked.warm) {
                 this.clearWarmTimer(parked);
                 parked.warm = false;
                 if (!this.torndown) {
@@ -5978,8 +6206,24 @@ export class WorkspacePage {
     pane.cell.setActiveSession(nextEntry.leaf.session);
     this.panes.set(newKey, pane);
     if (this.designated === oldKey) this.designated = newKey;
+    const prevStack = this.stacks.get(oldKey);
+    const carriedExtras = prevStack
+      ? prevStack.members.filter((sel) => sessionKey(sel) !== oldKey && sessionKey(sel) !== newKey)
+      : [];
+    const serialized = serializeWorkspaceStacks(this.stacks);
+    const nextSlots: Record<string, { readonly members: readonly SessionSelector[]; readonly activeKey: string }> = { ...serialized };
+    delete nextSlots[oldKey];
+    if (carriedExtras.length > 0) {
+      nextSlots[newKey] = {
+        members: [nextEntry.leaf.session, ...carriedExtras],
+        activeKey: newKey,
+      };
+    }
+    this.stacks = reconcileWorkspaceStacks(nextTree, nextSlots);
+    this.persistStacks();
     this.workingTree = nextTree;
     this.updateViewPreservingScroll(nextTree);
+    this.renderAllSlotTabs();
     return true;
   }
 
@@ -5991,13 +6235,30 @@ export class WorkspacePage {
     const view = this.view;
     const base = this.workingTree ?? view?.tree();
     if (!view || !base || !this.isScratch()) return;
-    const oldKey = pane.cell.key;
+    const slotKey = pane.cell.key;
+    const activeKey = sessionKey(pane.activeSession);
     const newKey = sessionKey(next.selector);
-    if (oldKey === newKey) return;
+    if (activeKey === newKey) return;
     // Retire any parked tombstone occupying the incoming selector key so the
     // switched live pane owns that key cleanly.
     this.retireParkedMatching((entry) => entry.poolKey === newKey || entry.pane.identity?.incarnationKey === next.incarnationKey);
-    const entry = leafEntries(base).find((candidate) => candidate.key === oldKey);
+    // If switched while viewing a non-anchor stacked tab, replace that member
+    // inside the slot's stack and leave the anchor leaf untouched!
+    if (activeKey !== slotKey) {
+      const nextStacks = replaceMemberInSlot(this.stacks, slotKey, activeKey, next.selector);
+      if (!nextStacks) return;
+      this.stacks = nextStacks;
+      this.persistStacks();
+      this.propagateUndoStackReplace(slotKey, activeKey, next.selector);
+      pane.activeSession = next.selector;
+      pane.cell.setActiveSession(next.selector);
+      pane.cell.setSwitched(false);
+      this.syncPaneIdentity(pane);
+      this.renderAllSlotTabs();
+      this.renderPanePicker();
+      return;
+    }
+    const entry = leafEntries(base).find((candidate) => candidate.key === slotKey);
     if (!entry) return;
     const replaced = replaceLeafSession(base, entry.path, next.selector);
     if (!replaced.ok) return;
@@ -6024,8 +6285,25 @@ export class WorkspacePage {
     const rewriteUndoEntry = (entry: LayoutUndoEntry): LayoutUndoEntry => {
       const nextLive = rewriteTree(entry.liveTree);
       const nextDurable = rewriteTree(entry.durableTree);
-      if (nextLive === entry.liveTree && nextDurable === entry.durableTree) return entry;
-      return Object.freeze({ liveTree: nextLive, durableTree: nextDurable });
+      const nextStacks = renameSessionInStoredStacks(entry.stacks, oldSelector, nextSelector);
+      const nextPromotion = entry.promotion
+        ? Object.freeze({
+          oldSlotKey: entry.promotion.oldSlotKey === oldKey ? newKey : entry.promotion.oldSlotKey,
+          newSlotKey: entry.promotion.newSlotKey === oldKey ? newKey : entry.promotion.newSlotKey,
+        })
+        : undefined;
+      if (
+        nextLive === entry.liveTree
+        && nextDurable === entry.durableTree
+        && nextStacks === entry.stacks
+        && (!entry.promotion || (nextPromotion?.oldSlotKey === entry.promotion.oldSlotKey && nextPromotion?.newSlotKey === entry.promotion.newSlotKey))
+      ) return entry;
+      return Object.freeze({
+        liveTree: nextLive,
+        durableTree: nextDurable,
+        ...(nextStacks ? { stacks: nextStacks } : {}),
+        ...(nextPromotion ? { promotion: nextPromotion } : {}),
+      });
     };
 
     // 1. Rewrite every save queue's cached trees FIRST so in-flight saves,
@@ -6035,6 +6313,16 @@ export class WorkspacePage {
         queue.rewriteTrees(rewriteTree);
       }
       migrateWorkspaceDeviceStateForSessionRename(oldKey, newKey, this.win);
+      this.stacks = renameSessionInStacksState(this.stacks, oldSelector, nextSelector);
+      migrateWorkspaceStacksForSessionRename(oldSelector, nextSelector, this.win);
+      const movedMeta = this.stackedLeafMeta.get(oldKey);
+      if (movedMeta) {
+        this.stackedLeafMeta.delete(oldKey);
+        this.stackedLeafMeta.set(newKey, movedMeta);
+      }
+      if (this.editSession?.entryStacks) {
+        this.editSession.entryStacks = renameSessionInStoredStacks(this.editSession.entryStacks, oldSelector, nextSelector);
+      }
     }
 
     // 2. Update saved workspace records & queues returned by the server.
@@ -6159,6 +6447,7 @@ export class WorkspacePage {
     }
 
     this.syncPaneIdentity(pane);
+    this.renderAllSlotTabs();
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
@@ -6285,20 +6574,26 @@ export class WorkspacePage {
 
   private async createSession(pane: PaneRuntime): Promise<void> {
     const navGen = this.navigationGeneration;
+    const mountToken = pane.mountToken;
     if (!this.paneCanAttach(pane, navGen)) return;
     const session = pane.activeSession;
+    const targetKey = sessionKey(session);
+    const stillCurrent = (): boolean =>
+      this.paneCanAttach(pane, navGen)
+      && pane.mountToken === mountToken
+      && sessionKey(pane.activeSession) === targetKey;
     pane.cell.setState(Object.freeze({ kind: "resolving" }));
     this.renderPanePicker();
     let csrf: string;
     try {
       csrf = await refreshCSRFToken();
     } catch {
-      if (!this.paneCanAttach(pane, navGen)) return;
+      if (!stillCurrent()) return;
       pane.cell.setState(Object.freeze({ kind: "create_failed", code: "unreachable", status: 0 }));
       this.renderPanePicker();
       return;
     }
-    if (!this.paneCanAttach(pane, navGen)) return;
+    if (!stillCurrent()) return;
     let response: Response;
     const cellRect = pane.cell.element.getBoundingClientRect();
     const cellViewport = cellRect.width > 0 && cellRect.height > 0
@@ -6317,22 +6612,23 @@ export class WorkspacePage {
         }),
       });
     } catch (error) {
-      if (!this.paneCanAttach(pane, navGen)) return;
+      if (!stillCurrent()) return;
       pane.cell.setState(error instanceof RequestTimeoutError
         ? Object.freeze({ kind: "failed", reason: "create_outcome_unknown" })
         : Object.freeze({ kind: "create_failed", code: "unreachable", status: 0 }));
       this.renderPanePicker();
       return;
     }
-    if (!this.paneCanAttach(pane, navGen)) return;
+    if (!stillCurrent()) return;
     if (response.status !== 201) {
       const code = (await response.text().catch(() => "")).trim();
+      if (!stillCurrent()) return;
       pane.cell.setState(Object.freeze({ kind: "create_failed", code: /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : "create_failed", status: response.status }));
       this.renderPanePicker();
       return;
     }
-    const snapshot = await this.paneSnapshot(pane);
-    if (!this.paneCanAttach(pane, navGen)) return;
+    const snapshot = await this.paneSnapshot(pane, navGen, stillCurrent);
+    if (!stillCurrent()) return;
     const entry = leafEntries(this.view?.tree() ?? pane.leaf).find((candidate) => candidate.key === pane.cell.key);
     if (snapshot && entry) await this.attachLeaf(entry, snapshot, navGen, pane);
   }
@@ -6382,11 +6678,83 @@ export class WorkspacePage {
     return !treesEqualIgnoringWeights(this.workingTree, savedOrSavingTree);
   }
 
-  private pushUndo(liveTree: WorkspaceNode, durableTree?: WorkspaceNode): void {
+  private pushUndo(
+    liveTree: WorkspaceNode,
+    durableTree?: WorkspaceNode,
+    promotion?: Readonly<{ oldSlotKey: string; newSlotKey: string }>,
+  ): void {
     const resolvedDurable = durableTree
       ?? (this.editing || !this.record ? liveTree : this.effectiveWorkspaceSnapshot(this.record).tree);
-    this.undoStack.push(Object.freeze({ liveTree, durableTree: resolvedDurable }));
+    const stacksSnapshot = serializeWorkspaceStacks(this.stacks);
+    this.undoStack.push(Object.freeze({
+      liveTree,
+      durableTree: resolvedDurable,
+      ...(Object.keys(stacksSnapshot).length > 0 ? { stacks: stacksSnapshot } : {}),
+      ...(promotion ? { promotion: Object.freeze({ ...promotion }) } : {}),
+    }));
     if (this.undoStack.length > UNDO_STACK_LIMIT) this.undoStack.shift();
+  }
+
+  private propagateUndoStackReplace(slotKey: SlotKey, oldMemberKey: string, nextSelector: SessionSelector): void {
+    for (let i = 0; i < this.undoStack.length; i += 1) {
+      const entry = this.undoStack[i]!;
+      if (!entry.stacks) continue;
+      const blocked = new Set(leafEntries(entry.liveTree).map((e) => e.key));
+      const nextStacks = replaceMemberInStoredStacks(entry.stacks, slotKey, oldMemberKey, nextSelector, blocked);
+      if (nextStacks === entry.stacks) continue;
+      this.undoStack[i] = Object.freeze({
+        liveTree: entry.liveTree,
+        durableTree: entry.durableTree,
+        ...(nextStacks ? { stacks: nextStacks } : {}),
+        ...(entry.promotion ? { promotion: entry.promotion } : {}),
+      });
+    }
+  }
+
+  private propagateUndoStackRemove(slotKey: SlotKey, memberKey: string): void {
+    for (let i = 0; i < this.undoStack.length; i += 1) {
+      const entry = this.undoStack[i]!;
+      if (!entry.stacks) continue;
+      const nextStacks = removeMemberFromStoredStacks(entry.stacks, slotKey, memberKey);
+      if (nextStacks === entry.stacks) continue;
+      this.undoStack[i] = Object.freeze({
+        liveTree: entry.liveTree,
+        durableTree: entry.durableTree,
+        ...(nextStacks ? { stacks: nextStacks } : {}),
+        ...(entry.promotion ? { promotion: entry.promotion } : {}),
+      });
+    }
+  }
+
+  private willDisposePaneControllerOnPark(pane: PaneRuntime, disposeInstead = false): boolean {
+    const controller = pane.controller;
+    if (!controller || controller.state().disposed) return false;
+    if (disposeInstead) return true;
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (coarse) return true;
+    return pane.identity === undefined || !this.hasRetainedSurface(pane) || controller.capabilityMode() !== "control";
+  }
+
+  private guardPaneVolatileComposerBeforeDispose(
+    pane: PaneRuntime,
+    disposeInstead: boolean,
+    action: "switch" | "leave",
+    targetLabel: string | undefined,
+    proceed: () => void,
+  ): void {
+    const controller = pane.controller;
+    if (!controller || !this.willDisposePaneControllerOnPark(pane, disposeInstead) || !controller.hasVolatileComposerContent()) {
+      proceed();
+      return;
+    }
+    const slotKey = pane.cell.key;
+    const mountToken = pane.mountToken;
+    const navGen = this.navigationGeneration;
+    void controller.confirmDiscardVolatileComposer(action, targetLabel).then((confirmed) => {
+      if (!confirmed || this.torndown || navGen !== this.navigationGeneration) return;
+      if (this.panes.get(slotKey) !== pane || pane.mountToken !== mountToken) return;
+      proceed();
+    });
   }
 
   private commitStructuralSave(durableTree: WorkspaceNode, delayMs = 250): void {
@@ -6463,8 +6831,882 @@ export class WorkspacePage {
     }
   }
 
+  private currentStacksScope(): WorkspaceStacksScope | undefined {
+    if (this.record) return Object.freeze({ kind: "saved" as const, id: this.record.workspaceId });
+    if (this.scratchId) return Object.freeze({ kind: "scratch" as const, id: this.scratchId });
+    return undefined;
+  }
+
+  private persistStacks(): void {
+    writeStoredWorkspaceStacks(this.currentStacksScope(), this.stacks, this.win);
+  }
+
+  private renderSlotTabs(slotKey: SlotKey, snapshot?: InventorySnapshot): void {
+    const pane = this.panes.get(slotKey);
+    if (!pane) return;
+    const stack = this.stacks.get(slotKey);
+    if (!stack || stack.members.length < 2) {
+      pane.cell.setTabs(undefined);
+      return;
+    }
+    const snap = snapshot ?? this.inventory.latest();
+    const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+    const nowMs = Date.now();
+    const tabs: WorkspaceCellTabItem[] = stack.members.map((member) => {
+      const mKey = sessionKey(member);
+      const isAnchor = mKey === slotKey;
+      const active = mKey === stack.activeKey;
+      const alias = (isAnchor ? pane.leaf.aliasHint : this.stackedLeafMeta.get(mKey)?.aliasHint) ?? globalAliasForSelector(snap, member);
+      const resolved = snap ? resolveLeaf(snap, member) : undefined;
+      const sess = resolved && resolved.kind === "resolved" ? resolved.session : undefined;
+      const agentBadge = sess
+        ? buildPaneAgentBadge(sess, prefs, this.agentTracker.isFinished(sess.agent?.handle ?? sess.draftScope), nowMs)
+        : undefined;
+      const label = alias ?? member.name;
+      return Object.freeze({
+        key: mKey,
+        session: member,
+        label,
+        isAnchor,
+        active,
+        ...(agentBadge ? { agentBadge } : {}),
+        tooltip: `${label}${alias && alias !== member.name ? ` (${member.name})` : ""} · ${member.realm} · ${member.server}`,
+      });
+    });
+
+    const activeTab = tabs.find((t) => t.active) ?? tabs[0]!;
+    const actions: WorkspaceCellTabMenuAction[] = [];
+    const baseTree = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view?.tree());
+    const entries = baseTree ? leafEntries(baseTree) : [];
+    const canSplitMore = entries.length < PANE_CAP;
+    if (canSplitMore) {
+      if (this.canDropTabOnSlot(slotKey, activeTab.key, slotKey, "right")) {
+        actions.push(Object.freeze({
+          id: "split-right",
+          label: `Split ${activeTab.label} out right`,
+          run: () => this.splitTabOut(slotKey, activeTab.key, slotKey, "right"),
+        }));
+      }
+      if (this.canDropTabOnSlot(slotKey, activeTab.key, slotKey, "bottom")) {
+        actions.push(Object.freeze({
+          id: "split-below",
+          label: `Split ${activeTab.label} out below`,
+          run: () => this.splitTabOut(slotKey, activeTab.key, slotKey, "bottom"),
+        }));
+      }
+    }
+    const otherSlots = entries.filter((entry) => entry.key !== slotKey);
+    for (const other of otherSlots) {
+      const otherPane = this.panes.get(other.key);
+      const otherLabel = otherPane ? this.paneDisplayLabel(otherPane) : (other.leaf.aliasHint ?? other.leaf.session.name);
+      actions.push(Object.freeze({
+        id: `move-to:${other.key}`,
+        label: `Move ${activeTab.label} to ${otherLabel}`,
+        run: () => this.moveTabToSlot(slotKey, activeTab.key, other.key),
+      }));
+    }
+    for (const other of otherSlots) {
+      const otherPane = this.panes.get(other.key);
+      const otherLabel = otherPane ? this.paneDisplayLabel(otherPane) : (other.leaf.aliasHint ?? other.leaf.session.name);
+      actions.push(Object.freeze({
+        id: `swap:${other.key}`,
+        label: otherSlots.length === 1 ? "Swap panes" : `Swap with ${otherLabel}`,
+        run: () => this.swapPanes(slotKey, other.key),
+      }));
+    }
+    actions.push(Object.freeze({
+      id: "remove-tab",
+      label: `Remove ${activeTab.label} from pane`,
+      dividerBefore: actions.length > 0,
+      run: () => this.removeSlotTab(slotKey, activeTab.key),
+    }));
+
+    pane.cell.setTabs(Object.freeze({
+      tabs: Object.freeze(tabs),
+      actions: Object.freeze(actions),
+    }));
+  }
+
+  private renderAllSlotTabs(snapshot?: InventorySnapshot): void {
+    const snap = snapshot ?? this.inventory.latest();
+    for (const slotKey of this.panes.keys()) {
+      this.renderSlotTabs(slotKey, snap);
+    }
+  }
+
+  private makeDetachedCellShim(
+    slotKey: SlotKey,
+    leafNode: WorkspaceLeaf,
+    activeSession: SessionSelector,
+    mount: HTMLDivElement,
+    initialState: PaneState,
+  ): WorkspaceCell {
+    let curState = initialState;
+    let curLeaf = leafNode;
+    let curActive = activeSession;
+    return {
+      get key() { return slotKey; },
+      get leaf() { return curLeaf; },
+      get activeSession() { return curActive; },
+      element: mount,
+      mount,
+      setLeaf(next) { curLeaf = next; },
+      setActiveSession(next) { curActive = next; },
+      setTabs() { /* detached */ },
+      setIdentity() { /* detached */ },
+      setState(next) { curState = next; },
+      setTakeoverStatus() { /* detached */ },
+      setRetainedSurface() { /* detached */ },
+      setRetainedSleepSurface() { /* detached */ },
+      retainedSleepFrame() { return undefined; },
+      clearSleepingPreview() { /* detached */ },
+      isFocusInTabsBar() { return false; },
+      setSwitched() { /* detached */ },
+      setAgentBadge() { /* detached */ },
+      state() { return curState; },
+    };
+  }
+
+  private currentPoolOwnerId(): string | undefined {
+    if (this.record) return this.record.workspaceId;
+    if (this.scratchId) return `scratch:${this.scratchId}`;
+    return undefined;
+  }
+
+  private parkPaneControllerIntoTabPool(pane: PaneRuntime, disposeInstead = false): void {
+    pane.mountToken = ++this.paneMountSeq;
+    const controller = pane.controller;
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    const canPool = !disposeInstead
+      && !coarse
+      && controller !== undefined
+      && !controller.state().disposed
+      && pane.identity !== undefined
+      && this.hasRetainedSurface(pane)
+      && controller.capabilityMode() === "control";
+    if (canPool && controller && pane.identity) {
+      const parkHost = this.win.document.createElement("div");
+      const parkedPane: PaneRuntime = {
+        cell: this.makeDetachedCellShim(pane.cell.key, pane.leaf, pane.activeSession, parkHost, pane.cell.state()),
+        leaf: pane.leaf,
+        activeSession: pane.activeSession,
+        controller,
+        identity: pane.identity,
+        committedIncarnation: pane.committedIncarnation,
+        columns: pane.columns,
+        rows: pane.rows,
+        live: pane.live,
+        controlMode: pane.controlMode,
+        adoptAttempts: 0,
+        lastClose: pane.lastClose,
+        transportGeneration: pane.transportGeneration,
+        projectionDetail: pane.projectionDetail,
+      };
+      const poolKey = `${pane.identity.incarnationKey}#${++this.poolSequence}`;
+      const canWarm = pane.live
+        && !controller.isSuspended()
+        && this.warmMaxPanes > 0
+        && this.warmIdleMs > 0;
+      controller.setPresented(false);
+      controller.cancelPendingAuthority();
+      controller.reparentTo(parkHost, true);
+      controller.setHostPolicy(this.paneHostPolicy(parkedPane));
+      if (!canWarm) {
+        controller.suspend();
+        parkedPane.live = false;
+      }
+      const entry: PooledPaneEntry = {
+        poolKey,
+        origin: "tab",
+        workspaceId: this.currentPoolOwnerId(),
+        pane: parkedPane,
+        detachedHost: parkHost,
+        lastUsedAt: Date.now(),
+        warm: canWarm,
+      };
+      if (canWarm) {
+        entry.warmTimer = this.win.setTimeout(() => this.demoteWarmEntry(poolKey), this.warmIdleMs);
+      }
+      this.parkedPanes.set(poolKey, entry);
+      this.enforceWorkspacePoolBudget();
+    } else {
+      controller?.dispose("retired");
+    }
+    pane.controller = undefined;
+    pane.identity = undefined;
+    pane.committedIncarnation = undefined;
+    pane.live = false;
+    pane.adoptAttempts = 0;
+    pane.recoverAttempts = 0;
+    pane.projectionDetail = undefined;
+    pane.lastClose = undefined;
+    pane.cell.setRetainedSurface(false);
+    pane.cell.mount.replaceChildren();
+  }
+
+  private mountOrAttachSessionInSlot(
+    pane: PaneRuntime,
+    nextSession: SessionSelector,
+    focusTerminal: boolean,
+  ): void {
+    const slotKey = pane.cell.key;
+    // Idempotent guard: if this pane ALREADY holds an active controller for
+    // `nextSession`, avoid resetting state to "resolving" or issuing a duplicate attach.
+    if (pane.controller !== undefined && !pane.controller.state().disposed && sameSession(pane.activeSession, nextSession)) {
+      this.syncPaneIdentity(pane);
+      this.renderAllSlotTabs();
+      this.applyFocusMarks();
+      this.renderPanePicker();
+      this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
+      const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+      if (focusTerminal && !coarse) {
+        this.focusPane(slotKey, true);
+      }
+      return;
+    }
+
+    pane.mountToken = ++this.paneMountSeq;
+    pane.adoptAttempts = 0;
+    pane.recoverAttempts = 0;
+    pane.activeSession = nextSession;
+    pane.cell.setActiveSession(nextSession);
+    pane.sleepTarget = undefined;
+    this.syncPaneIdentity(pane);
+
+    const navGen = this.navigationGeneration;
+    if (this.isKeySleeping(slotKey)) {
+      const nextKey = sessionKey(nextSession);
+      this.retireParkedMatching((entry) => sessionKey(this.paneLiveSelector(entry.pane)) === nextKey);
+      this.cancelSleepPreviewForKey(slotKey);
+      this.sleepPreviewFetchedAt.delete(slotKey);
+      pane.cell.clearSleepingPreview();
+      this.hydrateSleepingPane(pane, this.inventory.latest(), navGen, false, true);
+      this.renderAllSlotTabs();
+      this.applyFocusMarks();
+      this.renderPanePicker();
+      this.agentsMenu?.sync();
+      return;
+    }
+
+    const cachedSnapshot = this.inventory.latest();
+    const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, nextSession) : undefined;
+    const targetIncarnation = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
+    const pooled = this.findReusablePoolEntry(nextSession, targetIncarnation, new Set());
+    if (pooled && pooled.pane.controller && !pooled.pane.controller.state().disposed) {
+      this.clearWarmTimer(pooled);
+      this.parkedPanes.delete(pooled.poolKey);
+      if (!pooled.detachedHost) {
+        this.view?.dropParkedCellWrapper(pooled.poolKey);
+      }
+      const controller = pooled.pane.controller;
+      pane.controller = controller;
+      pane.identity = pooled.pane.identity;
+      pane.committedIncarnation = pooled.pane.committedIncarnation;
+      pane.columns = pooled.pane.columns;
+      pane.rows = pooled.pane.rows;
+      pane.live = pooled.pane.live;
+      pane.controlMode = pooled.pane.controlMode;
+      pane.lastClose = pooled.pane.lastClose;
+      pane.transportGeneration = pooled.pane.transportGeneration;
+      pane.projectionDetail = pooled.pane.projectionDetail;
+      controller.reparentTo(pane.cell.mount, true);
+      controller.setHostPolicy(this.paneHostPolicy(pane), cachedSnapshot?.generation);
+      controller.setFontScopeContext(this.currentFontScopeContext());
+      pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
+      try {
+        this.resumePooledPane(pane, pooled.lastUsedAt);
+      } catch {
+        pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+      }
+    } else {
+      const entry = leafEntries(this.workingTree ?? this.view?.tree() ?? pane.leaf)
+        .find((candidate) => candidate.key === slotKey);
+      pane.cell.setState(Object.freeze({ kind: "resolving" }));
+      if (entry) {
+        void this.attachAddedEntries([{ entry, pane }], navGen);
+      }
+    }
+
+    this.designated = slotKey;
+    this.engageComposer("workspace");
+    this.renderAllSlotTabs();
+    this.applyFocusMarks();
+    this.renderPanePicker();
+    this.renderWorkspaceStrip();
+    this.agentsMenu?.sync();
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (focusTerminal && !coarse) {
+      this.focusPane(slotKey, true);
+    }
+  }
+
+  private canOpenSessionAsTabInPane(pane: PaneRuntime, target: DashboardSession): boolean {
+    if (this.saving || this.torndown || !this.view) return false;
+    const selector: SessionSelector = Object.freeze({ realm: target.realm, server: target.server, name: target.name });
+    if (sameSession(this.paneLiveSelector(pane), selector)) return false;
+    for (const other of this.panes.values()) {
+      if (other.identity && sameSession(other.identity.selector, selector)) return false;
+    }
+    return canAddTabToSlot(this.stacks, pane.cell.key, selector);
+  }
+
+  private openSessionAsTabInPane(pane: PaneRuntime, target: DashboardSession): void {
+    if (this.saving || this.torndown || !this.view) return;
+    const slotKey = pane.cell.key;
+    const selector: SessionSelector = Object.freeze({ realm: target.realm, server: target.server, name: target.name });
+    this.guardPaneVolatileComposerBeforeDispose(pane, false, "switch", target.name, () => {
+      if (this.saving || this.torndown || !this.view) return;
+      const nextStacks = addTabToSlot(this.stacks, slotKey, selector, true);
+      if (!nextStacks) {
+        if (totalWorkspaceMemberCount(this.stacks) >= WORKSPACE_STACK_MEMBER_CAP) {
+          this.setHeaderNotice(`At most ${WORKSPACE_STACK_MEMBER_CAP} sessions can be open in one workspace.`);
+        }
+        return;
+      }
+      this.setHeaderNotice("");
+      this.stacks = nextStacks;
+      this.persistStacks();
+      this.parkPaneControllerIntoTabPool(pane, this.isKeySleeping(slotKey));
+      this.mountOrAttachSessionInSlot(pane, selector, true);
+    });
+  }
+
+  private selectSlotTab(slotKey: SlotKey, memberKey: string, focusTerminal: boolean): void {
+    if (this.saving || this.torndown || !this.view) return;
+    const pane = this.panes.get(slotKey);
+    const stack = this.stacks.get(slotKey);
+    if (!pane || !stack) return;
+    const targetSel = stack.members.find((sel) => sessionKey(sel) === memberKey);
+    if (!targetSel) return;
+    if (sessionKey(pane.activeSession) === memberKey && !this.paneIsSwitched(pane)) {
+      this.activatePaneFromHeader(slotKey);
+      return;
+    }
+    this.guardPaneVolatileComposerBeforeDispose(pane, false, "switch", targetSel.name, () => {
+      if (this.saving || this.torndown || !this.view) return;
+      this.stacks = activateTabInSlot(this.stacks, slotKey, memberKey);
+      this.persistStacks();
+      this.parkPaneControllerIntoTabPool(pane, false);
+      this.mountOrAttachSessionInSlot(pane, targetSel, focusTerminal);
+    });
+  }
+
+  private reorderSlotTab(slotKey: SlotKey, memberKey: string, beforeKey?: string): void {
+    if (this.saving || this.torndown) return;
+    const next = reorderTabInSlot(this.stacks, slotKey, memberKey, beforeKey);
+    if (next === this.stacks) return;
+    this.stacks = next;
+    this.persistStacks();
+    this.renderSlotTabs(slotKey);
+  }
+
+  private removeSlotTab(slotKey: SlotKey, memberKey: string): void {
+    if (this.saving || this.torndown || !this.view) return;
+    const pane = this.panes.get(slotKey);
+    if (!pane) return;
+    const wasActive = sessionKey(pane.activeSession) === memberKey;
+    const focusWasInTabsBar = pane.cell.isFocusInTabsBar();
+    this.guardPaneVolatileComposerBeforeDispose(pane, wasActive, "leave", undefined, () => {
+      if (this.saving || this.torndown || !this.view) return;
+      const curPane = this.panes.get(slotKey);
+      if (!curPane) return;
+      const outcome = removeTabFromSlot(this.stacks, slotKey, memberKey);
+      if (outcome.kind === "invalid") return;
+      this.stackedLeafMeta.delete(memberKey);
+
+      const curWasActive = sessionKey(curPane.activeSession) === memberKey;
+      const nextSlotKey = outcome.kind === "promote_anchor" ? outcome.newSlotKey : slotKey;
+      const remainingCount = slotMembers(outcome.state, nextSlotKey).length;
+      const keepTabStripFocus = focusWasInTabsBar && remainingCount >= 2;
+      // Removing a tab NEVER kills the tmux session, but does release any pooled lease for that tab.
+      this.retireParkedMatching((entry) => sessionKey(this.paneLiveSelector(entry.pane)) === memberKey);
+
+      if (outcome.kind === "updated") {
+        this.stacks = outcome.state;
+        this.persistStacks();
+        this.propagateUndoStackRemove(slotKey, memberKey);
+        if (curWasActive) {
+          this.parkPaneControllerIntoTabPool(curPane, true);
+          this.mountOrAttachSessionInSlot(curPane, outcome.nextActive, !keepTabStripFocus);
+        } else {
+          this.renderAllSlotTabs();
+          this.renderPanePicker();
+          this.agentsMenu?.sync();
+        }
+        return;
+      }
+
+      // Anchor tab removed -> promote the next remaining member to the saved leaf
+      // (clearing the departing anchor's aliasHint/role so an unrelated session never inherits them).
+      const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+      const entry = leafEntries(base).find((candidate) => candidate.key === outcome.oldSlotKey);
+      if (!entry) return;
+      const replacedLive = replaceLeafSession(base, entry.path, outcome.newAnchor, false);
+      if (!replacedLive.ok) {
+        this.setHeaderNotice(workspaceRefusalMessage(replacedLive.refusal));
+        return;
+      }
+      const savedBefore = !this.editing && this.record ? this.effectiveWorkspaceSnapshot(this.record).tree : undefined;
+      this.pushUndo(base, savedBefore, { oldSlotKey: outcome.oldSlotKey, newSlotKey: outcome.newSlotKey });
+      this.setHeaderNotice("");
+
+      migrateSingleWorkspaceDeviceStateForLeafPromotion(
+        this.currentSleepScope(),
+        this.record?.workspaceId,
+        outcome.oldSlotKey,
+        outcome.newSlotKey,
+        this.win,
+      );
+      const nextLeaf = leafEntries(replacedLive.value).find((candidate) => candidate.key === outcome.newSlotKey)?.leaf;
+      if (!nextLeaf) return;
+
+      this.stacks = outcome.state;
+      this.persistStacks();
+
+      if (curWasActive) {
+        this.parkPaneControllerIntoTabPool(curPane, true);
+      }
+      if (this.view.rekeyCell(outcome.oldSlotKey, outcome.newSlotKey, nextLeaf)) {
+        this.panes.delete(outcome.oldSlotKey);
+        curPane.leaf = nextLeaf;
+        this.panes.set(outcome.newSlotKey, curPane);
+        if (this.designated === outcome.oldSlotKey) this.designated = outcome.newSlotKey;
+        this.workingTree = replacedLive.value;
+        this.persistScratchIfActive(replacedLive.value);
+        this.updateViewPreservingScroll(replacedLive.value);
+      }
+      if (curWasActive) {
+        this.mountOrAttachSessionInSlot(curPane, outcome.nextActive, !keepTabStripFocus);
+      } else {
+        this.syncPaneIdentity(curPane);
+        this.renderAllSlotTabs();
+        this.renderPanePicker();
+        this.agentsMenu?.sync();
+      }
+
+      if (this.editing) {
+        this.draft = this.workingTree;
+        if (this.editSession) this.editSession.sessionMutated = true;
+        this.renderEditor();
+        this.scheduleEditSave(250);
+      } else if (savedBefore) {
+        const savedEntry = leafEntries(savedBefore).find((candidate) => candidate.key === outcome.oldSlotKey);
+        const durableReplaced = savedEntry ? replaceLeafSession(savedBefore, savedEntry.path, outcome.newAnchor, false) : undefined;
+        const durableTree = durableReplaced?.ok
+          ? durableReplaced.value
+          : applyStoredWeights(replacedLive.value, extractSplitWeights(savedBefore));
+        this.commitStructuralSave(durableTree, 250);
+      }
+    });
+  }
+
+  private canCombineSlots(fromSlotKey: SlotKey, toSlotKey: SlotKey): boolean {
+    if (fromSlotKey === toSlotKey) return false;
+    return combineSlotIntoTarget(this.stacks, fromSlotKey, toSlotKey).kind === "combined";
+  }
+
+  private combineSlots(fromSlotKey: SlotKey, toSlotKey: SlotKey): void {
+    if (this.saving || this.torndown || !this.view) return;
+    if (this.editing) this.flushPendingAliases(false);
+    const outcome = combineSlotIntoTarget(this.stacks, fromSlotKey, toSlotKey);
+    if (outcome.kind !== "combined") {
+      if (outcome.reason === "cap") {
+        this.setHeaderNotice(`At most ${WORKSPACE_STACK_MEMBER_CAP} sessions can be stacked in one workspace.`);
+      }
+      return;
+    }
+    const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+    const fromEntry = leafEntries(base).find((candidate) => candidate.key === fromSlotKey);
+    if (!fromEntry) return;
+    if (fromEntry.leaf.aliasHint || fromEntry.leaf.role) {
+      this.stackedLeafMeta.set(fromSlotKey, Object.freeze({
+        ...(fromEntry.leaf.aliasHint ? { aliasHint: fromEntry.leaf.aliasHint } : {}),
+        ...(fromEntry.leaf.role ? { role: fromEntry.leaf.role } : {}),
+      }));
+    }
+    const removedLive = removeLeaf(base, fromEntry.path);
+    if (!removedLive.ok) {
+      this.setHeaderNotice(workspaceRefusalMessage(removedLive.refusal));
+      return;
+    }
+    const savedBefore = !this.editing && this.record ? this.effectiveWorkspaceSnapshot(this.record).tree : undefined;
+    this.pushUndo(base, savedBefore);
+    this.setHeaderNotice("");
+
+    // Park departing slot's live controller into Warm tab pool BEFORE removing its cell
+    // so flipping into `toSlotKey` reuses its exact live WebSocket with 0 ms reconnect!
+    // If `toSlotKey` is sleeping, retire incoming sockets immediately so Wake never hits lease_held.
+    const destSleeping = this.isKeySleeping(toSlotKey);
+    const fromMembers = slotMembers(this.stacks, fromSlotKey);
+    const fromPane = this.panes.get(fromSlotKey);
+    if (fromPane) this.parkPaneControllerIntoTabPool(fromPane, destSleeping);
+    if (destSleeping) {
+      const movingKeys = new Set(fromMembers.map(sessionKey));
+      this.retireParkedMatching((entry) => movingKeys.has(sessionKey(this.paneLiveSelector(entry.pane))));
+    }
+
+    this.stacks = outcome.state;
+    this.persistStacks();
+    this.applyLiveTree(removedLive.value, false);
+
+    const toPane = this.panes.get(toSlotKey);
+    if (toPane) {
+      if (sessionKey(toPane.activeSession) !== sessionKey(outcome.nextActive)) {
+        this.parkPaneControllerIntoTabPool(toPane, destSleeping);
+        this.mountOrAttachSessionInSlot(toPane, outcome.nextActive, true);
+      } else {
+        this.renderAllSlotTabs();
+      }
+    }
+
+    if (this.editing) {
+      this.draft = this.workingTree;
+      if (this.editSession) this.editSession.sessionMutated = true;
+      this.renderEditor();
+      this.scheduleEditSave(250);
+    } else if (savedBefore) {
+      const savedFrom = leafEntries(savedBefore).find((candidate) => candidate.key === fromSlotKey);
+      const durableRemoved = savedFrom ? removeLeaf(savedBefore, savedFrom.path) : undefined;
+      const durableTree = durableRemoved?.ok
+        ? durableRemoved.value
+        : applyStoredWeights(removedLive.value, extractSplitWeights(savedBefore));
+      this.commitStructuralSave(durableTree, 250);
+    }
+  }
+
+  private swapPanes(fromKey: string, toKey: string): void {
+    if (this.saving || this.torndown || !this.view) return;
+    if (this.editing) this.flushPendingAliases(false);
+    const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+    const moved = moveLeaf(base, fromKey, toKey, "center");
+    if (!moved.ok) {
+      this.setHeaderNotice(workspaceRefusalMessage(moved.refusal));
+      return;
+    }
+    const savedBefore = !this.editing && this.record ? this.effectiveWorkspaceSnapshot(this.record).tree : undefined;
+    this.pushUndo(base, savedBefore);
+    this.setHeaderNotice("");
+    this.applyLiveTree(moved.value, false);
+    if (this.editing) {
+      this.draft = this.workingTree;
+      if (this.editSession) this.editSession.sessionMutated = true;
+      this.renderEditor();
+      this.scheduleEditSave(250);
+    } else if (savedBefore) {
+      const durableMoved = moveLeaf(savedBefore, fromKey, toKey, "center");
+      const durableTree = durableMoved.ok
+        ? durableMoved.value
+        : applyStoredWeights(moved.value, extractSplitWeights(savedBefore));
+      this.commitStructuralSave(durableTree, 250);
+    }
+  }
+
+  private canDropTabOnSlot(fromSlotKey: SlotKey, memberKey: string, toSlotKey: SlotKey, zone: DockZone): boolean {
+    if (this.saving || this.torndown || !this.view) return false;
+    const fromStack = this.stacks.get(fromSlotKey);
+    if (!fromStack || !fromStack.members.some((sel) => sessionKey(sel) === memberKey)) return false;
+    if (zone === "center") {
+      return fromSlotKey !== toSlotKey && this.stacks.has(toSlotKey);
+    }
+    if (fromStack.members.length < 2) return false;
+    const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+    const entries = leafEntries(base);
+    if (entries.length >= PANE_CAP) return false;
+    const targetEntry = entries.find((entry) => entry.key === toSlotKey);
+    if (!targetEntry) return false;
+    const direction: SplitDirection = zone === "left" || zone === "right" ? "row" : "column";
+    const position = zone === "left" || zone === "top" ? "before" : "after";
+    const tabSel = fromStack.members.find((sel) => sessionKey(sel) === memberKey)!;
+    // Preview tree with anchor promotion if needed.
+    let previewTree = base;
+    if (memberKey === fromSlotKey) {
+      const remaining = fromStack.members.filter((sel) => sessionKey(sel) !== memberKey);
+      const fromEntry = entries.find((entry) => entry.key === fromSlotKey);
+      if (!fromEntry || remaining.length === 0) return false;
+      const promoted = replaceLeafSession(base, fromEntry.path, remaining[0]!);
+      if (!promoted.ok) return false;
+      previewTree = promoted.value;
+    }
+    const nextTargetKey = toSlotKey === fromSlotKey && memberKey === fromSlotKey
+      ? sessionKey(fromStack.members.find((sel) => sessionKey(sel) !== memberKey)!)
+      : toSlotKey;
+    const nextTargetEntry = leafEntries(previewTree).find((entry) => entry.key === nextTargetKey);
+    if (!nextTargetEntry) return false;
+    return splitLeaf(previewTree, nextTargetEntry.path, direction, leaf(tabSel), position).ok;
+  }
+
+  private dropTabOnSlot(fromSlotKey: SlotKey, memberKey: string, toSlotKey: SlotKey, zone: DockZone): void {
+    if (zone === "center") {
+      this.moveTabToSlot(fromSlotKey, memberKey, toSlotKey);
+      return;
+    }
+    this.splitTabOut(fromSlotKey, memberKey, toSlotKey, zone);
+  }
+
+  private moveTabToSlot(fromSlotKey: SlotKey, memberKey: string, toSlotKey: SlotKey, beforeKey?: string): void {
+    if (this.saving || this.torndown || !this.view) return;
+    const initialToPane = this.panes.get(toSlotKey);
+    const destSleeping = this.isKeySleeping(toSlotKey);
+    const initialFromPane = this.panes.get(fromSlotKey);
+    const runMove = (): void => {
+      if (this.saving || this.torndown || !this.view) return;
+      if (this.editing) this.flushPendingAliases(false);
+      const outcome = moveTabBetweenSlots(this.stacks, fromSlotKey, memberKey, toSlotKey, beforeKey);
+      if (outcome.kind !== "moved") return;
+
+      const curDestSleeping = this.isKeySleeping(toSlotKey);
+      const fromPane = this.panes.get(fromSlotKey);
+      const wasActiveInFrom = fromPane !== undefined && sessionKey(fromPane.activeSession) === memberKey;
+      if (fromPane && wasActiveInFrom) {
+        this.parkPaneControllerIntoTabPool(fromPane, curDestSleeping);
+      }
+      if (curDestSleeping) {
+        this.retireParkedMatching((entry) => sessionKey(this.paneLiveSelector(entry.pane)) === memberKey);
+      }
+
+      const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+      const savedBefore = !this.editing && this.record ? this.effectiveWorkspaceSnapshot(this.record).tree : undefined;
+
+      if (outcome.collapseFromSlot) {
+        const fromEntry = leafEntries(base).find((entry) => entry.key === fromSlotKey);
+        if (!fromEntry) return;
+        const removedLive = removeLeaf(base, fromEntry.path);
+        if (!removedLive.ok) {
+          this.setHeaderNotice(workspaceRefusalMessage(removedLive.refusal));
+          return;
+        }
+        this.pushUndo(base, savedBefore);
+        this.stacks = outcome.state;
+        this.persistStacks();
+        this.applyLiveTree(removedLive.value, false);
+        if (this.editing) {
+          this.draft = this.workingTree;
+          if (this.editSession) this.editSession.sessionMutated = true;
+          this.renderEditor();
+          this.scheduleEditSave(250);
+        } else if (savedBefore) {
+          const savedFrom = leafEntries(savedBefore).find((entry) => entry.key === fromSlotKey);
+          const durableRemoved = savedFrom ? removeLeaf(savedBefore, savedFrom.path) : undefined;
+          const durableTree = durableRemoved?.ok
+            ? durableRemoved.value
+            : applyStoredWeights(removedLive.value, extractSplitWeights(savedBefore));
+          this.commitStructuralSave(durableTree, 250);
+        }
+      } else if (outcome.promoteAnchor) {
+        const fromEntry = leafEntries(base).find((entry) => entry.key === fromSlotKey);
+        if (!fromEntry) return;
+        if (fromEntry.leaf.aliasHint || fromEntry.leaf.role) {
+          this.stackedLeafMeta.set(fromSlotKey, Object.freeze({
+            ...(fromEntry.leaf.aliasHint ? { aliasHint: fromEntry.leaf.aliasHint } : {}),
+            ...(fromEntry.leaf.role ? { role: fromEntry.leaf.role } : {}),
+          }));
+        }
+        const replacedLive = replaceLeafSession(base, fromEntry.path, outcome.promoteAnchor.newAnchor, false);
+        if (!replacedLive.ok) {
+          this.setHeaderNotice(workspaceRefusalMessage(replacedLive.refusal));
+          return;
+        }
+        this.pushUndo(base, savedBefore, { oldSlotKey: outcome.promoteAnchor.oldSlotKey, newSlotKey: outcome.promoteAnchor.newSlotKey });
+        migrateSingleWorkspaceDeviceStateForLeafPromotion(
+          this.currentSleepScope(),
+          this.record?.workspaceId,
+          outcome.promoteAnchor.oldSlotKey,
+          outcome.promoteAnchor.newSlotKey,
+          this.win,
+        );
+        this.stacks = outcome.state;
+        this.persistStacks();
+        const nextLeaf = leafEntries(replacedLive.value).find((entry) => entry.key === outcome.promoteAnchor!.newSlotKey)?.leaf;
+        if (fromPane && nextLeaf && this.view.rekeyCell(outcome.promoteAnchor.oldSlotKey, outcome.promoteAnchor.newSlotKey, nextLeaf)) {
+          this.panes.delete(outcome.promoteAnchor.oldSlotKey);
+          fromPane.leaf = nextLeaf;
+          this.panes.set(outcome.promoteAnchor.newSlotKey, fromPane);
+          if (this.designated === outcome.promoteAnchor.oldSlotKey) this.designated = outcome.promoteAnchor.newSlotKey;
+          this.workingTree = replacedLive.value;
+          this.persistScratchIfActive(replacedLive.value);
+          this.updateViewPreservingScroll(replacedLive.value);
+        }
+        if (fromPane && wasActiveInFrom) {
+          const nextFromSel = slotActiveSelector(this.stacks, outcome.promoteAnchor.newSlotKey) ?? outcome.promoteAnchor.newAnchor;
+          this.mountOrAttachSessionInSlot(fromPane, nextFromSel, false);
+        }
+        if (this.editing) {
+          this.draft = this.workingTree;
+          if (this.editSession) this.editSession.sessionMutated = true;
+          this.renderEditor();
+          this.scheduleEditSave(250);
+        } else if (savedBefore) {
+          const savedFrom = leafEntries(savedBefore).find((entry) => entry.key === fromSlotKey);
+          const durableReplaced = savedFrom ? replaceLeafSession(savedBefore, savedFrom.path, outcome.promoteAnchor.newAnchor, false) : undefined;
+          const durableTree = durableReplaced?.ok
+            ? durableReplaced.value
+            : applyStoredWeights(replacedLive.value, extractSplitWeights(savedBefore));
+          this.commitStructuralSave(durableTree, 250);
+        }
+      } else {
+        this.stacks = outcome.state;
+        this.persistStacks();
+        if (fromPane && wasActiveInFrom) {
+          const nextFromSel = slotActiveSelector(this.stacks, fromSlotKey) ?? fromPane.leaf.session;
+          this.mountOrAttachSessionInSlot(fromPane, nextFromSel, false);
+        }
+      }
+
+      const toPane = this.panes.get(toSlotKey);
+      if (toPane) {
+        this.parkPaneControllerIntoTabPool(toPane, curDestSleeping);
+        this.mountOrAttachSessionInSlot(toPane, outcome.tab, true);
+      }
+    };
+    const guardTo = (): void => {
+      if (initialToPane) {
+        this.guardPaneVolatileComposerBeforeDispose(initialToPane, destSleeping, "switch", undefined, runMove);
+      } else {
+        runMove();
+      }
+    };
+    if (initialFromPane && sessionKey(initialFromPane.activeSession) === memberKey) {
+      this.guardPaneVolatileComposerBeforeDispose(initialFromPane, destSleeping, "switch", undefined, guardTo);
+    } else {
+      guardTo();
+    }
+  }
+
+  private splitTabOut(slotKey: SlotKey, memberKey: string, targetSlotKey: SlotKey, edge: Exclude<DockZone, "center">): void {
+    if (this.saving || this.torndown || !this.view) return;
+    const initialFromPane = this.panes.get(slotKey);
+    if (initialFromPane && sessionKey(initialFromPane.activeSession) === memberKey) {
+      this.guardPaneVolatileComposerBeforeDispose(initialFromPane, false, "switch", undefined, () => {
+        this.splitTabOutNow(slotKey, memberKey, targetSlotKey, edge);
+      });
+      return;
+    }
+    this.splitTabOutNow(slotKey, memberKey, targetSlotKey, edge);
+  }
+
+  private splitTabOutNow(slotKey: SlotKey, memberKey: string, targetSlotKey: SlotKey, edge: Exclude<DockZone, "center">): void {
+    if (this.saving || this.torndown || !this.view) return;
+    if (this.editing) this.flushPendingAliases(false);
+    const outcome = splitTabOutOfSlot(this.stacks, slotKey, memberKey);
+    if (outcome.kind !== "split_out") return;
+
+    const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
+    let nextTree = base;
+    let effectiveTargetKey = targetSlotKey;
+    const savedMeta = this.stackedLeafMeta.get(memberKey);
+    let carriedAliasHint = savedMeta?.aliasHint;
+    let carriedRole = savedMeta?.role;
+    if (outcome.promoteAnchor) {
+      const fromEntry = leafEntries(base).find((entry) => entry.key === slotKey);
+      if (!fromEntry) return;
+      carriedAliasHint = fromEntry.leaf.aliasHint ?? carriedAliasHint;
+      carriedRole = fromEntry.leaf.role ?? carriedRole;
+      const promoted = replaceLeafSession(base, fromEntry.path, outcome.promoteAnchor.newAnchor, false);
+      if (!promoted.ok) {
+        this.setHeaderNotice(workspaceRefusalMessage(promoted.refusal));
+        return;
+      }
+      nextTree = promoted.value;
+      if (effectiveTargetKey === slotKey) effectiveTargetKey = outcome.promoteAnchor.newSlotKey;
+    }
+
+    const direction: SplitDirection = edge === "left" || edge === "right" ? "row" : "column";
+    const position = edge === "left" || edge === "top" ? "before" : "after";
+    const targetEntry = leafEntries(nextTree).find((entry) => entry.key === effectiveTargetKey);
+    if (!targetEntry) return;
+    const outgoingLeaf = leaf(outcome.tab, "offer", carriedAliasHint, carriedRole);
+    const splitResult = splitLeaf(nextTree, targetEntry.path, direction, outgoingLeaf, position);
+    if (!splitResult.ok) {
+      this.setHeaderNotice(workspaceRefusalMessage(splitResult.refusal));
+      return;
+    }
+    this.stackedLeafMeta.delete(memberKey);
+
+    const savedBefore = !this.editing && this.record ? this.effectiveWorkspaceSnapshot(this.record).tree : undefined;
+    this.pushUndo(
+      base,
+      savedBefore,
+      outcome.promoteAnchor
+        ? { oldSlotKey: outcome.promoteAnchor.oldSlotKey, newSlotKey: outcome.promoteAnchor.newSlotKey }
+        : undefined,
+    );
+    this.setHeaderNotice("");
+
+    const fromPane = this.panes.get(slotKey);
+    const wasActiveInFrom = fromPane !== undefined && sessionKey(fromPane.activeSession) === memberKey;
+    if (fromPane && wasActiveInFrom) {
+      this.parkPaneControllerIntoTabPool(fromPane, false);
+    }
+    if (outcome.promoteAnchor) {
+      migrateSingleWorkspaceDeviceStateForLeafPromotion(
+        this.currentSleepScope(),
+        this.record?.workspaceId,
+        outcome.promoteAnchor.oldSlotKey,
+        outcome.promoteAnchor.newSlotKey,
+        this.win,
+      );
+      const promotedLeaf = leafEntries(splitResult.value).find((e) => e.key === outcome.promoteAnchor!.newSlotKey)?.leaf;
+      if (fromPane && promotedLeaf && this.view.rekeyCell(outcome.promoteAnchor.oldSlotKey, outcome.promoteAnchor.newSlotKey, promotedLeaf)) {
+        this.panes.delete(outcome.promoteAnchor.oldSlotKey);
+        fromPane.leaf = promotedLeaf;
+        this.panes.set(outcome.promoteAnchor.newSlotKey, fromPane);
+        if (this.designated === outcome.promoteAnchor.oldSlotKey) this.designated = outcome.promoteAnchor.newSlotKey;
+      }
+    }
+
+    this.stacks = outcome.state;
+    this.persistStacks();
+    this.setWorkspaceZoom(undefined);
+    this.applyLiveTree(splitResult.value, false);
+
+    const survivingKey = outcome.promoteAnchor ? outcome.promoteAnchor.newSlotKey : slotKey;
+    const survivingPane = this.panes.get(survivingKey);
+    if (survivingPane && wasActiveInFrom) {
+      const nextSurvivingSel = slotActiveSelector(this.stacks, survivingKey) ?? survivingPane.leaf.session;
+      if (!sameSession(survivingPane.activeSession, nextSurvivingSel) || survivingPane.controller === undefined) {
+        this.mountOrAttachSessionInSlot(survivingPane, nextSurvivingSel, false);
+      }
+    }
+
+    const newKey = sessionKey(outcome.tab);
+    this.designated = newKey;
+    this.engageComposer("workspace");
+    this.renderAllSlotTabs();
+    this.applyFocusMarks();
+    this.renderPanePicker();
+
+    if (this.editing) {
+      this.draft = this.workingTree;
+      if (this.editSession) this.editSession.sessionMutated = true;
+      this.renderEditor();
+      this.scheduleEditSave(250);
+    } else if (savedBefore) {
+      let durableBase = savedBefore;
+      let durableTargetKey = targetSlotKey;
+      if (outcome.promoteAnchor) {
+        const savedFrom = leafEntries(durableBase).find((e) => e.key === slotKey);
+        const dp = savedFrom ? replaceLeafSession(durableBase, savedFrom.path, outcome.promoteAnchor.newAnchor, false) : undefined;
+        if (dp?.ok) {
+          durableBase = dp.value;
+          if (durableTargetKey === slotKey) durableTargetKey = outcome.promoteAnchor.newSlotKey;
+        }
+      }
+      const savedTarget = leafEntries(durableBase).find((e) => e.key === durableTargetKey);
+      const durableSplit = savedTarget ? splitLeaf(durableBase, savedTarget.path, direction, outgoingLeaf, position) : undefined;
+      const durableTree = durableSplit?.ok
+        ? durableSplit.value
+        : applyStoredWeights(splitResult.value, extractSplitWeights(savedBefore));
+      this.commitStructuralSave(durableTree, 250);
+    }
+  }
+
   private dockPane(fromKey: string, toKey: string, zone: DockZone): void {
     if (this.saving || this.torndown || !this.view) return;
+    if (zone === "center") {
+      this.combineSlots(fromKey, toKey);
+      return;
+    }
     if (this.editing) this.flushPendingAliases(false);
     const base = (this.editing && this.draft) ? this.draft : (this.workingTree ?? this.view.tree());
     const moved = moveLeaf(base, fromKey, toKey, zone);
@@ -6497,6 +7739,11 @@ export class WorkspacePage {
     if (entries.length >= PANE_CAP) return false;
     const selector: SessionSelector = Object.freeze({ realm: target.realm, server: target.server, name: target.name });
     if (entries.some((entry) => sameSession(entry.leaf.session, selector))) return false;
+    if (workspaceHasSelector(this.stacks, selector)) return false;
+    for (const other of this.panes.values()) {
+      if (other.identity && sameSession(other.identity.selector, selector)) return false;
+    }
+    if (totalWorkspaceMemberCount(this.stacks) >= WORKSPACE_STACK_MEMBER_CAP) return false;
     const current = entries.find((entry) => entry.key === pane.cell.key);
     if (!current) return false;
     return splitLeaf(base, current.path, direction, leaf(selector), "after").ok;
@@ -6554,7 +7801,38 @@ export class WorkspacePage {
     const previous = this.undoStack.pop();
     if (!previous) return;
     this.setHeaderNotice("");
+    if (previous.promotion) {
+      // Reverse the single-workspace sleep/divider promotion migration BEFORE
+      // applyLiveTree reads sleeping keys so a sleeping stacked slot stays asleep
+      // and never auto-attaches or displaces a foreign holder!
+      migrateSingleWorkspaceDeviceStateForLeafPromotion(
+        this.currentSleepScope(),
+        this.record?.workspaceId,
+        previous.promotion.newSlotKey,
+        previous.promotion.oldSlotKey,
+        this.win,
+      );
+    }
+    const baseRestored = reconcileWorkspaceStacks(previous.liveTree, previous.stacks);
+    const nextStacks = mergeSurvivingExtraTabs(baseRestored, this.stacks);
+    // Park any surviving slot whose active controller belongs to a different session
+    // under the restored stacks BEFORE applyLiveTree so reparenting reuses every live socket.
+    for (const [slotKey, pane] of this.panes) {
+      const restoredActive = slotActiveSelector(nextStacks, slotKey);
+      if (restoredActive && sessionKey(pane.activeSession) !== sessionKey(restoredActive)) {
+        this.parkPaneControllerIntoTabPool(pane, false);
+      }
+    }
+    this.stacks = nextStacks;
+    this.persistStacks();
     this.applyLiveTree(previous.liveTree, true);
+    for (const [slotKey, pane] of this.panes) {
+      const restoredActive = slotActiveSelector(this.stacks, slotKey);
+      if (restoredActive && sessionKey(pane.activeSession) !== sessionKey(restoredActive)) {
+        this.mountOrAttachSessionInSlot(pane, restoredActive, false);
+      }
+    }
+    this.renderAllSlotTabs();
     if (this.editing) {
       this.draft = this.workingTree;
       this.pendingAliases.clear();
@@ -6686,6 +7964,21 @@ export class WorkspacePage {
         return;
       }
     }
+    if (snap) {
+      for (const [slotKey, stack] of this.stacks.entries()) {
+        const hit = stack.members.some((member) => {
+          const r = resolveLeaf(snap, member);
+          return r.kind === "resolved" && r.identity.incarnationKey === target.scope;
+        });
+        if (hit) {
+          const pane = this.panes.get(slotKey);
+          if (pane) {
+            pane.cell.element.dataset.wsAgentPreview = "true";
+            return;
+          }
+        }
+      }
+    }
     if (target.workspaceId) {
       const tab = this.workspaceTabNodes.get(target.workspaceId);
       if (tab && tab.dataset.wsCurrent !== "true") {
@@ -6736,10 +8029,35 @@ export class WorkspacePage {
     }
     const nextSelector = pane.identity.selector;
     const newKey = sessionKey(nextSelector);
+    const slotKey = pane.cell.key;
+    const activeKey = sessionKey(pane.activeSession);
+    // If switched while viewing a non-anchor stacked tab, replace that member
+    // in the local stack without overwriting the slot's saved anchor leaf!
+    if (activeKey !== slotKey) {
+      const nextStacks = replaceMemberInSlot(this.stacks, slotKey, activeKey, nextSelector);
+      if (!nextStacks) {
+        this.setHeaderNotice("That session is already open in this workspace.");
+        this.renderPanePicker();
+        return;
+      }
+      this.retireParkedMatching((entry) => entry.poolKey === newKey || entry.pane.identity?.incarnationKey === pane.identity?.incarnationKey);
+      this.stacks = nextStacks;
+      this.persistStacks();
+      this.propagateUndoStackReplace(slotKey, activeKey, nextSelector);
+      pane.activeSession = nextSelector;
+      pane.cell.setActiveSession(nextSelector);
+      pane.cell.setSwitched(false);
+      this.syncPaneIdentity(pane);
+      this.renderAllSlotTabs();
+      this.renderPanePicker();
+      this.setHeaderNotice("");
+      return;
+    }
+
     const liveBefore = this.workingTree ?? this.view.tree();
     const savedBefore = this.effectiveWorkspaceSnapshot(record).tree;
-    const liveEntry = leafEntries(liveBefore).find((candidate) => candidate.key === pane.cell.key);
-    const savedEntry = leafEntries(savedBefore).find((candidate) => candidate.key === pane.cell.key);
+    const liveEntry = leafEntries(liveBefore).find((candidate) => candidate.key === slotKey);
+    const savedEntry = leafEntries(savedBefore).find((candidate) => candidate.key === slotKey);
     if (!liveEntry || !savedEntry) return;
     const replacedDurable = replaceLeafSession(savedBefore, savedEntry.path, nextSelector);
     if (!replacedDurable.ok) {
@@ -6753,9 +8071,13 @@ export class WorkspacePage {
       this.renderPanePicker();
       return;
     }
-    this.retireParkedMatching((entry) => entry.poolKey === newKey || entry.pane.identity?.incarnationKey === pane.identity?.incarnationKey);
-    if (!this.rekeySwitchedPaneInPlace(pane, replacedLive.value, newKey)) return;
+    // Capture Undo BEFORE re-keying so Undo preserves the pre-switch slot stacks!
     this.pushUndo(liveBefore, savedBefore);
+    this.retireParkedMatching((entry) => entry.poolKey === newKey || entry.pane.identity?.incarnationKey === pane.identity?.incarnationKey);
+    if (!this.rekeySwitchedPaneInPlace(pane, replacedLive.value, newKey)) {
+      this.undoStack.pop();
+      return;
+    }
     this.setHeaderNotice("");
     this.commitStructuralSave(replacedDurable.value, 0);
   }
@@ -7256,6 +8578,8 @@ export class WorkspacePage {
         sourceStorage: safeLocalStorage(this.win) ?? null,
         targetStorage: safeLocalStorage(this.win) ?? null,
       });
+      migrateSleepingPanePreferences({ kind: "saved", id: record.workspaceId }, { kind: "saved", id: created.workspaceId }, this.win);
+      migrateWorkspaceStacks({ kind: "saved", id: record.workspaceId }, { kind: "saved", id: created.workspaceId }, this.win);
       for (const pane of this.panes.values()) {
         pane.controller?.setFontScopeContext(newFontContext, { carry: true });
       }
@@ -7600,11 +8924,13 @@ export class WorkspacePage {
     const current = this.workingTree ?? this.view.tree();
     const entryDurable = this.effectiveWorkspaceSnapshot(record);
     const entryDeviceWeights = readDeviceWeights(safeLocalStorage(this.win), record.workspaceId);
+    const entryStacks = serializeWorkspaceStacks(this.stacks);
     this.editSession = {
       workspaceId: record.workspaceId,
       entryDurable,
       entryLive: current,
       entryDeviceWeights,
+      ...(Object.keys(entryStacks).length > 0 ? { entryStacks } : {}),
       sessionMutated: false,
       revertedInSession: false,
       savedInSession: false,
@@ -7706,8 +9032,12 @@ export class WorkspacePage {
     if (this.workingTree) this.pushUndo(this.workingTree);
 
     // Restore live view (resurrecting parked panes that belong in entryLive and
-    // retiring non-entry panes synchronously so sockets never exceed PANE_CAP).
+    // retiring non-entry panes synchronously so sockets never exceed PANE_CAP)
+    // AND restore the stacked tabs snapshot from Edit entry!
+    this.stacks = reconcileWorkspaceStacks(session.entryLive, session.entryStacks);
+    this.persistStacks();
     this.applyLiveTree(session.entryLive, false);
+    this.renderAllSlotTabs();
     writeAllDeviceWeights(safeLocalStorage(this.win), session.workspaceId, session.entryDeviceWeights);
 
     this.draft = session.entryLive;
@@ -7767,13 +9097,46 @@ export class WorkspacePage {
     return Object.freeze({ ok: true });
   }
 
-  private applyDraft(result: WorkspaceResult<WorkspaceNode>, opts?: Readonly<{ skipMutatedMark?: boolean; delayMs?: number }>): boolean {
+  private applyDraft(
+    result: WorkspaceResult<WorkspaceNode>,
+    opts?: Readonly<{ skipMutatedMark?: boolean; delayMs?: number; nextStacks?: WorkspaceStacksState }>,
+  ): boolean {
     if (this.saving) return false;
     if (!result.ok) {
       if (this.editorStatus) this.editorStatus.textContent = workspaceRefusalMessage(result.refusal);
       return false;
     }
+    const currentTree = this.draft ?? this.workingTree;
+    const currentLeafKeys = new Set(currentTree ? leafEntries(currentTree).map((e) => e.key) : []);
+    const nextLeafKeys = new Set(leafEntries(result.value).map((e) => e.key));
+    for (const addedKey of nextLeafKeys) {
+      if (currentLeafKeys.has(addedKey)) continue;
+      for (const [paneKey, pane] of this.panes.entries()) {
+        if (paneKey !== addedKey && nextLeafKeys.has(paneKey) && pane.identity && sessionKey(pane.identity.selector) === addedKey) {
+          if (this.editorStatus) this.editorStatus.textContent = "That session is already open in a switched pane.";
+          return false;
+        }
+      }
+    }
+    // Central member-cap validation: count unique sessions across target leaves
+    // plus surviving slots' extra stacked tabs so Edit mutations never silently
+    // drop an existing 12th tab.
+    const candidateStacks = opts?.nextStacks ?? this.stacks;
+    const projectedMembers = new Set<string>(nextLeafKeys);
+    for (const [slotKey, stack] of candidateStacks.entries()) {
+      if (!nextLeafKeys.has(slotKey)) continue;
+      for (const member of stack.members) projectedMembers.add(sessionKey(member));
+    }
+    if (projectedMembers.size > WORKSPACE_STACK_MEMBER_CAP) {
+      if (this.editorStatus) {
+        this.editorStatus.textContent = `At most ${WORKSPACE_STACK_MEMBER_CAP} sessions can be open in one workspace — remove a stacked tab first.`;
+      }
+      return false;
+    }
     if (this.workingTree) this.pushUndo(this.workingTree);
+    if (opts?.nextStacks) {
+      this.stacks = opts.nextStacks;
+    }
     this.draft = result.value;
     // One live working tree: reflect additions, removals (with bounded hidden
     // tombstones so accidental uncheck + Add back/Undo costs zero reconnect),
@@ -7852,9 +9215,18 @@ export class WorkspacePage {
 
   private availableSessions(tree: WorkspaceNode): readonly SessionSelector[] {
     const selected = leafEntries(tree).map((entry) => entry.leaf.session);
+    const switchedLive = new Set<string>();
+    for (const pane of this.panes.values()) {
+      if (pane.identity && this.paneIsSwitched(pane)) {
+        switchedLive.add(sessionKey(pane.identity.selector));
+      }
+    }
     return this.openableSessionsSorted()
       .map((session) => Object.freeze({ realm: session.realm, server: session.server, name: session.name }))
-      .filter((selector) => !selected.some((candidate) => sameSession(candidate, selector)));
+      .filter((selector) =>
+        !selected.some((candidate) => sameSession(candidate, selector))
+        && !workspaceHasSelector(this.stacks, selector)
+        && !switchedLive.has(sessionKey(selector)));
   }
 
   private sessionPicker(candidates: readonly SessionSelector[], label: string): HTMLSelectElement {
@@ -8044,6 +9416,20 @@ export class WorkspacePage {
       diagramBox.append(presetBar);
     }
 
+    const atMemberCap = totalWorkspaceMemberCount(this.stacks) >= WORKSPACE_STACK_MEMBER_CAP;
+    const isAlreadyStacked = (key: string): boolean => {
+      for (const stack of this.stacks.values()) {
+        if (stack.members.some((m) => sessionKey(m) === key)) return true;
+      }
+      return false;
+    };
+    const switchedLiveKeys = new Set<string>();
+    for (const pane of this.panes.values()) {
+      if (pane.identity && this.paneIsSwitched(pane)) {
+        switchedLiveKeys.add(sessionKey(pane.identity.selector));
+      }
+    }
+
     const removedBar = element("div", "ws-editor__removed");
     removedBar.hidden = removedLeaves.length === 0;
     if (removedLeaves.length > 0) {
@@ -8052,7 +9438,7 @@ export class WorkspacePage {
         const chip = element("span", "ws-editor__removed-chip");
         const label = removed.leaf.aliasHint ?? globalAliasForSelector(snapshot, removed.leaf.session) ?? removed.leaf.session.name;
         chip.append(element("span", undefined, label));
-        if (draftEntries.length < PANE_CAP) {
+        if (draftEntries.length < PANE_CAP && (!atMemberCap || isAlreadyStacked(removed.key)) && !switchedLiveKeys.has(removed.key)) {
           const addBack = element("button", "ws-editor__undo-remove", "Add back");
           addBack.type = "button";
           addBack.addEventListener("click", () => {
@@ -8121,7 +9507,14 @@ export class WorkspacePage {
       box.type = "checkbox";
       box.dataset.wsSessionKey = opt.key;
       box.checked = checked;
-      box.disabled = (checked && draftEntries.length <= 1) || (!checked && draftEntries.length >= PANE_CAP);
+      const capBlocksAdd = !checked && atMemberCap && !isAlreadyStacked(opt.key);
+      const switchedBlocksAdd = !checked && switchedLiveKeys.has(opt.key);
+      box.disabled = (checked && draftEntries.length <= 1) || (!checked && draftEntries.length >= PANE_CAP) || capBlocksAdd || switchedBlocksAdd;
+      if (switchedBlocksAdd) {
+        chip.title = "Already open in a switched pane";
+      } else if (capBlocksAdd) {
+        chip.title = `At most ${WORKSPACE_STACK_MEMBER_CAP} sessions can be open in one workspace — remove a stacked tab first`;
+      }
       box.addEventListener("change", () => {
         this.flushPendingAliases(false);
         const currentDraft = this.draft ?? draft;
@@ -8275,7 +9668,13 @@ export class WorkspacePage {
       const livePane = this.panes.get(entry.key);
       if (livePane && this.paneIsSwitched(livePane) && livePane.identity) {
         const switchedSelector = livePane.identity.selector;
-        if (replaceLeafSession(draft, entry.path, switchedSelector).ok) {
+        const activeKey = sessionKey(livePane.activeSession);
+        const isNonAnchorTab = activeKey !== entry.key;
+        const canUseCurrent = isNonAnchorTab
+          ? replaceMemberInSlot(this.stacks, entry.key, activeKey, switchedSelector) !== undefined
+          : replaceLeafSession(draft, entry.path, switchedSelector).ok
+            && !workspaceHasSelector(this.stacks, switchedSelector);
+        if (canUseCurrent) {
           const switchedAlias = globalAliasForSelector(snapshot, switchedSelector);
           const switchedLabel = switchedAlias && switchedAlias !== switchedSelector.name
             ? `${switchedAlias} (${switchedSelector.name})`
@@ -8286,11 +9685,33 @@ export class WorkspacePage {
             this.flushPendingAliases(false);
             const currentPane = this.panes.get(entry.key);
             const currentSelector = currentPane && this.paneIsSwitched(currentPane) ? currentPane.identity?.selector : undefined;
-            if (!currentSelector) return;
+            if (!currentPane || !currentSelector) return;
+            const curActiveKey = sessionKey(currentPane.activeSession);
+            if (curActiveKey !== entry.key) {
+              const nextStacks = replaceMemberInSlot(this.stacks, entry.key, curActiveKey, currentSelector);
+              if (!nextStacks) {
+                if (this.editorStatus) this.editorStatus.textContent = "That session is already open in this workspace.";
+                return;
+              }
+              const newKey = sessionKey(currentSelector);
+              this.retireParkedMatching((e) => e.poolKey === newKey || e.pane.identity?.incarnationKey === currentPane.identity?.incarnationKey);
+              this.stacks = nextStacks;
+              this.persistStacks();
+              this.propagateUndoStackReplace(entry.key, curActiveKey, currentSelector);
+              currentPane.activeSession = currentSelector;
+              currentPane.cell.setActiveSession(currentSelector);
+              currentPane.cell.setSwitched(false);
+              this.syncPaneIdentity(currentPane);
+              this.renderAllSlotTabs();
+              this.renderPanePicker();
+              this.renderEditor();
+              return;
+            }
             const currentDraft = this.draft ?? draft;
             const currentEntry = leafEntries(currentDraft).find((candidate) => candidate.key === entry.key);
             if (!currentEntry) return;
-            this.applyDraft(replaceLeafSession(currentDraft, currentEntry.path, currentSelector));
+            const nextStacks = replaceAnchorInStacksState(this.stacks, entry.key, currentSelector);
+            this.applyDraft(replaceLeafSession(currentDraft, currentEntry.path, currentSelector), { nextStacks });
           });
           const switchRow = element("div", "ws-editor__pane-ops");
           switchRow.append(useCurrent);
@@ -8312,10 +9733,12 @@ export class WorkspacePage {
           this.flushPendingAliases(false);
           const currentDraft = this.draft ?? draft;
           const cur = leafEntries(currentDraft).find((c) => c.key === entry.key);
-          if (cur) this.applyDraft(replaceLeafSession(currentDraft, cur.path, selector));
+          if (!cur) return;
+          const nextStacks = replaceAnchorInStacksState(this.stacks, entry.key, selector);
+          this.applyDraft(replaceLeafSession(currentDraft, cur.path, selector), { nextStacks });
         });
         opsRow.append(replaceBtn);
-        if (draftEntries.length < PANE_CAP) {
+        if (draftEntries.length < PANE_CAP && !atMemberCap) {
           for (const [copy, direction] of [["Split beside", "row"], ["Split below", "column"]] as const) {
             const button = element("button", "ws-editor__split", copy);
             button.type = "button";
@@ -8566,55 +9989,89 @@ export class WorkspacePage {
       if (this.designated === oldKey) this.designated = newKey;
     }
 
-    // Resurrect any parked tombstones or Cool Pool entries that reappear in the
-    // target tree BEFORE checking cap so they reuse their exact cell and buffer.
-    // Explicitly sleeping keys never resurrect live/pooled controllers.
     const cachedSnapshot = this.inventory.latest();
     const claimedPool = new Set<string>();
     const restoredPooledPanes: Array<{ pane: PaneRuntime; parkedAt: number }> = [];
+    const detachedPoolRestores: Array<{ poolEntry: PooledPaneEntry; entry: LeafEntry; activeSel: SessionSelector }> = [];
+    const nextStacks = reconcileWorkspaceStacks(tree, serializeWorkspaceStacks(this.stacks));
+
+    // Park outgoing live panes (and any surviving pane whose currently mounted
+    // controller belongs to an incoming leaf or different active tab) BEFORE
+    // searching the pool so Undo after anchor removal and Edit promotions reuse
+    // exact live sockets with zero control_displaced reconnects!
+    const incomingActiveKeys = new Set<string>();
+    for (const entry of verdict.value) {
+      const activeSel = slotActiveSelector(nextStacks, entry.key) ?? entry.leaf.session;
+      incomingActiveKeys.add(sessionKey(activeSel));
+    }
+    const nowForPark = Date.now();
+    for (const [oldKey, pane] of Array.from(this.panes.entries())) {
+      if (!pane.controller || pane.controller.state().disposed) continue;
+      if (!nextByKey.has(oldKey)) {
+        const liveKey = sessionKey(this.paneLiveSelector(pane));
+        const neededByIncoming = incomingActiveKeys.has(liveKey) || workspaceHasSelector(nextStacks, this.paneLiveSelector(pane));
+        if (neededByIncoming && !parkRemoved) {
+          this.parkPaneControllerIntoTabPool(pane, false);
+          continue;
+        }
+        if (parkRemoved) {
+          if (neededByIncoming) {
+            this.parkPaneControllerIntoTabPool(pane, false);
+            view.retireCell(oldKey);
+            this.panes.delete(oldKey);
+            if (this.designated === oldKey) this.designated = undefined;
+            continue;
+          }
+          const poolKey = pane.identity?.incarnationKey ?? oldKey;
+          const stale = this.parkedPanes.get(poolKey);
+          if (stale) this.retireParkedEntry(poolKey, stale);
+          pane.controller.setPresented(false);
+          pane.controller.cancelPendingAuthority();
+          if (view.parkCell(oldKey, poolKey)) {
+            this.panes.delete(oldKey);
+            this.parkedPanes.set(poolKey, { poolKey, origin: "undo", pane, lastUsedAt: nowForPark, warm: true });
+            if (this.designated === oldKey) this.designated = undefined;
+          }
+        }
+      } else {
+        const nextActiveSel = slotActiveSelector(nextStacks, oldKey) ?? nextByKey.get(oldKey)!.leaf.session;
+        if (!sameSession(pane.activeSession, nextActiveSel) && incomingActiveKeys.has(sessionKey(this.paneLiveSelector(pane)))) {
+          this.parkPaneControllerIntoTabPool(pane, false);
+        }
+      }
+    }
+
+    // Resurrect any parked tombstones or Warm/Cool Pool entries that appear in
+    // the target tree BEFORE checking cap so they reuse their exact cell and socket.
+    // Explicitly sleeping keys never resurrect live/pooled controllers.
     for (const entry of verdict.value) {
       if (this.panes.has(entry.key) || currentSleepingKeys.has(entry.key)) continue;
-      const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, entry.leaf.session) : undefined;
+      const activeSel = slotActiveSelector(nextStacks, entry.key) ?? entry.leaf.session;
+      const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, activeSel) : undefined;
       const targetIncarnation = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
       const directUndo = this.parkedPanes.get(entry.key);
       const matched = (directUndo && !claimedPool.has(directUndo.poolKey))
         ? directUndo
-        : this.findReusablePoolEntry(entry.leaf.session, targetIncarnation, claimedPool);
+        : this.findReusablePoolEntry(activeSel, targetIncarnation, claimedPool);
       if (!matched) continue;
       claimedPool.add(matched.poolKey);
       this.clearWarmTimer(matched);
       this.parkedPanes.delete(matched.poolKey);
+      if (matched.detachedHost) {
+        detachedPoolRestores.push({ poolEntry: matched, entry, activeSel });
+        continue;
+      }
       const restoredCell = view.restoreParkedCell(matched.poolKey, entry.key, entry.leaf);
       if (!restoredCell) {
         matched.pane.controller?.dispose("retired");
         continue;
       }
       const pane = matched.pane;
-      this.syncPaneAnchorLeaf(pane, entry.leaf);
+      pane.leaf = entry.leaf;
+      pane.activeSession = activeSel;
+      pane.cell.setActiveSession(activeSel);
       this.panes.set(entry.key, pane);
       restoredPooledPanes.push({ pane, parkedAt: matched.lastUsedAt });
-    }
-
-    // Park removed live panes as hidden Undo tombstones (up to the strict
-    // PANE_CAP budget across active + undo) when parkRemoved is enabled.
-    if (parkRemoved) {
-      const now = Date.now();
-      for (const [oldKey, pane] of Array.from(this.panes.entries())) {
-        if (nextByKey.has(oldKey)) continue;
-        if (!pane.controller || pane.controller.state().disposed) continue;
-        const poolKey = pane.identity?.incarnationKey ?? oldKey;
-        const stale = this.parkedPanes.get(poolKey);
-        if (stale) {
-          this.retireParkedEntry(poolKey, stale);
-        }
-        pane.controller.setPresented(false);
-        pane.controller.cancelPendingAuthority();
-        if (view.parkCell(oldKey, poolKey)) {
-          this.panes.delete(oldKey);
-          this.parkedPanes.set(poolKey, { poolKey, origin: "undo", pane, lastUsedAt: now, warm: true });
-          if (this.designated === oldKey) this.designated = undefined;
-        }
-      }
     }
 
     // Strictly enforce visible + connecting + parked <= PANE_CAP before
@@ -8622,8 +10079,40 @@ export class WorkspacePage {
     this.enforceTombstoneCap(verdict.value.length);
 
     this.workingTree = tree;
+    this.stacks = nextStacks;
+    this.persistStacks();
     this.persistScratchIfActive(tree);
     this.updateViewPreservingScroll(tree);
+    for (const { poolEntry, entry, activeSel } of detachedPoolRestores) {
+      const cell = view.cell(entry.key);
+      const controller = poolEntry.pane.controller;
+      if (!cell || !controller || controller.state().disposed) {
+        controller?.dispose("retired");
+        continue;
+      }
+      cell.setActiveSession(activeSel);
+      const pane: PaneRuntime = {
+        cell,
+        leaf: entry.leaf,
+        activeSession: activeSel,
+        controller,
+        identity: poolEntry.pane.identity,
+        committedIncarnation: poolEntry.pane.committedIncarnation,
+        columns: poolEntry.pane.columns,
+        rows: poolEntry.pane.rows,
+        live: poolEntry.pane.live,
+        controlMode: poolEntry.pane.controlMode,
+        adoptAttempts: 0,
+        lastClose: poolEntry.pane.lastClose,
+        transportGeneration: poolEntry.pane.transportGeneration,
+        projectionDetail: poolEntry.pane.projectionDetail,
+      };
+      this.panes.set(entry.key, pane);
+      controller.reparentTo(cell.mount, true);
+      controller.setHostPolicy(this.paneHostPolicy(pane), cachedSnapshot?.generation);
+      cell.setRetainedSurface(this.hasRetainedSurface(pane));
+      restoredPooledPanes.push({ pane, parkedAt: poolEntry.lastUsedAt });
+    }
     let treeBatchReadAfter: number | undefined;
     const sharedTreeBatchReadAfter = (): number => (treeBatchReadAfter ??= nextInventoryReadOrder());
     for (const { pane, parkedAt } of restoredPooledPanes) {
@@ -8639,10 +10128,19 @@ export class WorkspacePage {
     const navGen = this.navigationGeneration;
     for (const entry of verdict.value) {
       const existing = this.panes.get(entry.key);
-      if (existing) { this.syncPaneAnchorLeaf(existing, entry.leaf); continue; }
+      const activeSel = slotActiveSelector(this.stacks, entry.key) ?? entry.leaf.session;
+      if (existing) {
+        this.syncPaneAnchorLeaf(existing, entry.leaf);
+        if (!sameSession(existing.activeSession, activeSel)) {
+          this.parkPaneControllerIntoTabPool(existing, false);
+          this.mountOrAttachSessionInSlot(existing, activeSel, false);
+        }
+        continue;
+      }
       const cell = view.cell(entry.key);
       if (!cell) continue;
-      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: entry.leaf.session, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      cell.setActiveSession(activeSel);
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, activeSession: activeSel, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
       this.panes.set(entry.key, pane);
       if (currentSleepingKeys.has(entry.key)) {
         this.hydrateSleepingPane(pane, this.inventory.latest(), navGen, false);
@@ -8673,6 +10171,7 @@ export class WorkspacePage {
         }
       }
     }
+    this.renderAllSlotTabs();
     this.applyFocusMarks();
     this.renderPanePicker();
     return true;
@@ -8680,11 +10179,12 @@ export class WorkspacePage {
 
   private async attachAddedEntries(targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime }>[], navGen: number): Promise<void> {
     if (targets.length === 0 || this.torndown || navGen !== this.navigationGeneration) return;
+    const targetTokens = targets.map(({ entry, pane }) => ({ entry, pane, mountToken: pane.mountToken }));
     const cached = this.inventory.latest();
     const canReuseCached = cached !== undefined
       && this.inventory.isCurrentFreshForHandles()
-      && targets.every(({ entry }) => {
-        const resolved = resolveLeaf(cached, entry.leaf.session);
+      && targetTokens.every(({ pane }) => {
+        const resolved = resolveLeaf(cached, pane.activeSession);
         if (resolved.kind !== "resolved") return false;
         return !this.inventory.isHandleConsumed(resolved.session.handles.control);
       });
@@ -8698,9 +10198,10 @@ export class WorkspacePage {
         snapshot = undefined;
       }
     }
+    const stillCurrent = targetTokens.filter(({ pane, mountToken }) => pane.mountToken === mountToken);
     if (!snapshot || this.torndown || navGen !== this.navigationGeneration) {
       if (!snapshot && !this.torndown && navGen === this.navigationGeneration) {
-        for (const { pane } of targets) {
+        for (const { pane } of stillCurrent) {
           if (this.paneIsActive(pane, navGen) && !pane.controller) {
             pane.cell.setState(Object.freeze({ kind: "failed", reason: "session_list_unavailable" }));
           }
@@ -8709,7 +10210,8 @@ export class WorkspacePage {
       }
       return;
     }
-    await this.attachTargetsBounded(targets, snapshot, navGen, true);
+    if (stillCurrent.length === 0) return;
+    await this.attachTargetsBounded(stillCurrent, snapshot, navGen, true);
   }
 
   parkedCount(): number { return this.parkedPanes.size; }
@@ -9138,6 +10640,7 @@ export class WorkspacePage {
   /** Why the open workspace cannot take a pane. A save under way is no reason: the next one follows it. */
   private keepHereBlock(): KeepBlock | undefined {
     if (this.saving) return "busy";
+    if (totalWorkspaceMemberCount(this.stacks) >= WORKSPACE_STACK_MEMBER_CAP) return "stack_full";
     const block = this.record ? workspaceSaveBlock(this.win, this.record.workspaceId) : undefined;
     return block === "saving" ? undefined : block;
   }
@@ -9148,9 +10651,16 @@ export class WorkspacePage {
     if (saving) return saving;
     const cached = this.workspaceViewStates.get(workspaceId);
     const record = this.workspacesList.find((item) => item.workspaceId === workspaceId);
-    return cached && record && cached.revision === record.revision && !treesEqualIgnoringWeights(cached.workingTree, record.tree)
-      ? "unsaved"
-      : undefined;
+    if (cached && record && cached.revision === record.revision && !treesEqualIgnoringWeights(cached.workingTree, record.tree)) {
+      return "unsaved";
+    }
+    if (record) {
+      const stored = readStoredWorkspaceStacks({ kind: "saved", id: workspaceId }, this.win);
+      if (storedWorkspaceTotalMembers(record.tree, stored) >= WORKSPACE_STACK_MEMBER_CAP) {
+        return "stack_full";
+      }
+    }
+    return undefined;
   }
 
   private keepContext(): KeepContext {
@@ -9484,17 +10994,27 @@ export class WorkspacePage {
     }
   }
 
+  private workspaceHasSessionInTreeOrStacks(ws: WorkspaceRecord, target: Readonly<{ realm: string; server: string; name: string }>): boolean {
+    if (leafEntries(ws.tree).some(
+      (entry) =>
+        entry.leaf.session.realm === target.realm
+        && entry.leaf.session.server === target.server
+        && entry.leaf.session.name === target.name,
+    )) {
+      return true;
+    }
+    const stored = readStoredWorkspaceStacks({ kind: "saved", id: ws.workspaceId }, this.win);
+    if (!stored) return false;
+    return Object.values(stored).some((rec) => rec.members.some(
+      (sel) => sel.realm === target.realm && sel.server === target.server && sel.name === target.name,
+    ));
+  }
+
   private workspaceNamesForSession(session: DashboardSession): readonly string[] {
     const out: string[] = [];
     for (const rec of this.workspacesList) {
-      for (const entry of leafEntries(rec.tree)) {
-        if (
-          entry.leaf.session.realm === session.realm
-          && entry.leaf.session.server === session.server
-          && entry.leaf.session.name === session.name
-        ) {
-          if (!out.includes(rec.name)) out.push(rec.name);
-        }
+      if (this.workspaceHasSessionInTreeOrStacks(rec, session)) {
+        if (!out.includes(rec.name)) out.push(rec.name);
       }
     }
     return out;
@@ -9520,9 +11040,20 @@ export class WorkspacePage {
       for (const entry of leafEntries(tree)) {
         const pane = this.panes.get(entry.key);
         const scope = pane ? this.resolvedPaneScope(pane, snap) : undefined;
-        if (!scope) continue;
-        liveScopes.add(scope);
-        leafOrder.push(scope);
+        if (scope && !liveScopes.has(scope)) {
+          liveScopes.add(scope);
+          leafOrder.push(scope);
+        }
+        if (snap) {
+          for (const member of slotMembers(this.stacks, entry.key)) {
+            const r = resolveLeaf(snap, member);
+            if (r.kind !== "resolved") continue;
+            if (!liveScopes.has(r.identity.incarnationKey)) {
+              liveScopes.add(r.identity.incarnationKey);
+              leafOrder.push(r.identity.incarnationKey);
+            }
+          }
+        }
       }
     } else {
       for (const pane of this.panes.values()) {
@@ -9598,10 +11129,25 @@ export class WorkspacePage {
         const sess = this.resolveSessionForPane(pane, snap);
         if (sess) terminals.push(sess);
       }
+      for (const stack of this.stacks.values()) {
+        for (const member of stack.members) {
+          const resolved = resolveLeaf(snap, member);
+          if (resolved.kind === "resolved") terminals.push(resolved.session);
+        }
+      }
     } else {
       for (const entry of leafEntries(item.tree)) {
         const resolved = resolveLeaf(snap, entry.leaf.session);
         if (resolved.kind === "resolved") terminals.push(resolved.session);
+      }
+      const stored = readStoredWorkspaceStacks({ kind: "saved", id: item.workspaceId }, this.win);
+      if (stored) {
+        for (const rec of Object.values(stored)) {
+          for (const member of rec.members) {
+            const resolved = resolveLeaf(snap, member);
+            if (resolved.kind === "resolved") terminals.push(resolved.session);
+          }
+        }
       }
     }
     return new Set(terminals
@@ -9685,6 +11231,7 @@ export class WorkspacePage {
       pane.cell.setAgentBadge(badge);
       pane.controller?.setAgentBadge(badge, sess);
     }
+    this.renderAllSlotTabs(snap);
 
     maybeDispatchAgentNotifications(obs, {
       prefs,
@@ -9704,12 +11251,7 @@ export class WorkspacePage {
       return;
     }
     if (this.focusSiblingByScope(session.draftScope)) return;
-    const saved = this.orderedWorkspaces().find((ws) => leafEntries(ws.tree).some(
-      (entry) =>
-        entry.leaf.session.realm === session.realm
-        && entry.leaf.session.server === session.server
-        && entry.leaf.session.name === session.name,
-    ));
+    const saved = this.orderedWorkspaces().find((ws) => this.workspaceHasSessionInTreeOrStacks(ws, session));
     if (saved) {
       void this.switchToWorkspace(saved, { focusDraftScope: session.draftScope });
       return;
@@ -9748,12 +11290,7 @@ export class WorkspacePage {
     if (this.focusSiblingByScope(target.draftScope)) {
       return;
     }
-    const saved = this.orderedWorkspaces().find((ws) => leafEntries(ws.tree).some(
-      (entry) =>
-        entry.leaf.session.realm === target.realm
-        && entry.leaf.session.server === target.server
-        && entry.leaf.session.name === target.name,
-    ));
+    const saved = this.orderedWorkspaces().find((ws) => this.workspaceHasSessionInTreeOrStacks(ws, target));
     if (saved) {
       void this.switchToWorkspace(saved, { focusDraftScope: target.draftScope });
       return;
@@ -9867,6 +11404,14 @@ export class WorkspacePage {
           for (const pane of this.panes.values()) {
             const scope = this.resolvedPaneScope(pane, snap);
             if (scope) scopes.add(scope);
+          }
+          if (snap) {
+            for (const stack of this.stacks.values()) {
+              for (const member of stack.members) {
+                const resolved = resolveLeaf(snap, member);
+                if (resolved.kind === "resolved") scopes.add(resolved.identity.incarnationKey);
+              }
+            }
           }
           return scopes;
         },

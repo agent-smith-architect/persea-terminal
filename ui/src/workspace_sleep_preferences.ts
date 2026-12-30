@@ -259,6 +259,52 @@ export function remapDeviceWeightsMap(
 }
 
 /**
+ * Rewrites device-local sleep and divider state for a single workspace when an
+ * anchor tab is promoted to another member in that workspace only. Unlike
+ * `migrateWorkspaceDeviceStateForSessionRename`, this never touches other
+ * workspaces' sleep lists or divider weights.
+ */
+export function migrateSingleWorkspaceDeviceStateForLeafPromotion(
+  scope: SleepScope | undefined,
+  workspaceId: string | undefined,
+  oldLeafKey: string,
+  newLeafKey: string,
+  win: Window | undefined = typeof window !== "undefined" ? window : undefined,
+): void {
+  if (!oldLeafKey || !newLeafKey || oldLeafKey === newLeafKey) return;
+  if (scope) {
+    const bucket = readBucket(scope.kind, win);
+    const existing = bucket.get(scope.id);
+    if (existing && existing.includes(oldLeafKey)) {
+      const next = new Set(existing.map((k) => (k === oldLeafKey ? newLeafKey : k)));
+      bucket.set(scope.id, [...next]);
+      writeBucket(scope.kind, bucket, win);
+    }
+  }
+  if (!win || !workspaceId) return;
+  try {
+    const storage = win.localStorage;
+    const storageKey = `${DEVICE_WEIGHTS_STORAGE_PREFIX}${workspaceId}`;
+    const raw = storage.getItem(storageKey);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    let changed = false;
+    const nextObj: Record<string, unknown> = {};
+    for (const [seam, weights] of Object.entries(parsed as Record<string, unknown>)) {
+      const nextSeam = remapSplitSeamKey(seam, oldLeafKey, newLeafKey);
+      if (nextSeam !== seam) changed = true;
+      nextObj[nextSeam] = weights;
+    }
+    if (changed) {
+      storage.setItem(storageKey, JSON.stringify(nextObj));
+    }
+  } catch {
+    /* ignore degraded storage */
+  }
+}
+
+/**
  * Rewrites device-local workspace sleep preferences AND all stored per-workspace
  * divider weight seams referencing `oldLeafKey` -> `newLeafKey`. Invoked by both
  * WorkspacePage and Standalone terminal renames so renaming from any host keeps

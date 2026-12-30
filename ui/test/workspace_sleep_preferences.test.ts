@@ -16,6 +16,7 @@ const assert = {
 import {
   SCRATCH_SLEEP_STORAGE_KEY,
   WORKSPACE_SLEEP_STORAGE_KEY,
+  migrateSingleWorkspaceDeviceStateForLeafPromotion,
   migrateSleepingPanePreferences,
   pruneSleepingLeaves,
   pruneSleepingSavedWorkspaces,
@@ -279,6 +280,38 @@ function makeFakeWindow(local: Storage | undefined, session: Storage | undefined
   } finally {
     (globalThis as { document?: unknown }).document = prevDoc;
   }
+}
+
+// 7. Single-workspace anchor promotion rewrites ONLY the target workspace's sleep & weights,
+// never touching other workspaces that also contain oldLeafKey.
+{
+  resetSleepingMemoryCacheForTests();
+  const local = new MemoryStorage();
+  const session = new MemoryStorage();
+  const win = makeFakeWindow(local, session);
+  const wsA: SleepScope = { kind: "saved", id: "ws-a" };
+  const wsB: SleepScope = { kind: "saved", id: "ws-b" };
+  const oldKey = "local:private:ws01";
+  const newKey = "local:private:ws03";
+  const siblingKey = "local:private:ws02";
+
+  setPaneSleepingPreference(wsA, oldKey, true, win);
+  setPaneSleepingPreference(wsB, oldKey, true, win);
+
+  const seam = JSON.stringify(["row", [JSON.stringify([oldKey]), JSON.stringify([siblingKey])]]);
+  const expectedNewSeam = JSON.stringify(["row", [JSON.stringify([newKey]), JSON.stringify([siblingKey])]]);
+  local.setItem("persea-ws-weights-v1:ws-a", JSON.stringify({ [seam]: [62, 38] }));
+  local.setItem("persea-ws-weights-v1:ws-b", JSON.stringify({ [seam]: [70, 30] }));
+
+  migrateSingleWorkspaceDeviceStateForLeafPromotion(wsA, "ws-a", oldKey, newKey, win);
+
+  assert.deepEqual([...readSleepingPaneKeys(wsA, win)], [newKey], "target workspace sleep key must be promoted");
+  assert.deepEqual([...readSleepingPaneKeys(wsB, win)], [oldKey], "other workspace sleep key must stay untouched");
+
+  const weightsA = JSON.parse(local.getItem("persea-ws-weights-v1:ws-a") ?? "{}");
+  const weightsB = JSON.parse(local.getItem("persea-ws-weights-v1:ws-b") ?? "{}");
+  assert.deepEqual(weightsA, { [expectedNewSeam]: [62, 38] }, "target workspace seam weights must be remapped");
+  assert.deepEqual(weightsB, { [seam]: [70, 30] }, "other workspace seam weights must stay untouched");
 }
 
 console.log("workspace sleep preferences & shared preview cache unit tests: PASS");

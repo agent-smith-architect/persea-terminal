@@ -89,17 +89,39 @@ trusted **Open workspace** click.
   workspace cell clips horizontally at the 9 px font floor, an opt-in
   dismissible **Fit width** chip offers an explicit width refit without ever
   resizing automatically.
-- **Direct 5-zone docking & unlocked desktop dividers:** on fine-pointer
-  desktops, split dividers are unlocked during normal operation and persist
-  per-device sizing overrides quietly in `localStorage` without writing to the
-  server (clearable anytime via **Reset sizes** inside **Edit workspace**). Drag
-  any pane from its cell drag grip (`⋮⋮`) or header pane pill onto another cell's
-  **Left**, **Right**, **Top**, **Bottom** (split), or **Center** (swap) zone to
-  rearrange live with zero reconnects; illegal depth- or arity-exceeding drop
+- **Direct 5-zone docking, tabbed slot placements & unlocked desktop dividers:**
+  on fine-pointer desktops, split dividers are unlocked during normal operation
+  and persist per-device sizing overrides quietly in `localStorage` without
+  writing to the server (clearable anytime via **Reset sizes** inside **Edit
+  workspace**). Drag any pane from its cell drag grip (`⋮⋮`) or header pane pill
+  onto another cell's **Left**, **Right**, **Top**, or **Bottom** zone to split
+  live with zero reconnects, or onto its **Center** zone to combine both panes'
+  sessions as horizontal tabs in one placement (**Swap** stays on `S`,
+  `Shift`+Arrow, and the slot tab menu). Illegal depth- or arity-exceeding drop
   zones are excluded automatically, and `Escape` cancels an active drag. Inside
-  a workspace pane's Session Switcher, each eligible session also offers
-  **Split right** (`◫`) and **Split below** (`⬓`) buttons (shown per legal
-  direction) to split directly without opening the editor.
+  a workspace pane's Session Switcher, each eligible session offers **Open as
+  tab here**, **Split right** (`◫`), and **Split below** (`⬓`) buttons.
+  - **Device-local tab stacks (`persea-ws-stacks-v1`):** extra tabs stacked in a
+    pane are stored per device in `localStorage` (or `sessionStorage` under
+    `persea-ws-stacks-scratch-v1` for scratch workspaces, migrating automatically
+    on **Save as workspace**) without changing `workspaces.json`. A single-tab
+    pane hides the tab strip completely so 1-tab workspaces have zero extra
+    chrome. On desktop browsers (fine pointer), flipping between a pane's own
+    tabs reuses the shared Warm → Cool pane pool with zero reconnects, zero tmux
+    resizes, and zero server writes, and never triggers the **Switched** /
+    **Save switch** banner (coarse-pointer tablets reconnect cleanly on flip
+    without holding background sockets; switching to an unrelated session via
+    Session Switcher still shows **Switched**).
+    Reloading attaches only each slot's active tab, leaving inactive tabs cold
+    until selected. Up to 12 total sessions may be open across a workspace's
+    slots (each unique across the workspace). Clicking `×` on a tab removes only
+    the tab and never closes tmux; removing a slot's saved anchor leaf promotes
+    the next tab to anchor and autosaves cleanly. Narrow panes collapse overflow
+    tabs into `+N ▾` with an urgent agent dot and accessible `menuitemradio`
+    popover, **Next waiting** activates hidden stacked tabs directly, in-place
+    tmux session renames rewrite stored and live stacks automatically, and phone
+    workspace cards list stacked members as read-only links with zero terminal
+    transports.
 - **One live working tree with automatic persistence, Undo & bounded tombstones:**
   live docking, keyboard swaps, switcher splits, Dashboard **+ Add pane**, and
   **Edit workspace** operate on one live working tree and automatically save

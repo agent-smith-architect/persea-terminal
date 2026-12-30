@@ -92,14 +92,18 @@ function expectLost(watched) {
   assert.deepEqual(lost.filter((line) => !LOST.test(line)), []);
 }
 
-// A structural rearrangement that autosaves into the workspace.
+// A structural rearrangement that autosaves into the workspace (dock `from` left of `to`
+// since dropping on the center of a pane combines them into stacked tabs).
 async function swapPanes(page, from, to) {
-  const centre = async (selector) => { const box = await page.locator(selector).boundingBox(); return [box.x + box.width / 2, box.y + box.height / 2]; };
-  const [x, y] = await centre(`.ws-cell[data-ws-session="${from}"] .ws-cell__drag-grip`);
+  const point = async (selector, rx = 0.5, ry = 0.5) => {
+    const box = await page.locator(selector).boundingBox();
+    return [box.x + box.width * rx, box.y + box.height * ry];
+  };
+  const [x, y] = await point(`.ws-cell[data-ws-session="${from}"] .ws-cell__drag-grip`);
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.mouse.move(x + 12, y + 4, { steps: 3 });
-  await page.mouse.move(...await centre(`.ws-cell[data-ws-session="${to}"]`), { steps: 6 });
+  await page.mouse.move(...await point(`.ws-cell[data-ws-session="${to}"]`, 0.12, 0.5), { steps: 6 });
   await page.mouse.up();
   await page.locator(".ws-workspace-undo-layout").waitFor({ state: "visible" });
 }
