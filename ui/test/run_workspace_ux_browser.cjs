@@ -7339,7 +7339,7 @@ async function main() {
     // --- 25. Workspace Tabbed Slot Placements (device-local stacks, Warm pool reuse,
     // zero server writes on tab flip, reload cold inactive tabs, × anchor promotion,
     // narrow +N collapse + Next waiting jump, uniqueness, rename, scratch Save As, phone card) ---
-    {
+    if (!ONLY_OVERLAY && !ONLY_SIZING && !ONLY_SLEEP) {
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
@@ -7584,6 +7584,7 @@ async function main() {
         "Save as workspace must keep stacked tabs visible without dropping them");
 
       // 25l–25s. Opus review regression suite (H1, H2, H3, M1, M2, M3, M4, M5, M6, M7, M9, L1).
+      await page.goto("about:blank");
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
@@ -7789,6 +7790,7 @@ async function main() {
 
       // 25p (M7): Lower-row pane in a 2×2 grid at 1280×720 opens slot tab menu cleanly without
       // clipping the last item (`Remove … from pane`) and with zero inline [style] attributes!
+      await page.goto("about:blank");
       await page.setViewportSize({ width: 1280, height: 720 });
       await control({
         reset: true,
@@ -7908,6 +7910,7 @@ async function main() {
         d.attachments.filter((a) => a.live && a.session === "ws07").length === 0, 5000);
 
       // 25t. Astra review regression suite (H1, H3, H4, H7, M1, M2, M3, M4, M7, M8, L1, L2).
+      await page.goto("about:blank");
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06", "ws07"],
