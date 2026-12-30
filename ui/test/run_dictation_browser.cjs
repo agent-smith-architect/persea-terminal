@@ -503,13 +503,14 @@ async function exercise(context, engine, capability, mode) {
       const pane = async slot => page.locator("#" + await quick.locator(`.persea-quick-shell__pane[data-slot="${slot}"]`).getAttribute("id"));
       const first = await pane(0);
       const second = await pane(1);
+      const labelOf = async host => quick.locator(`.persea-quick-shell__slot-bar[data-slot="${await host.getAttribute("data-slot")}"] .persea-quick-shell__pane-label`);
       const active = async (host, label) => assert.ok(await host.evaluate(el => el.hasAttribute("data-slot-active")), label);
       // A tablet with a keyboard: one shell alone and back leave the keys with
       // the dictation, so that Escape neither minimizes the drawer nor ends it unseen.
       if (mode === "quick-solo-touch") {
         assert.ok(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), "a touch screen");
         const split = quick.locator(".persea-quick-shell__btn--split");
-        await second.locator(".persea-quick-shell__pane-label").click();
+        await (await labelOf(second)).click();
         await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: "Move up" }).click();
         await second.getByRole("button", { name: "Open composer" }).first().click();
         const inComposer = label => second.locator(".attachment-page__composer").evaluate(dock => dock.contains(document.activeElement))
@@ -523,7 +524,7 @@ async function exercise(context, engine, capability, mode) {
             await action(second, state).waitFor();
             await page.evaluate(() => document.activeElement.blur());
             const label = `${state}, ${back ? "all shells again" : "alone"}`;
-            await second.locator(".persea-quick-shell__pane-label").click();
+            await (await labelOf(second)).click();
             await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: "Only this shell" }).click();
             assert.ok(await first.isHidden(), label);
             if (back) {
@@ -551,7 +552,7 @@ async function exercise(context, engine, capability, mode) {
         assert.ok(await page.evaluate(() => voice.locks.length > 0 && voice.locks.every(lock => lock.releases === 1)), label + ": the wake lock is released");
       };
       const arrange = async (host, choice) => {
-        await host.locator(".persea-quick-shell__pane-label").click();
+        await (await labelOf(host)).click();
         await quick.locator('.persea-quick-shell__pane-menu [role="menuitem"]').filter({ hasText: choice }).click();
       };
       for (const host of [first, second]) await host.getByRole("button", { name: "Open composer" }).first().click();
@@ -699,15 +700,20 @@ async function exercise(context, engine, capability, mode) {
         assert.ok(await quick.locator(".persea-quick-shell__drop").isVisible(), "a zone is offered");
         await page.mouse.up();
       };
-      const label = host => host.locator(".persea-quick-shell__pane-label");
       const places = () => Promise.all([first, second].map(async host => Object.values(await host.boundingBox()).map(Math.round).join()));
       for (const [host, other] of [[first, second], [second, first]]) {
         for (const [name, move] of [
-          ["its label, center", () => drag(label(host), other, 0.5, 0.5)],
-          ["the other label, center", () => drag(label(other), host, 0.5, 0.5)],
+          ["its label, edge", async () => {
+            const above = (await host.boundingBox()).y < (await other.boundingBox()).y;
+            await drag(await labelOf(host), other, 0.5, above ? 0.94 : 0.2);
+          }],
+          ["the other label, edge", async () => {
+            const above = (await other.boundingBox()).y < (await host.boundingBox()).y;
+            await drag(await labelOf(other), host, 0.5, above ? 0.94 : 0.2);
+          }],
           ["its tab, edge", async () => {
             const above = (await host.boundingBox()).y < (await other.boundingBox()).y;
-            await drag(quick.locator(`[role="tab"][aria-controls="${await host.getAttribute("id")}"]`), other, 0.5, above ? 0.94 : 0.06);
+            await drag(quick.locator(`[role="tab"][aria-controls="${await host.getAttribute("id")}"]`), other, 0.5, above ? 0.94 : 0.2);
           }],
           ["its menu", () => arrange(host, "Swap")],
           ["the other menu", () => arrange(other, /^Move (up|down)/)],
@@ -794,16 +800,16 @@ async function exercise(context, engine, capability, mode) {
 
       // A shell dropped from the tabs becomes the active one, which ends the
       // recording beside it.
-      await arrange(second, "Remove from view");
-      for (const [rx, ry] of [[0.5, 0.06], [0.5, 0.5]]) {
+      await arrange(second, "Merge into single view");
+      for (const [rx, ry] of [[0.5, 0.2], [0.5, 0.5]]) {
         await start(first);
         await drag(quick.locator(`[role="tab"][aria-controls="${await second.getAttribute("id")}"]`), first, rx, ry);
-        assert.equal(await quick.locator('.persea-quick-shell__tab[aria-selected="true"]').getAttribute("aria-controls"), await second.getAttribute("id"), "the dropped shell is active");
+        assert.equal(await quick.locator('.persea-quick-shell__tab-item[data-active="true"] > .persea-quick-shell__tab').getAttribute("aria-controls"), await second.getAttribute("id"), "the dropped shell is active");
         assert.equal(await first.isVisible(), ry < 0.5, "the center shows the dropped shell in its place");
         await released("a hidden tab dropped");
         assert.ok(await action(first, "stop").isHidden());
         await noDelivery();
-        if (ry < 0.5) await arrange(second, "Remove from view");
+        if (ry < 0.5) await arrange(second, "Merge into single view");
       }
       await quick.locator(`[role="tab"][aria-controls="${await first.getAttribute("id")}"]`).click();
 

@@ -19,7 +19,7 @@ const STANDALONE_OPENER = "button.persea-unified-quick-shell";
 const DRAWER = '.persea-quick-shell[data-open="true"]';
 const KEEP = `${DRAWER} .persea-quick-shell__btn--keep`;
 const FORM = `${DRAWER} form.persea-quick-shell__keep`;
-const TABS = `${DRAWER} .persea-quick-shell__tablist button[role="tab"]`;
+const TABS = `${DRAWER} button.persea-quick-shell__tab[role="tab"]`;
 const field = (name) => `${FORM} [name="${name}"]`;
 const shellName = (n) => `persea-ephem-${String(n).repeat(16)}`;
 const row = (...names) => (names.length === 1 ? leaf(names[0])
@@ -853,8 +853,8 @@ async function shortAndSplit(browser, fixture, watched) {
     await page.locator(`${DRAWER} .persea-quick-shell__btn--split`).click();
     const panes = page.locator(`${DRAWER} .persea-quick-shell__pane:visible`);
     await until(async () => (await panes.count()) === 2 || await panes.count(), "two shells");
-    await page.locator(TABS).nth(1).click();
-    await page.locator(`${TABS}[aria-selected="true"]`, { hasText: "2" }).waitFor();
+    await page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-tab-index="2"] > button[role="tab"]`).click();
+    await page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-active="true"][data-tab-index="2"]`).waitFor();
     await openForm(page);
     assert.equal(await page.locator(".persea-quick-shell__keep-title").textContent(), "Keep 2 \u00b7 project");
     const at = await layout(page);

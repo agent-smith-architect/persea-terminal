@@ -4,9 +4,9 @@
 // document, no shell reattaches and nothing resizes tmux.
 
 const assert = require("node:assert/strict");
-const { holdNextAnswer, newWatchedPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
+const { agent, holdNextAnswer, newWatchedPage, openQuickShell, openWorkspace, postControl, readState } = require("./workspace_browser_helpers.cjs");
 const {
-  DRAWER, DROP, FULL, KEEP, NEW, OPENER, PANE_MENU, TABLET, TABS, WIDE,
+  DRAWER, DROP, FULL, KEEP, NEW, OPENER, PANE_MENU, SPLIT, TABLET, TABS, WIDE,
   attachments, dragOver, drop, expectLayout, expectLive, expectNoResize, expectSamePanes, labelOf, middle, openDrawer, paneOf,
   reading, runCases, scrap, seed, settle, shellName, shellState, tab, until, watchPanes,
 } = require("./quick_shell_browser_helpers.cjs");
@@ -21,11 +21,17 @@ async function called(page) {
   const names = new Map(ephemeralShells.map(({ name, draftScope }) => [draftScope, name.match(/-(\d)\1{15}$/)?.[1] ?? "n"]));
   return (id) => names.get(id) ?? "gone";
 }
-// The tabs from left to right. One whose number is not its place fails.
+// The tabs in global tab order (1..N). One whose displayed number is not its place fails.
 async function order(page) {
-  const tabs = await page.locator(TABS).evaluateAll((nodes) => nodes.map((button) => [button.dataset.shellId, button.querySelector(".persea-quick-shell__tab-index").textContent.trim()]));
+  const tabs = await page.locator(TABS).evaluateAll((nodes) => nodes
+    .map((button) => [
+      Number(button.closest(".persea-quick-shell__tab-item")?.dataset.tabIndex ?? 0),
+      button.dataset.shellId,
+      button.querySelector(".persea-quick-shell__tab-index").textContent.trim(),
+    ])
+    .sort((a, b) => a[0] - b[0]));
   const call = await called(page);
-  return tabs.map(([id, number], index) => number === String(index + 1) ? call(id) : `number ${number}`).join(" ");
+  return tabs.map(([tabIndex, id, number], index) => tabIndex === index + 1 && number === String(index + 1) ? call(id) : `number ${number}`).join(" ");
 }
 const expectOrder = (page, expected, label) => until(async () => {
   const now = await order(page);
@@ -41,19 +47,22 @@ async function dragBeside(page, n, beside, side) {
   await moveBeside(page, beside, side);
 }
 async function moveBeside(page, beside, side) {
-  const box = await page.locator(`${DRAWER} .persea-quick-shell__tab-item`).nth(beside - 1).boundingBox();
+  const box = await page.locator(`${DRAWER} .persea-quick-shell__tab-item[data-tab-index="${beside}"]`).boundingBox();
   await page.mouse.move(box.x + box.width * (side === "left" ? 0.2 : 0.8), box.y + box.height / 2, { steps: 6 });
 }
 
-// What a drag shows: the line between two tabs, the zone over a pane, or nothing.
+// What a drag shows: the line between two tabs in the active strip, the zone over a pane, or nothing.
 const shown = (page) => page.evaluate(([gap, drop]) => {
-  const line = document.querySelector(gap);
+  const line = [...document.querySelectorAll(gap)].find((node) => node.getClientRects().length > 0);
   const zone = document.querySelector(drop);
-  if (line.getClientRects().length === 0) return zone.getClientRects().length > 0 ? `zone ${zone.dataset.zone}` : "nothing";
+  if (!line) return zone.getClientRects().length > 0 ? `zone ${zone.dataset.zone}` : "nothing";
   if (zone.getClientRects().length > 0) return "both";
   const { left, width, top, bottom } = line.getBoundingClientRect();
   const x = left + width / 2;
-  const tabs = [...document.querySelectorAll(".persea-quick-shell__tab-item")].map((node) => node.getBoundingClientRect());
+  const strip = line.parentElement;
+  const tabs = [...strip.querySelectorAll(".persea-quick-shell__tab-item")]
+    .filter((node) => node.getClientRects().length > 0)
+    .map((node) => node.getBoundingClientRect());
   const over = document.elementFromPoint(x, (top + bottom) / 2);
   if (over === line) return "the line takes the pointer";
   if (width < 2 || top > tabs[0].top || bottom < tabs[0].bottom) return "the line is too small";
@@ -69,19 +78,17 @@ async function dragging(browser, fixture, watched) {
   try {
     const lines = Array.from({ length: 300 }, (_, index) => `line ${index + 1}`).join("\r\n");
     for (const n of [1, 2]) await postControl(origin, { session: shellName(n), writeLive: lines });
-    await drop(page, tab(page, 2), 1, "right");
-    await tab(page, 1).click();
-    await expectLayout(page, "row(1* 2)", "a pair");
+    // Single-slot header strip reordering with scrolled terminal and active Composer.
     const one = await paneOf(page, 1);
     await one.getByRole("button", { name: "Open composer" }).first().click();
     const composer = one.locator(".attachment-page__composer-textarea");
     await composer.fill(Array.from({ length: 60 }, (_, index) => `note ${index}`).join("\n"));
-    await until(async () => (await reading(page, 1)).tail && (await reading(page, 2)).tail, "both follow their output");
+    await until(async () => (await reading(page, 1)).tail, "shell 1 follows its output");
     await one.locator(".persea-unified-scroll").evaluate((node) => { node.scrollTop = node.scrollHeight * 0.4; });
     await settle(page);
     const { row } = await reading(page, 1);
     assert.ok(row > 40 && row < 220, `shell 1 is scrolled back (${row})`);
-    const top = await composer.evaluate((node) => {
+    let top = await composer.evaluate((node) => {
       node.focus();
       node.setSelectionRange(200, 210);
       node.scrollTop = 90;
@@ -90,15 +97,15 @@ async function dragging(browser, fixture, watched) {
     await watchPanes(page);
     const scrollers = () => page.evaluate(() => [...document.querySelectorAll(".persea-quick-shell__pane .persea-unified-scroll")]
       .filter((node) => node.getClientRects().length > 0).map((node) => { const { left, top: y, width, height } = node.getBoundingClientRect(); return [left, y, width, height, node.scrollTop]; }));
-    const before = await scrollers();
+    let before = await scrollers();
     const steady = async (label) => {
       await settle(page);
       assert.deepEqual(await composer.evaluate((node) => ({ focused: document.activeElement === node, top: node.scrollTop, selected: [node.selectionStart, node.selectionEnd], text: node.value.length })),
         { focused: true, top, selected: [200, 210], text: 469 }, `${label}: the Composer keeps its text, focus, place and selection`);
-      assert.deepEqual(await scrollers(), before, `${label}: both terminals keep their box and their place`);
+      assert.deepEqual(await scrollers(), before, `${label}: visible terminals keep their box and place`);
     };
 
-    // To the right, over a neighbour and to the end.
+    // To the right, over a neighbour and to the end in single-slot header strip.
     await dragBeside(page, 1, 2, "right");
     assert.equal(await shown(page), "line after 2");
     await moveBeside(page, 4, "right");
@@ -107,8 +114,7 @@ async function dragging(browser, fixture, watched) {
     assert.equal(await shown(page), "nothing", "the line goes with the release");
     await expectOrder(page, "2 3 4 1", "to the end");
     assert.match(await status(page), /^Moved .+ to position 4 of 4$/);
-    await expectLayout(page, "row(4* 1)", "the panes stay, under new numbers");
-    assert.deepEqual(await Promise.all([1, 4].map(async (n) => (await (await labelOf(page, n)).textContent()).trim()[0])), ["1", "4"], "the labels of the panes follow");
+    await expectLayout(page, "4*", "the pane stays, under new number");
     await steady("to the right");
 
     // To the left, in front of a neighbour and to the start.
@@ -118,7 +124,7 @@ async function dragging(browser, fixture, watched) {
     assert.equal(await shown(page), "line after 0");
     await page.mouse.up();
     await expectOrder(page, "4 2 3 1", "to the start");
-    await expectLayout(page, "row(4* 2)", "again under new numbers");
+    await expectLayout(page, "4*", "again under new numbers");
     await steady("to the left");
 
     // Where it would stay there is no line, and a release there is no click.
@@ -128,13 +134,13 @@ async function dragging(browser, fixture, watched) {
     assert.equal(await shown(page), "nothing");
     await page.mouse.up();
     await expectOrder(page, "4 2 3 1", "beside itself");
-    await expectLayout(page, "row(4* 2)", "nothing is selected");
+    await expectLayout(page, "4*", "nothing is selected");
     await steady("beside itself");
 
-    // Off the strip to a pane and back: one drag, and only the last place counts.
+    // Off the strip to a pane edge and back: one drag, and only the last place counts.
     await dragBeside(page, 3, 1, "left");
     assert.equal(await shown(page), "line after 0");
-    const [x, y] = await middle(await paneOf(page, 2));
+    const [x, y] = await middle(await paneOf(page, 4));
     await page.mouse.move(x, y, { steps: 8 });
     assert.equal(await shown(page), "zone center");
     await moveBeside(page, 1, "left");
@@ -151,34 +157,66 @@ async function dragging(browser, fixture, watched) {
     assert.equal(await shown(page), "line after 0");
     await page.mouse.up();
     await expectOrder(page, "3 4 2 1", "back on the strip it sorts");
-    await expectLayout(page, "row(4* 3)", "and takes no pane");
+    await expectLayout(page, "4*", "and takes no pane");
     await steady("and back");
+
+    // Now split: drop tab 1 onto the right edge of active pane 4.
+    // Dragged tab 1 (shell 3) opens in slot 1 ([1]), while slot 0 holds [2, 3, 4] with active 4 (shell 1).
     await dragBeside(page, 1, 4, "right");
     assert.equal(await shown(page), "line after 4");
-    await dragOverPane(page, 3, 0.92, 0.5);
+    await dragOverPane(page, 4, 0.92, 0.5);
     assert.equal(await shown(page), "zone right");
     await page.mouse.up();
     await expectOrder(page, "3 4 2 1", "over a pane it sorts nothing");
-    await expectLayout(page, "row(4 3 1*)", "and takes the zone");
+    await expectLayout(page, "row(4 1*)", "and takes the zone");
 
-    // The label of a pane still only looks for a pane.
-    await page.mouse.move(...await middle(await labelOf(page, 3)));
+    // Reorder inside multi-tab slot 0's own horizontal strip (slot 0 holds tabs 2, 3, 4).
+    await tab(page, 4).click();
+    await composer.evaluate((node) => {
+      node.focus();
+      node.setSelectionRange(200, 210);
+    });
+    // WebKit scrolls a newly focused textarea to its selection asynchronously on the next frame.
+    await settle(page);
+    top = await composer.evaluate((node) => {
+      node.scrollTop = 90;
+      return node.scrollTop;
+    });
+    await settle(page);
+    top = await composer.evaluate((node) => node.scrollTop);
+    before = await scrollers();
+    await dragBeside(page, 4, 2, "left");
+    assert.equal(await shown(page), "line after 0");
+    await page.mouse.up();
+    await expectOrder(page, "3 1 4 2", "reordered inside slot 0's strip");
+    await expectLayout(page, "row(2* 1)", "panes stay under updated numbers");
+    await steady("reordering inside a split slot strip");
+
+    // Drag tab 3 (shell 4) from slot 0's strip directly into slot 1's strip (beside tab 1).
+    await dragBeside(page, 3, 1, "right");
+    assert.equal(await shown(page), "line after 1");
+    await page.mouse.up();
+    await expectOrder(page, "3 4 1 2", "moved across slot strips");
+    await expectLayout(page, "row(3 2*)", "tab joined slot 1 and became active there");
+
+    // The slot menu handle never shows a tab gap; over another slot's top bar it offers the pane's top edge.
+    await page.mouse.move(...await middle(await labelOf(page, 2)));
     await page.mouse.down();
-    await moveBeside(page, 1, "left");
-    assert.equal(await shown(page), "nothing");
+    await moveBeside(page, 3, "left");
+    assert.equal(await shown(page), "zone top");
     await page.keyboard.press("Escape");
     await page.mouse.up();
-    await expectOrder(page, "3 4 2 1", "a label sorts nothing");
+    await expectOrder(page, "3 4 1 2", "a slot menu handle sorts nothing");
 
-    const [px, py] = await middle(tab(page, 2));
+    const [px, py] = await middle(tab(page, 1));
     await page.mouse.move(px, py);
     await page.mouse.down();
     await page.mouse.move(px + 3, py + 2);
     await page.mouse.up();
-    await expectOrder(page, "3 4 2 1", "a short press");
-    await expectLayout(page, "row(4 3 2*)", "is a click");
+    await expectOrder(page, "3 4 1 2", "a short press");
+    await expectLayout(page, "row(3 1*)", "is a click in slot 1");
     await tab(page, 3).click();
-    await expectLayout(page, "row(4 3* 2)", "as is one without a move");
+    await expectLayout(page, "row(3* 1)", "as is one without a move");
 
     await expectSamePanes(page, "sorting");
     for (const n of [1, 2, 3, 4]) assert.equal(await attachments(origin, n), 1, `shell ${n} never reattached`);
@@ -559,6 +597,66 @@ async function longStrip(browser, fixture, watched) {
   }
 }
 
+// Split-view tab-order regressions (Findings #4 & #5):
+// - Cross-window storage tab-order sync reconciles split slot strips immediately.
+// - A refresh arriving while holding a tab over its own slot position never silently reorders.
+async function splitOrderAndHeldDrag(browser, fixture, watched) {
+  const { origin } = fixture;
+  await seed(fixture, 4);
+  const { context, page } = await openDrawer(browser, watched, origin, { attach: [4, 3, 2, 1], prefs: FULL, context: WIDE });
+  try {
+    await page.locator(SPLIT).click();
+    await expectLayout(page, "column(1 2*)", "split with slot 0=[1], slot 1=[2,3,4]");
+    // Reorder tabs from a second window -> split window receives storage event and reconciles slot strips immediately.
+    const page2 = await newWatchedPage(context, watched);
+    try {
+      await openWorkspace(page2, origin, 1);
+      await openQuickShell(page2, OPENER);
+      await dragBeside(page2, 4, 2, "left");
+      await page2.mouse.up();
+      await expectOrder(page2, "1 4 2 3", "second window reordered tabs");
+    } finally {
+      await page2.close();
+    }
+    await expectOrder(page, "1 4 2 3", "split window reconciled slot strip order from storage event");
+
+    const stripOrder = async (slotIdx) => {
+      const call = await called(page);
+      const ids = await page.locator(`.persea-quick-shell__slot-bar[data-slot="${slotIdx}"] .persea-quick-shell__tab-item > button[role="tab"]`)
+        .evaluateAll((nodes) => nodes.map((n) => n.dataset.shellId));
+      return ids.map(call).join(" ");
+    };
+    assert.equal(await stripOrder(0), "1", "slot 0 DOM strip holds shell 1");
+    assert.equal(await stripOrder(1), "4 2 3", "slot 1 DOM strip reconciled order 4 2 3");
+
+    // Hold tab 2 (currently shell 4 in slot 1=[4,2,3]) over its OWN position while an explicit discovery refresh runs ->
+    // wait for the refreshed agent label to appear while still held, then release: order & DOM strips must stay unchanged.
+    const slot1Tabs = () => page.locator('.persea-quick-shell__slot-bar[data-slot="1"] .persea-quick-shell__tab-item');
+    const firstInSlot1 = await slot1Tabs().first().boundingBox();
+    await page.mouse.move(firstInSlot1.x + firstInSlot1.width / 2, firstInSlot1.y + firstInSlot1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(firstInSlot1.x + firstInSlot1.width / 2 + 8, firstInSlot1.y + firstInSlot1.height / 2, { steps: 4 });
+    await postControl(origin, { agents: { [shellName(4)]: agent(4, "working") } });
+    await page.evaluate(() => {
+      const bc = new BroadcastChannel("persea-quick-shell-sync-v1");
+      bc.postMessage({ type: "changed", senderId: "external-refresh-probe" });
+      bc.close();
+    });
+    await until(async () => {
+      const text = await slot1Tabs().first().textContent();
+      return /Agent 4/.test(text || "") || text;
+    }, "explicit discovery refresh updated shell 4 label while pointer was held");
+    await page.mouse.up();
+    await settle(page);
+    await expectOrder(page, "1 4 2 3", "refresh while holding a tab over its own slot position never reorders");
+    assert.equal(await stripOrder(0), "1", "slot 0 DOM strip unchanged after held refresh");
+    assert.equal(await stripOrder(1), "4 2 3", "slot 1 DOM strip unchanged after held refresh");
+    await expectNoResize(origin, "split order and held drag");
+  } finally {
+    await context.close();
+  }
+}
+
 runCases("quick-shell tab order", {
   "dragging tabs": dragging,
   "cancelling": cancelling,
@@ -567,6 +665,7 @@ runCases("quick-shell tab order", {
   "late list": lateList,
   "long strip": longStrip,
   "right to left": rightToLeft,
+  "split order and held drag": splitOrderAndHeldDrag,
 }).catch((error) => {
   console.error(error);
   process.exit(1);
