@@ -884,12 +884,15 @@ function splitTableRow(raw: string, columns?: number): string[] {
   return split(blankFormulas(row, findRowFormulas(row, columns, (outline) => split(outline).length)));
 }
 
+const RELATIVE_FILENAME_LINE_HREF_RE = /^(?:[^\s/\\:?#]+\/)*[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,10}:[1-9]\d{0,6}(?:-[1-9]\d{0,6})?$/;
+
 function isSafeRelativeFileHref(href: string): boolean {
   if (!href || href.length > 1024) return false;
   if (/[\u0000-\u0020\u007f\\]/.test(href)) return false;
   if (href.startsWith("//") || href.startsWith("#")) return false;
-  // Reject any explicit URI scheme (javascript:, data:, mailto:, file:, etc.)
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href)) return false;
+  // Reject any explicit URI scheme (javascript:, data:, mailto:, file:, etc.),
+  // while permitting validated local filename + numeric line anchors (e.g. `plan.md:42-57`).
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href) && !RELATIVE_FILENAME_LINE_HREF_RE.test(href)) return false;
   return true;
 }
 

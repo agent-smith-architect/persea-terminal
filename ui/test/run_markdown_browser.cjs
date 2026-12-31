@@ -121,7 +121,7 @@ async function waitForFormulas(page, reader) {
 }
 
 /** What both readers must show for INLINE. `isNarrow` if the long formula is wider than the text. */
-async function assertInlineDocument(page, reader, label, { hasFileLinks, isNarrow }) {
+async function assertInlineDocument(page, reader, label, { isNarrow }) {
   await waitForFormulas(page, reader);
   await page.evaluate(() => document.fonts.ready);
   await page.waitForFunction(([selector, expected]) =>
@@ -151,8 +151,8 @@ async function assertInlineDocument(page, reader, label, { hasFileLinks, isNarro
   }, reader);
   assert.deepEqual(seen, {
     states: ["rendered"],
-    // A note has no files to link to, so there the label stays in its paragraph.
-    holders: ["H1", "P", "P", "STRONG", "EM", hasFileLinks ? "BUTTON" : "P", "A", "TH", "TH", "TD", "LI", "P"],
+    // Both Files and Notes link local Markdown targets via relative-link buttons.
+    holders: ["H1", "P", "P", "STRONG", "EM", "BUTTON", "A", "TH", "TH", "TD", "LI", "P"],
     sourceShown: false,
     isMath: true,
     tableCells: [2, 2],
@@ -301,11 +301,11 @@ async function main() {
     {
       const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
       await page.goto(fixture.origin + fileURL("inline.md"));
-      await assertInlineDocument(page, reader, `${ENGINE} Files`, { hasFileLinks: true, isNarrow: false });
+      await assertInlineDocument(page, reader, `${ENGINE} Files`, { isNarrow: false });
       await page.setViewportSize({ width: 390, height: 844 });
-      await assertInlineDocument(page, reader, `${ENGINE} Files, made narrow`, { hasFileLinks: true, isNarrow: true });
+      await assertInlineDocument(page, reader, `${ENGINE} Files, made narrow`, { isNarrow: true });
       await page.setViewportSize({ width: 1280, height: 840 });
-      await assertInlineDocument(page, reader, `${ENGINE} Files, made wide again`, { hasFileLinks: true, isNarrow: false });
+      await assertInlineDocument(page, reader, `${ENGINE} Files, made wide again`, { isNarrow: false });
 
       // A comment on the sentence quotes it as written, under a heading named as written.
       // Dragged, because a triple click ends at a formula in both engines.
@@ -643,7 +643,7 @@ async function main() {
       await page.locator('.persea-notes__list-item:has-text("Inline note")').click();
       await page.waitForFunction((text) => document.querySelector(".persea-notes__editor")?.value === text, INLINE);
       await page.locator(".persea-notes__preview-toggle").click();
-      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes`, { hasFileLinks: false, isNarrow: false });
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes`, { isNarrow: false });
       // Another font size leaves the drawer as wide as it is, but not the formulas.
       const setFontSize = async (button, px) => {
         await page.locator(".persea-notes__overflow").click();
@@ -655,12 +655,12 @@ async function main() {
       const width = () => page.locator(".persea-notes__preview").evaluate((el) => el.clientWidth);
       const before = await width();
       await setFontSize("font:inc", 24);
-      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a large font`, { hasFileLinks: false, isNarrow: true });
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a large font`, { isNarrow: true });
       await setFontSize("font:dec", 14);
-      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a small font again`, { hasFileLinks: false, isNarrow: false });
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, in a small font again`, { isNarrow: false });
       assert.equal(await width(), before, `${ENGINE}: only the font size has changed`);
       await page.setViewportSize({ width: 390, height: 844 });
-      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, made narrow`, { hasFileLinks: false, isNarrow: true });
+      await assertInlineDocument(page, ".persea-notes__preview", `${ENGINE} Notes, made narrow`, { isNarrow: true });
       await finish("Notes with inline formulas");
     }
 

@@ -1,4 +1,5 @@
 import { boundedFetch } from "./bounded_fetch";
+import { classifyNotesPath, type NotesLinkContext } from "./notes_links";
 
 export type StatVerifyResult = "file" | "dir" | "missing" | "forbidden" | "error" | "aborted";
 export type StatVerifyPriority = "hover" | "action";
@@ -18,6 +19,7 @@ export type RelativeFileStatVerifierOptions = Readonly<{
   missTtlMs?: number;
   maxConcurrent?: number;
   now?: () => number;
+  notesContext?: NotesLinkContext;
 }>;
 
 export type VerifyOptions = Readonly<{
@@ -76,6 +78,7 @@ export class RelativeFileStatVerifier {
   private readonly missTtlMs: number;
   private readonly maxConcurrent: number;
   private readonly now: () => number;
+  private notesContext?: NotesLinkContext;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly queue: QueueEntry[] = [];
@@ -89,6 +92,17 @@ export class RelativeFileStatVerifier {
     this.missTtlMs = Math.max(0, options.missTtlMs ?? DEFAULT_MISS_TTL_MS);
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
     this.now = options.now ?? (() => Date.now());
+    this.notesContext = options.notesContext;
+  }
+
+  setNotesContext(ctx?: NotesLinkContext): void {
+    const prevRoot = this.notesContext?.notesRoot ?? "";
+    const nextRoot = ctx?.notesRoot ?? "";
+    const prevRealms = this.notesContext?.noteRealms?.join(",") ?? "";
+    const nextRealms = ctx?.noteRealms?.join(",") ?? "";
+    if (prevRoot === nextRoot && prevRealms === nextRealms) return;
+    this.notesContext = ctx;
+    this.clear();
   }
 
   private keyOf(realm: string, path: string): string {
@@ -96,6 +110,9 @@ export class RelativeFileStatVerifier {
   }
 
   peek(realm: string, path: string): CacheResult | undefined {
+    const classified = classifyNotesPath(path, realm, this.notesContext);
+    if (classified.kind === "restricted") return "forbidden";
+    if (classified.kind === "noteAsset") return "file";
     const key = this.keyOf(realm, path);
     const entry = this.cache.get(key);
     if (!entry) return undefined;
@@ -123,6 +140,13 @@ export class RelativeFileStatVerifier {
   }
 
   verify(realm: string, path: string, opts: boolean | VerifyOptions = false): Promise<StatVerifyResult> {
+    const classified = classifyNotesPath(path, realm, this.notesContext);
+    if (classified.kind === "restricted") {
+      return Promise.resolve("forbidden");
+    }
+    if (classified.kind === "noteAsset") {
+      return Promise.resolve("file");
+    }
     const bypassMissCache = typeof opts === "boolean" ? opts : Boolean(opts.bypassMissCache);
     const priority: StatVerifyPriority = typeof opts === "boolean" ? "hover" : (opts.priority ?? "hover");
     const key = this.keyOf(realm, path);
@@ -169,7 +193,9 @@ export class RelativeFileStatVerifier {
 
     const runFetch = async (): Promise<StatVerifyResult> => {
       if (abort.signal.aborted || currentEpoch !== this.epoch) return "aborted";
-      const url = `/api/files/stat?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(path)}`;
+      const url = classified.kind === "note"
+        ? `/api/notes/doc?realm=${encodeURIComponent(classified.realm)}&name=${encodeURIComponent(classified.name)}`
+        : `/api/files/stat?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(path)}`;
       try {
         const resp = await this.fetcher(url, {
           method: "GET",
@@ -180,7 +206,7 @@ export class RelativeFileStatVerifier {
         if (abort.signal.aborted || currentEpoch !== this.epoch) return "aborted";
         if (resp.ok) {
           let kind: "file" | "dir" = "file";
-          if (typeof resp.json === "function") {
+          if (classified.kind === "file" && typeof resp.json === "function") {
             try {
               const payload = (await resp.json()) as { kind?: unknown } | null;
               if (payload && payload.kind === "dir") kind = "dir";

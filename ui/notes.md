@@ -32,7 +32,9 @@ with CLI agents by file path.
   `GET /api/notes`, `GET /api/notes/doc` (`ETag`/`304`), `PUT /api/notes/doc`
   (`If-None-Match: *` or `If-Match: "<sha256>"`, CSRF + Same-Origin), and
   `POST /api/notes/mutate` (`set_title`, `delete`, `restore`), advertising
-  enabled realms via `<meta name="persea-note-realms">`.
+  enabled realms via `<meta name="persea-note-realms">` and the configured
+  Notes root via `<meta name="persea-notes-root">` (routing hint only; all
+  authorization stays server-side).
 
 ## UI modules
 
@@ -54,8 +56,17 @@ with CLI agents by file path.
   `\(…\)`) become native MathML through a lazy worker, and stay LaTeX when they
   cannot be drawn faithfully. `$` follows the rules of Pandoc and GitHub, so that
   prices and shell variables stay text; text from a terminal never uses it.
+- [`ui/src/notes_links.ts`](src/notes_links.ts): Pure path classifier matching
+  `<notes_root>/<realm>/<note>.md` and `<notes_root>/<realm>/assets/<32hex>.<ext>`
+  strictly to the originating realm so terminals, Quick Shell, Reader Split,
+  Markdown previews, and `/file` URLs route Notes paths directly to Notes and
+  the dedicated Note image preview (`ui/src/note_image_preview.ts`), refusing
+  internal metadata, `.trash/`, traversal, and cross-realm paths without
+  querying `/api/files/*` or falling back to an external file previewer.
 - [`ui/src/notes_drawer.ts`](src/notes_drawer.ts): Workspace-scoped multi-tab
-  drawer (left-dock default), native `<textarea>` + safe Markdown preview,
+  drawer (left-dock default, plus standalone `mode: "page"` for `/file`),
+  targeted `openNote()` with ETag revalidation and wrapped-text line selection,
+  sibling Markdown link navigation, native `<textarea>` + safe Markdown preview,
   SSD-friendly debounced saves (2s idle / 15s max-wait + bounded local recovery
   drafts), non-destructive conflict bar (`Keep both` / `Overwrite` /
   `Reload disk`), 10s Delete Undo, header `⇄` left/right dock flip, and

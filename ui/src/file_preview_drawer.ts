@@ -13,6 +13,7 @@ import {
 import { buildFileViewerUrl, FileBrowserView, type FileLocation } from "./file_browser_view";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import type { InsertEditors } from "./insert_editors";
+import type { NoteTargetActivation } from "./notes_links";
 
 export {
   clampDrawerWidthPct,
@@ -30,6 +31,9 @@ const STORAGE_KEY = "persea-file-drawer-prefs-v1";
 export type FilePreviewDrawerOptions = Readonly<{
   realms: readonly string[];
   reviewRealms?: readonly string[];
+  noteRealms?: readonly string[];
+  notesRoot?: string;
+  onOpenNoteTarget?: (target: NoteTargetActivation) => boolean;
   win?: Window;
   fetch?: typeof boundedFetch;
   topAnchor?: () => HTMLElement | null;
@@ -80,6 +84,9 @@ export class FilePreviewDrawer {
     const view = new FileBrowserView({
       realms: options.realms,
       ...(options.reviewRealms ? { reviewRealms: options.reviewRealms } : {}),
+      ...(options.noteRealms ? { noteRealms: options.noteRealms } : {}),
+      ...(options.notesRoot ? { notesRoot: options.notesRoot } : {}),
+      ...(options.onOpenNoteTarget ? { onOpenNoteTarget: options.onOpenNoteTarget } : {}),
       mode: "drawer",
       win: this.win,
       fetch: options.fetch ?? boundedFetch,

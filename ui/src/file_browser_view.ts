@@ -61,6 +61,7 @@ import { formatStagedAttachmentTTL } from "./composer_attachments";
 import { browserClockExpiry, isStagedAttachmentPath } from "./image_staging_client";
 import { publishStagedFileMissing, stagedFileName } from "./staged_files";
 import { insertDocumentId, insertReferenceAtCaret, type InsertEditor, type InsertEditors } from "./insert_editors";
+import { classifyNotesPath, resolveMarkdownLocalHref, restrictedNotesMessage, type NoteTargetActivation } from "./notes_links";
 import { decodeEditableText, StagedTextEditor, type EditableText } from "./staged_text_editor";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import { chevronIcon, fileDocIcon, workspaceFolderIcon } from "./workspace_icons";
@@ -128,6 +129,12 @@ export type FileLocation = Readonly<{
 export type FileBrowserViewOptions = Readonly<{
   realms: readonly string[];
   reviewRealms?: readonly string[];
+  /** Realms advertising durable `/api/notes*` Markdown notes support. */
+  noteRealms?: readonly string[];
+  /** Absolute host root directory containing per-realm Notes directories (`<notesRoot>/<realm>`). */
+  notesRoot?: string;
+  /** Optional handler invoked when navigation resolves to a Persea Note or Note image asset. */
+  onOpenNoteTarget?: (target: NoteTargetActivation) => boolean;
   mode: "page" | "drawer";
   initial?: FileLocation;
   win?: Window;
@@ -239,50 +246,11 @@ export function resolveRelativeFilePath(
   currentFilePath: string,
   rawHref: string,
 ): Readonly<{ path: string; line?: number; endLine?: number }> | undefined {
-  const href = rawHref.trim();
-  if (!href || href.length > 1024) return undefined;
-  if (/[\u0000-\u0020\u007f\\]/.test(href)) return undefined;
-  if (href.startsWith("//") || href.startsWith("#")) return undefined;
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href)) return undefined;
-
-  let pathPart = href;
-  let lineRange: Readonly<{ start: number; end: number }> | undefined;
-  const hashIdx = pathPart.indexOf("#");
-  if (hashIdx >= 0) {
-    lineRange = parseFileLineHash(pathPart.slice(hashIdx));
-    pathPart = pathPart.slice(0, hashIdx);
-  }
-  const queryIdx = pathPart.indexOf("?");
-  if (queryIdx >= 0) {
-    pathPart = pathPart.slice(0, queryIdx);
-  }
-  if (!pathPart) return undefined;
-
-  let decoded = pathPart;
-  try {
-    decoded = decodeURIComponent(pathPart);
-  } catch {
-    return undefined;
-  }
-  if (/[\u0000\r\n\\]/.test(decoded)) return undefined;
-
-  const baseDir = currentFilePath.includes("/")
-    ? currentFilePath.slice(0, currentFilePath.lastIndexOf("/")) || "/"
-    : "/";
-  const rawJoined = decoded.startsWith("/") ? decoded : `${baseDir === "/" ? "" : baseDir}/${decoded}`;
-  const outParts: string[] = [];
-  for (const seg of rawJoined.split("/")) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (outParts.length > 0) outParts.pop();
-      continue;
-    }
-    outParts.push(seg);
-  }
-  const normalized = `/${outParts.join("/")}`;
+  const resolved = resolveMarkdownLocalHref(currentFilePath, rawHref);
+  if (!resolved) return undefined;
   return Object.freeze({
-    path: normalized,
-    ...(lineRange ? { line: lineRange.start, endLine: lineRange.end } : {}),
+    path: resolved.path,
+    ...(resolved.line !== undefined ? { line: resolved.line, endLine: resolved.endLine ?? resolved.line } : {}),
   });
 }
 
@@ -1747,6 +1715,44 @@ export class FileBrowserView {
       ? target.realm
       : (this.activeRealm || this.realms[0] || "");
     const targetPath = target.path?.trim() ?? "";
+    if (targetPath && this.options.notesRoot) {
+      const classified = classifyNotesPath(targetPath, targetRealm || "", {
+        notesRoot: this.options.notesRoot,
+        ...(this.options.noteRealms ? { noteRealms: this.options.noteRealms } : {}),
+      });
+      if (classified.kind === "restricted") {
+        this.notify(restrictedNotesMessage(classified.reason));
+        return;
+      }
+      if (classified.kind === "note" || classified.kind === "noteAsset") {
+        const activation: NoteTargetActivation = classified.kind === "note"
+          ? Object.freeze({
+            kind: "note" as const,
+            realm: classified.realm,
+            name: classified.name,
+            path: targetPath,
+            ...(target.line !== undefined ? { line: target.line } : {}),
+            ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+          })
+          : Object.freeze({
+            kind: "noteAsset" as const,
+            realm: classified.realm,
+            name: classified.name,
+            path: targetPath,
+          });
+        if (this.options.mode === "page") {
+          if (!this.guardLeave(() => { void this.open(target, navOpts); })) {
+            if (this.realmSelect) this.realmSelect.value = this.activeRealm;
+            return;
+          }
+        }
+        if (this.options.onOpenNoteTarget?.(activation)) {
+          return;
+        }
+        this.notify("Notes paths are managed in Notes, not File Browser.");
+        return;
+      }
+    }
     if (editing && targetPath === editing.path && targetRealm === editing.realm) return;
     // Always guard before open() reaches resetReviewState(), including same-file
     // line jumps (e.g. notes.txt:2), so active review drafts are never discarded.
@@ -3505,13 +3511,25 @@ export class FileBrowserView {
 
   private openRelativeLink(href: string): void {
     if (!this.activeRealm || !this.activePath) return;
-    const resolved = resolveRelativeFilePath(this.activePath, href);
+    const resolved = resolveMarkdownLocalHref(this.activePath, href);
     if (!resolved) return;
+    // Classify unnormalized `rawPath` first so encoded/raw traversal targeting
+    // the Notes store (e.g. `<notesRoot>/other/%2e%2e/local/a.md`) fails closed.
+    if (this.options.notesRoot) {
+      const classified = classifyNotesPath(resolved.rawPath, this.activeRealm, {
+        notesRoot: this.options.notesRoot,
+        ...(this.options.noteRealms ? { noteRealms: this.options.noteRealms } : {}),
+      });
+      if (classified.kind === "restricted") {
+        this.notify(restrictedNotesMessage(classified.reason));
+        return;
+      }
+    }
     void this.open({
       realm: this.activeRealm,
       path: resolved.path,
-      ...(resolved.line ? { line: resolved.line } : {}),
-      ...(resolved.endLine ? { endLine: resolved.endLine } : {}),
+      ...(resolved.line !== undefined ? { line: resolved.line } : {}),
+      ...(resolved.endLine !== undefined ? { endLine: resolved.endLine } : {}),
     });
   }
 

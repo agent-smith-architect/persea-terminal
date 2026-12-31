@@ -212,6 +212,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
   fileBrowserRealms?: readonly string[];
   // Realms advertising durable `/api/notes*` Markdown notes support.
   noteRealms?: readonly string[];
+  // Absolute host root directory containing per-realm Notes directories (`<notesRoot>/<realm>`).
+  notesRoot?: string;
   // Fallback realm name when composerStorageScope is absent (tests/mock panes).
   paneRealm?: string;
   // Active pane working directory (from `/api/inventory` `pane_path`) used to

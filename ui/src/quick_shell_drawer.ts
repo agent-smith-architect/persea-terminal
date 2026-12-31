@@ -291,6 +291,8 @@ export type QuickShellDrawerOptions = Readonly<{
   speechToText?: import("./capabilities").SpeechCapability;
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
+  noteRealms?: readonly string[];
+  notesRoot?: string;
   phoneFullScreen?: boolean;
   workspaceScope?: string;
   parkedIdleMs?: number;
@@ -5820,6 +5822,8 @@ export class QuickShellDrawer {
       speechToText: this.options.speechToText,
       ...(this.options.filePreviewUrl ? { filePreviewUrl: this.options.filePreviewUrl } : {}),
       ...(this.options.fileBrowserRealms ? { fileBrowserRealms: this.options.fileBrowserRealms } : {}),
+      ...(this.options.noteRealms && this.options.noteRealms.length > 0 ? { noteRealms: this.options.noteRealms } : {}),
+      ...(this.options.notesRoot ? { notesRoot: this.options.notesRoot } : {}),
       paneRealm: shell.realm,
       ...(shell.panePath && !shell.panePathLossy ? { panePath: shell.panePath, panePathKnown: true } : {}),
       ...(this.options.beginFileActivation ? { beginFileActivation: this.options.beginFileActivation } : {}),
