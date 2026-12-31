@@ -36,7 +36,17 @@ import {
   type NoteSummary,
 } from "./notes_api";
 import { insertDocumentId, insertReferenceAtCaret, type InsertEditor, type InsertEditors } from "./insert_editors";
+import { NoteImageLightbox, type NoteImageTarget } from "./note_image_preview";
+import {
+  classifyNotesPath,
+  computeLineSelectionOffsets,
+  isValidNoteName,
+  normalizeNotesRoot,
+  resolveMarkdownLocalHref,
+  restrictedNotesMessage,
+} from "./notes_links";
 import { convertClipboardToMarkdown, insertTextIntoTextarea, isSingleImageHtml, stripAnsiEscapes } from "./notes_paste";
+import type { FileLinkTarget } from "./terminal_links";
 
 const DRAWER_PREFS_KEY = "persea-notes-drawer-prefs-v1";
 const EDITOR_PREFS_KEY = "persea-notes-editor-prefs-v1";
@@ -123,9 +133,26 @@ interface TabState {
   legacyBackup?: Readonly<{ key: string; content: string }>;
 }
 
+export type NotesOpenTarget = Readonly<{
+  realm: string;
+  name: string;
+  line?: number;
+  endLine?: number;
+}>;
+
+export type NotesOpenOptions = Readonly<{
+  preferredSide?: DrawerSide;
+  focus?: boolean;
+  activationToken?: number;
+}>;
+
 export type NotesDrawerOptions = Readonly<{
   speechToText?: import("./capabilities").SpeechCapability;
   realms: readonly string[];
+  /** Absolute host root directory containing per-realm Notes directories (`<notesRoot>/<realm>`). */
+  notesRoot?: string;
+  /** Mount mode: `"drawer"` (default overlay) or `"page"` (standalone `/file` view). */
+  mode?: "drawer" | "page";
   /** Max image upload size in bytes (0 disables image paste/attach; existing images still render in Preview). */
   imageMaxBytes?: number;
   win?: Window;
@@ -134,6 +161,12 @@ export type NotesDrawerOptions = Readonly<{
   onOpenChange?: (open: boolean) => void;
   onSideChange?: (side: DrawerSide, explicitByUser: boolean) => void;
   onToast?: (message: string) => void;
+  /** Optional handler for opening a clicked Notes image asset link. */
+  onOpenNoteAsset?: (target: NoteImageTarget) => boolean;
+  /** Optional handler for opening an explicit non-Notes absolute file link from Markdown Preview. */
+  onOpenExternalFile?: (target: FileLinkTarget) => boolean;
+  /** Optional callback fired when the active note changes (used by standalone `/file` page). */
+  onActiveNoteChanged?: (loc: Readonly<{ realm: string; name?: string; path?: string; displayTitle?: string; line?: number; endLine?: number }>) => void;
   composerBridge?: ReviewComposerBridge;
   /** Hears that the operator went into the note editor, so that an agent reference goes there. */
   insertEditors?: InsertEditors;
@@ -206,7 +239,10 @@ export class NotesDrawer {
   private readonly win: Window;
   private readonly doc: Document;
   private readonly fetcher: typeof boundedFetch;
-  private readonly drawer: DockedDrawer;
+  private readonly isPageMode: boolean;
+  private readonly drawer?: DockedDrawer;
+  private readonly notesRoot?: string;
+  private fallbackImageLightbox?: NoteImageLightbox;
   private readonly notesId: string;
   private readonly fontStyleEl: HTMLStyleElement;
   private readonly idleSaveMs: number;
@@ -267,6 +303,22 @@ export class NotesDrawer {
   private renamingKey?: string;
   private disposed = false;
   private hydrating = false;
+  private scopeHydrated = false;
+  private bgHydrationGen = 0;
+  private readonly closedBeforeHydration = new Set<string>();
+  private readonly unresolvedSavedTabs = new Set<string>();
+  private noteActivationSeq = 0;
+  private pendingActivation?: Readonly<{
+    token: number;
+    drawerToken: number;
+    interactionSeq: number;
+    editClock: number;
+    scope: string;
+  }>;
+  private activeLineRange?: Readonly<{ key: string; line: number; endLine?: number }>;
+  private measureWidthPx?: number;
+  private pageNotFoundMessage?: string;
+  private lastReportedActiveNoteKey = "";
   private hydrationGen = 0;
   private userInteractionSeq = 0;
   private resolvingConflict = false;
@@ -303,12 +355,14 @@ export class NotesDrawer {
     this.win = options.win ?? window;
     this.doc = this.win.document;
     this.fetcher = options.fetch ?? boundedFetch;
+    this.isPageMode = options.mode === "page";
+    this.notesRoot = normalizeNotesRoot(options.notesRoot);
     this.idleSaveMs = options.idleSaveMs ?? NOTES_IDLE_SAVE_MS;
     this.maxWaitSaveMs = options.maxWaitSaveMs ?? NOTES_MAX_WAIT_SAVE_MS;
     this.imageMaxBytes = Math.max(0, options.imageMaxBytes ?? 0);
     this.currentScope = options.initialScope || SHARED_NOTES_SCOPE;
     this.activeRealm = options.realms[0] ?? "";
-    if (this.currentScope === SHARED_NOTES_SCOPE) {
+    if (!this.isPageMode && this.currentScope === SHARED_NOTES_SCOPE) {
       this.migrateLegacyScopesToShared();
     }
     notesInstanceSeq += 1;
@@ -318,7 +372,7 @@ export class NotesDrawer {
     this.mathHandle = acquireMathPreviewClient(this.win);
     if (typeof MutationObserver === "function" && this.doc.body) {
       const themeObs = new MutationObserver(() => {
-        if (this.disposed || !this.drawer.isOpen || this.mode !== "preview") return;
+        if (this.disposed || !this.isSurfaceOpen() || this.mode !== "preview") return;
         if (this.previewEl.querySelector('.persea-mermaid, pre[data-fence="mermaid"]')) {
           this.renderPreviewIfVisible();
         }
@@ -334,38 +388,50 @@ export class NotesDrawer {
     (this.doc.head ?? this.doc.documentElement).append(styleEl);
     this.fontStyleEl = styleEl;
 
-    this.drawer = new DockedDrawer({
-      storageKey: DRAWER_PREFS_KEY,
-      defaultSide: "left",
-      defaultWidthPct: 45,
-      ariaLabel: "Notes",
-      resizeLabel: "Resize notes drawer",
-      extraClass: "persea-notes-drawer",
-      contentExtraClass: "persea-notes-drawer__content",
-      resizeExtraClass: "persea-notes-drawer__resize",
-      win: this.win,
-      fitMobileVisualViewport: true,
-      ...(options.topAnchor ? { topAnchor: options.topAnchor } : {}),
-      onOpenChange: (open) => {
-        if (!open) {
-          this.dictation?.reset();
-          this.hydrationGen += 1;
-          this.hydrating = false;
-          this.closePopovers();
-          this.cancelRename();
-          this.clearPreviewEnhancements();
-          options.insertEditors?.release(this.insertEditor);
-          void this.flushActiveSave();
-        } else if (this.mode === "preview") {
-          this.renderPreviewIfVisible();
-        }
-        options.onOpenChange?.(open);
-      },
-      ...(options.onSideChange ? { onSideChange: options.onSideChange } : {}),
-      onGeometryChange: (prefs) => this.syncOverflowGeometry(prefs),
-      onEscape: () => this.handleDrawerEscape(),
-    });
-    this.element = this.drawer.element;
+    let mountHost: HTMLElement;
+    if (this.isPageMode) {
+      const pageWrap = this.doc.createElement("div");
+      pageWrap.className = "persea-notes-page persea-notes-drawer";
+      pageWrap.setAttribute("role", "main");
+      pageWrap.setAttribute("aria-label", "Notes");
+      this.element = pageWrap;
+      mountHost = pageWrap;
+    } else {
+      const drawer = new DockedDrawer({
+        storageKey: DRAWER_PREFS_KEY,
+        defaultSide: "left",
+        defaultWidthPct: 45,
+        ariaLabel: "Notes",
+        resizeLabel: "Resize notes drawer",
+        extraClass: "persea-notes-drawer",
+        contentExtraClass: "persea-notes-drawer__content",
+        resizeExtraClass: "persea-notes-drawer__resize",
+        win: this.win,
+        fitMobileVisualViewport: true,
+        ...(options.topAnchor ? { topAnchor: options.topAnchor } : {}),
+        onOpenChange: (open) => {
+          if (!open) {
+            this.dictation?.reset();
+            this.hydrationGen += 1;
+            this.hydrating = false;
+            this.closePopovers();
+            this.cancelRename();
+            this.clearPreviewEnhancements();
+            options.insertEditors?.release(this.insertEditor);
+            void this.flushActiveSave();
+          } else if (this.mode === "preview") {
+            this.renderPreviewIfVisible();
+          }
+          options.onOpenChange?.(open);
+        },
+        ...(options.onSideChange ? { onSideChange: options.onSideChange } : {}),
+        onGeometryChange: (prefs) => this.syncOverflowGeometry(prefs),
+        onEscape: () => this.handleDrawerEscape(),
+      });
+      this.drawer = drawer;
+      this.element = drawer.element;
+      mountHost = drawer.content;
+    }
 
     const root = this.doc.createElement("div");
     root.className = "persea-notes";
@@ -435,7 +501,20 @@ export class NotesDrawer {
     this.closeBtn = closeBtn;
 
     controls.append(previewBtn, sendBtn, flipBtn, overflowBtn, closeBtn);
-    this.syncFlipButton(this.drawer.currentPrefs);
+    if (this.isPageMode) {
+      flipBtn.hidden = true;
+      closeBtn.hidden = true;
+      if (!options.composerBridge) {
+        sendBtn.hidden = true;
+      }
+      const dashLink = this.doc.createElement("a");
+      dashLink.className = "persea-notes__btn persea-notes__dash-link";
+      dashLink.href = "/";
+      dashLink.textContent = "Dashboard";
+      controls.append(dashLink);
+    } else if (this.drawer) {
+      this.syncFlipButton(this.drawer.currentPrefs);
+    }
     header.append(tabsWrap, newBtn, allBtn, controls);
 
     // --- Inline rename bar ---
@@ -631,7 +710,7 @@ export class NotesDrawer {
     editor.addEventListener("paste", (event) => this.handleEditorPaste(event));
     this.editorEl = editor;
     this.insertEditor = Object.freeze({
-      isOpen: () => this.drawer.isOpen && !editor.hidden && Boolean(this.activeTab()),
+      isOpen: () => this.isSurfaceOpen() && !editor.hidden && Boolean(this.activeTab()),
       target: () => {
         const tab = this.activeTab();
         if (!tab || tab.locked || editor.readOnly || editor.disabled) return undefined;
@@ -704,7 +783,7 @@ export class NotesDrawer {
     if (options.speechToText?.enabled) {
       this.dictation = new DictationBar(editor, options.speechToText, {
         destination: "note",
-        available: () => !this.disposed && this.drawer.isOpen && this.mode === "edit" && this.viewMode === "note"
+        available: () => !this.disposed && this.isSurfaceOpen() && this.mode === "edit" && this.viewMode === "note"
           && !!this.dictationTab && !this.dictationTab.locked && this.activeTab() === this.dictationTab,
         // A scratch note acquires its permanent key on the first autosave.
         // Object identity keeps the same editor valid across that rename.
@@ -737,7 +816,7 @@ export class NotesDrawer {
       this.dictation?.slot ?? footer,
       imageInput,
     );
-    this.drawer.content.append(root);
+    mountHost.append(root);
 
     // Whole-drawer drag-and-drop protection: prevent missed image drops from
     // navigating the browser away from the terminal app.
@@ -821,10 +900,33 @@ export class NotesDrawer {
     };
     root.addEventListener("pointerdown", onRootPointerDown);
 
+    if (this.isPageMode) {
+      const onPageKeyDown = (event: KeyboardEvent) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key !== "Escape") return;
+        if (this.handleDrawerEscape()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      };
+      root.addEventListener("keydown", onPageKeyDown);
+      const onPageBeforeUnload = (event: BeforeUnloadEvent) => {
+        if (this.hasPendingEdits()) {
+          event.preventDefault();
+          event.returnValue = "";
+        }
+      };
+      this.win.addEventListener("beforeunload", onPageBeforeUnload);
+      this.cleanup.push(
+        () => root.removeEventListener("keydown", onPageKeyDown),
+        () => this.win.removeEventListener("beforeunload", onPageBeforeUnload),
+      );
+    }
+
     const onVisibilityChange = () => {
       if (this.doc.visibilityState === "hidden") {
         this.flushKeepaliveOnUnload();
-      } else if (this.drawer.isOpen) {
+      } else if (this.isSurfaceOpen()) {
         void this.refreshActiveFromDisk(true);
       }
     };
@@ -840,16 +942,93 @@ export class NotesDrawer {
     );
   }
 
-  get isOpen(): boolean { return this.drawer.isOpen; }
-  get side(): DrawerSide { return this.drawer.side; }
-  get homeSide(): DrawerSide { return this.drawer.homeSide; }
-  get widthPct(): number { return this.drawer.widthPct; }
+  private isSurfaceOpen(): boolean {
+    return this.isPageMode ? !this.disposed : Boolean(this.drawer?.isOpen);
+  }
 
-  renderedWidthPx(): number { return this.drawer.renderedWidthPx(); }
-  setSide(side: DrawerSide, explicitByUser = true): void { this.drawer.setSide(side, explicitByUser); }
+  get isOpen(): boolean { return this.isSurfaceOpen(); }
+  get side(): DrawerSide { return this.drawer?.side ?? "left"; }
+  get homeSide(): DrawerSide { return this.drawer?.homeSide ?? "left"; }
+  get widthPct(): number { return this.drawer?.widthPct ?? 100; }
 
-  isCoveringViewport(): boolean { return this.drawer.isCoveringViewport(); }
-  containsFocus(): boolean { return this.drawer.containsFocus(); }
+  renderedWidthPx(): number { return this.drawer?.renderedWidthPx() ?? this.rootEl.getBoundingClientRect().width; }
+  setSide(side: DrawerSide, explicitByUser = true): void { this.drawer?.setSide(side, explicitByUser); }
+
+  isCoveringViewport(): boolean { return this.drawer?.isCoveringViewport() ?? true; }
+  containsFocus(): boolean {
+    if (this.drawer) return this.drawer.containsFocus();
+    const active = this.doc.activeElement;
+    return Boolean(active && this.element.contains(active));
+  }
+
+  beginActivation(): number {
+    const token = ++this.noteActivationSeq;
+    const drawerToken = this.drawer ? this.drawer.beginActivation() : 0;
+    this.pendingActivation = Object.freeze({
+      token,
+      drawerToken,
+      interactionSeq: this.userInteractionSeq,
+      editClock: this.editClock,
+      scope: this.currentScope,
+    });
+    return token;
+  }
+
+  hasPendingEdits(): boolean {
+    return this.tabs.some((tab) => this.isTabPendingOrDirty(tab) || tab.locked);
+  }
+
+  /**
+   * Flushes all dirty tabs cleanly via normal non-keepalive saves before
+   * unmounting a standalone page view. Returns `false` (retaining the editor
+   * and showing the offending tab/banner) if any save fails or a conflict/
+   * remote-deletion remains unresolved.
+   */
+  async flushBeforeLeave(): Promise<boolean> {
+    if (this.disposed) return true;
+    this.clearSaveTimers();
+    this.flushPendingDraftBackup();
+    await this.assetUploadChain;
+    if (this.disposed) return true;
+    for (const tab of [...this.tabs]) {
+      if (this.disposed) return true;
+      await this.awaitPendingSaves(tab);
+      if (this.disposed || !this.tabs.includes(tab)) continue;
+      if (tab.locked || tab.conflictRemote || tab.deletedRemotely) {
+        this.activeTabKey = tab.key;
+        this.viewMode = "note";
+        this.renderTabs();
+        this.renderActiveTab();
+        this.setStatusForTab(tab, "Resolve unsaved changes before leaving");
+        return false;
+      }
+      if (tab.dirty) {
+        const saved = await this.saveTabSerialized(tab, false);
+        if (this.disposed) return true;
+        if (!saved || tab.dirty || tab.conflictRemote || tab.deletedRemotely) {
+          this.activeTabKey = tab.key;
+          this.viewMode = "note";
+          this.renderTabs();
+          this.renderActiveTab();
+          this.setStatusForTab(tab, tab.conflictRemote ? "Conflict — resolve before leaving" : "Could not save changes — resolve before leaving");
+          return false;
+        }
+      }
+      if (tab.unackedWrites.some((u) => !u.inFlight)) {
+        const reconciled = await this.reconcileUncertainWritesBeforeCommit(tab);
+        if (this.disposed) return true;
+        if (!reconciled || tab.dirty || tab.conflictRemote || tab.deletedRemotely) {
+          this.activeTabKey = tab.key;
+          this.viewMode = "note";
+          this.renderTabs();
+          this.renderActiveTab();
+          this.setStatusForTab(tab, "Could not confirm save — resolve before leaving");
+          return false;
+        }
+      }
+    }
+    return !this.hasPendingEdits();
+  }
 
   setWorkspaceContextLabel(label?: string): void {
     const cleaned = label?.trim() || undefined;
@@ -868,21 +1047,24 @@ export class NotesDrawer {
 
   open(opts?: Readonly<{ realm?: string; focus?: boolean; preferredSide?: DrawerSide }>): boolean {
     if (this.disposed || this.options.realms.length === 0) return false;
-    const wasOpen = this.drawer.isOpen;
+    this.pendingActivation = undefined;
+    const wasOpen = this.isSurfaceOpen();
     if (opts?.realm && this.options.realms.includes(opts.realm)) {
       if (opts.realm !== this.activeRealm) this.dictation?.reset();
       this.activeRealm = opts.realm;
       this.allRealmSelect.value = opts.realm;
     }
-    const landOnLibrary = !wasOpen && this.isNarrowOrCoarseViewport();
+    const landOnLibrary = !this.isPageMode && !wasOpen && this.isNarrowOrCoarseViewport();
     if (landOnLibrary) {
       this.viewMode = "library";
     }
     const focusBefore = this.doc.activeElement;
     const startInteractionSeq = ++this.userInteractionSeq;
-    const shown = this.drawer.show({
-      ...(opts?.preferredSide ? { preferredSide: opts.preferredSide } : {}),
-    });
+    const shown = this.drawer
+      ? this.drawer.show({
+        ...(opts?.preferredSide ? { preferredSide: opts.preferredSide } : {}),
+      })
+      : true;
     if (!shown) return false;
     // Move focus immediately into the drawer so typing never leaks to an
     // underlying terminal while hydration runs, and Escape works right away.
@@ -902,7 +1084,7 @@ export class NotesDrawer {
       }
     }
     void this.ensureScopeHydrated(landOnLibrary).then(() => {
-      if (this.disposed || !this.drawer.isOpen || this.userInteractionSeq !== startInteractionSeq) return;
+      if (this.disposed || !this.isSurfaceOpen() || this.userInteractionSeq !== startInteractionSeq) return;
       if (opts?.focus === false || this.renamingKey !== undefined) return;
       const nowActive = this.doc.activeElement;
       if (nowActive !== initialFocusTarget && nowActive !== focusBefore && nowActive !== this.doc.body) {
@@ -919,9 +1101,61 @@ export class NotesDrawer {
     return true;
   }
 
+  /**
+   * Opens a specific realm note directly (never toggling an open drawer closed
+   * and never landing on the mobile library view). Revalidates via ETag even if
+   * the tab is already active so external agent edits appear immediately, and
+   * optionally jumps to and selects cited 1-based line(s) in editor mode.
+   */
+  openNote(target: NotesOpenTarget, opts?: NotesOpenOptions): boolean {
+    if (this.disposed || !this.options.realms.includes(target.realm) || !isValidNoteName(target.name)) {
+      return false;
+    }
+    let drawerActivationToken: number | undefined;
+    if (opts?.activationToken !== undefined) {
+      const rec = this.pendingActivation;
+      if (
+        !rec
+        || rec.token !== opts.activationToken
+        || rec.interactionSeq !== this.userInteractionSeq
+        || rec.editClock !== this.editClock
+        || rec.scope !== this.currentScope
+      ) {
+        return false;
+      }
+      this.pendingActivation = undefined;
+      drawerActivationToken = rec.drawerToken;
+    } else {
+      this.pendingActivation = undefined;
+    }
+    const shown = this.drawer
+      ? this.drawer.show({
+        ...(opts?.preferredSide ? { preferredSide: opts.preferredSide } : {}),
+        ...(drawerActivationToken !== undefined ? { activationToken: drawerActivationToken } : {}),
+      })
+      : true;
+    if (!shown) return false;
+    if (target.realm !== this.activeRealm) {
+      this.dictation?.reset();
+      this.activeRealm = target.realm;
+      this.allRealmSelect.value = target.realm;
+    }
+    this.pageNotFoundMessage = undefined;
+    if (opts?.focus !== false && !this.containsFocus()) {
+      this.rootEl.focus({ preventScroll: true });
+    }
+    void this.openExistingNote(target.realm, target.name, {
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+      focus: opts?.focus !== false,
+      forceRefresh: true,
+    });
+    return true;
+  }
+
   toggle(defaultRealm?: string, opts?: Readonly<{ preferredSide?: DrawerSide }>): boolean {
     if (this.disposed) return false;
-    if (this.isOpen) {
+    if (this.drawer?.isOpen) {
       this.close();
       return false;
     }
@@ -933,12 +1167,14 @@ export class NotesDrawer {
   }
 
   close(): void {
-    this.drawer.close();
+    this.pendingActivation = undefined;
+    this.drawer?.close();
   }
 
   setWorkspaceScope(scope: string | undefined): void {
     const normalized = scope || "standalone";
     if (normalized === this.currentScope) return;
+    this.pendingActivation = undefined;
     this.dictation?.reset();
     this.flushPendingDraftBackup();
     const leavingScope = this.currentScope;
@@ -964,12 +1200,17 @@ export class NotesDrawer {
     this.cancelRename();
     this.hydrationGen += 1;
     this.hydrating = false;
+    this.scopeHydrated = false;
+    this.bgHydrationGen += 1;
+    this.closedBeforeHydration.clear();
+    this.unresolvedSavedTabs.clear();
+    this.activeLineRange = undefined;
     this.currentScope = normalized;
     this.tabs = [];
     this.activeTabKey = undefined;
     this.renderTabs();
     this.renderActiveTab();
-    if (this.drawer.isOpen) {
+    if (this.isSurfaceOpen()) {
       void this.ensureScopeHydrated().catch(() => {
         if (!this.disposed) this.setStatus("Failed to load notes");
       });
@@ -995,7 +1236,7 @@ export class NotesDrawer {
       if (this.hydrating) {
         this.hydrationGen += 1;
         this.hydrating = false;
-        if (this.drawer.isOpen) {
+        if (this.isSurfaceOpen()) {
           void this.ensureScopeHydrated().catch(() => {
             if (!this.disposed) this.setStatus("Failed to load notes");
           });
@@ -1571,11 +1812,14 @@ export class NotesDrawer {
     this.clearUndoBanner();
     this.clearPreviewEnhancements();
     this.hydrationGen += 1;
+    this.bgHydrationGen += 1;
     this.disposed = true;
     for (const fn of this.cleanup.splice(0)) fn();
+    this.fallbackImageLightbox?.dispose();
+    this.fallbackImageLightbox = undefined;
     this.mermaidHandle.release();
     this.mathHandle.release();
-    this.drawer.dispose();
+    this.drawer?.dispose();
     this.fontStyleEl.remove();
   }
 
@@ -1596,6 +1840,7 @@ export class NotesDrawer {
       return;
     }
     const gen = ++this.hydrationGen;
+    this.bgHydrationGen += 1;
     const scopeAtStart = this.currentScope;
     this.hydrating = true;
     this.renderActiveTab();
@@ -1624,6 +1869,9 @@ export class NotesDrawer {
           }
         }
         this.hydrating = false;
+        this.scopeHydrated = true;
+        this.closedBeforeHydration.clear();
+        this.unresolvedSavedTabs.clear();
         this.tabs = loaded;
         this.activeTabKey = activeKey;
         this.viewMode = preferLibraryLanding ? "library" : "note";
@@ -1692,6 +1940,9 @@ export class NotesDrawer {
       // library view instead of silently auto-opening a note or minting an
       // empty draft.
       this.hydrating = false;
+      this.scopeHydrated = true;
+      this.closedBeforeHydration.clear();
+      this.unresolvedSavedTabs.clear();
       this.viewMode = "library";
       this.renderTabs();
       this.renderActiveTab();
@@ -1709,13 +1960,31 @@ export class NotesDrawer {
   }
 
   private async loadNoteIntoTab(realm: string, name: string): Promise<TabState | undefined> {
+    const res = await this.loadNoteIntoTabResult(realm, name);
+    return res.status === "ok" ? res.tab : undefined;
+  }
+
+  private async loadNoteIntoTabResult(
+    realm: string,
+    name: string,
+    guard?: Readonly<{ scope: string; bgGen?: number }>,
+  ): Promise<
+    | Readonly<{ status: "ok"; tab: TabState }>
+    | Readonly<{ status: "not_found" }>
+    | Readonly<{ status: "error" }>
+  > {
     const key = tabKey(realm, name);
     const loadGen = this.hydrationGen;
-    const loadScope = this.currentScope;
+    const loadScope = guard?.scope ?? this.currentScope;
+    const isStale = (): boolean => (
+      this.disposed
+      || this.currentScope !== loadScope
+      || (guard?.bgGen !== undefined ? this.bgHydrationGen !== guard.bgGen : this.hydrationGen !== loadGen)
+    );
     try {
       const res = await getNoteDoc(realm, name, { fetch: this.fetcher });
-      if (this.disposed || this.hydrationGen !== loadGen || this.currentScope !== loadScope) {
-        return undefined;
+      if (isStale()) {
+        return Object.freeze({ status: "error" as const });
       }
       if (res.status === "not_found" || res.status === "error") {
         // Recover local draft backups on 404 or transient HTTP errors:
@@ -1725,7 +1994,116 @@ export class NotesDrawer {
         const offlineDraft = this.readDraftBackup(key);
         if (offlineDraft && offlineDraft.baseSha === "") {
           const derived = deriveClientTitle(name, offlineDraft.content);
-          return {
+          return Object.freeze({
+            status: "ok" as const,
+            tab: {
+              key,
+              realm,
+              name,
+              path: "",
+              title: "",
+              derivedTitle: derived,
+              displayTitle: derived,
+              sha256: "",
+              etag: "",
+              persisted: false,
+              content: offlineDraft.content,
+              lastSavedContent: "",
+              lastLocalEditAt: 0,
+              editRev: 0,
+              ackGen: 0,
+              uncertainGen: 0,
+              conflictEpoch: 0,
+              dirty: offlineDraft.content.length > 0,
+              saving: false,
+              locked: false,
+              unackedWrites: [],
+            },
+          });
+        }
+        if (offlineDraft && res.status === "not_found") {
+          const derived = deriveClientTitle(name, offlineDraft.content);
+          return Object.freeze({
+            status: "ok" as const,
+            tab: {
+              key,
+              realm,
+              name,
+              path: "",
+              title: "",
+              derivedTitle: derived,
+              displayTitle: derived,
+              sha256: offlineDraft.baseSha,
+              etag: offlineDraft.baseSha,
+              persisted: true,
+              deletedRemotely: true,
+              content: offlineDraft.content,
+              lastSavedContent: "",
+              lastLocalEditAt: 0,
+              editRev: 0,
+              ackGen: 0,
+              uncertainGen: 0,
+              conflictEpoch: 0,
+              dirty: true,
+              saving: false,
+              locked: false,
+              unackedWrites: [],
+            },
+          });
+        }
+        return Object.freeze({ status: res.status === "not_found" ? ("not_found" as const) : ("error" as const) });
+      }
+      if (res.status !== "ok") return Object.freeze({ status: "error" as const });
+      const doc = res.doc;
+      const backup = this.readDraftBackup(key);
+      let recoveredDraft: LocalDraftBackup | undefined;
+      if (backup) {
+        const ownedByParkedOrLive = this.tabs.some((t) => t.key === key && this.isTabPendingOrDirty(t))
+          || this.isKeyContentOwnedByParkedTab(key, backup.content)
+          || this.pendingBackup?.key === key;
+        if (backup.content === doc.content && !ownedByParkedOrLive) {
+          this.deleteDraftBackup(key);
+        } else if (backup.content !== doc.content) {
+          recoveredDraft = backup;
+        }
+      }
+      return Object.freeze({
+        status: "ok" as const,
+        tab: {
+          key,
+          realm,
+          name: doc.name,
+          path: doc.path,
+          title: doc.title ?? "",
+          derivedTitle: doc.derived_title,
+          displayTitle: doc.display_title,
+          sha256: doc.sha256,
+          etag: doc.etag ?? doc.sha256,
+          persisted: true,
+          content: doc.content,
+          lastSavedContent: doc.content,
+          lastLocalEditAt: 0,
+          editRev: 0,
+          ackGen: 0,
+          uncertainGen: 0,
+          conflictEpoch: 0,
+          dirty: false,
+          saving: false,
+          locked: false,
+          unackedWrites: [],
+          ...(recoveredDraft ? { recoveredDraft } : {}),
+        },
+      });
+    } catch {
+      if (isStale()) {
+        return Object.freeze({ status: "error" as const });
+      }
+      const offlineDraft = this.readDraftBackup(key);
+      if (offlineDraft && offlineDraft.baseSha === "") {
+        const derived = deriveClientTitle(name, offlineDraft.content);
+        return Object.freeze({
+          status: "ok" as const,
+          tab: {
             key,
             realm,
             name,
@@ -1747,107 +2125,10 @@ export class NotesDrawer {
             saving: false,
             locked: false,
             unackedWrites: [],
-          };
-        }
-        if (offlineDraft && res.status === "not_found") {
-          const derived = deriveClientTitle(name, offlineDraft.content);
-          return {
-            key,
-            realm,
-            name,
-            path: "",
-            title: "",
-            derivedTitle: derived,
-            displayTitle: derived,
-            sha256: offlineDraft.baseSha,
-            etag: offlineDraft.baseSha,
-            persisted: true,
-            deletedRemotely: true,
-            content: offlineDraft.content,
-            lastSavedContent: "",
-            lastLocalEditAt: 0,
-            editRev: 0,
-            ackGen: 0,
-            uncertainGen: 0,
-            conflictEpoch: 0,
-            dirty: true,
-            saving: false,
-            locked: false,
-            unackedWrites: [],
-          };
-        }
-        return undefined;
+          },
+        });
       }
-      if (res.status !== "ok") return undefined;
-      const doc = res.doc;
-      const backup = this.readDraftBackup(key);
-      let recoveredDraft: LocalDraftBackup | undefined;
-      if (backup) {
-        const ownedByParkedOrLive = this.tabs.some((t) => t.key === key && this.isTabPendingOrDirty(t))
-          || this.isKeyContentOwnedByParkedTab(key, backup.content)
-          || this.pendingBackup?.key === key;
-        if (backup.content === doc.content && !ownedByParkedOrLive) {
-          this.deleteDraftBackup(key);
-        } else if (backup.content !== doc.content) {
-          recoveredDraft = backup;
-        }
-      }
-      return {
-        key,
-        realm,
-        name: doc.name,
-        path: doc.path,
-        title: doc.title ?? "",
-        derivedTitle: doc.derived_title,
-        displayTitle: doc.display_title,
-        sha256: doc.sha256,
-        etag: doc.etag ?? doc.sha256,
-        persisted: true,
-        content: doc.content,
-        lastSavedContent: doc.content,
-        lastLocalEditAt: 0,
-        editRev: 0,
-        ackGen: 0,
-        uncertainGen: 0,
-        conflictEpoch: 0,
-        dirty: false,
-        saving: false,
-        locked: false,
-        unackedWrites: [],
-        ...(recoveredDraft ? { recoveredDraft } : {}),
-      };
-    } catch {
-      if (this.disposed || this.hydrationGen !== loadGen || this.currentScope !== loadScope) {
-        return undefined;
-      }
-      const offlineDraft = this.readDraftBackup(key);
-      if (offlineDraft && offlineDraft.baseSha === "") {
-        const derived = deriveClientTitle(name, offlineDraft.content);
-        return {
-          key,
-          realm,
-          name,
-          path: "",
-          title: "",
-          derivedTitle: derived,
-          displayTitle: derived,
-          sha256: "",
-          etag: "",
-          persisted: false,
-          content: offlineDraft.content,
-          lastSavedContent: "",
-          lastLocalEditAt: 0,
-          editRev: 0,
-          ackGen: 0,
-          uncertainGen: 0,
-          conflictEpoch: 0,
-          dirty: offlineDraft.content.length > 0,
-          saving: false,
-          locked: false,
-          unackedWrites: [],
-        };
-      }
-      return undefined;
+      return Object.freeze({ status: "error" as const });
     }
   }
 
@@ -1943,18 +2224,30 @@ export class NotesDrawer {
     return this.tabs.find((t) => t.key === this.activeTabKey);
   }
 
-  private async selectTab(key: string): Promise<void> {
+  private async selectTab(
+    key: string,
+    opts?: Readonly<{ forceRefresh?: boolean; focus?: boolean }>,
+  ): Promise<void> {
     this.dictation?.reset();
     const interactionAtStart = ++this.userInteractionSeq;
+    const focus = opts?.focus !== false;
     if (key === this.activeTabKey) {
       // Invalidate any in-flight openExistingNote / hydration so a slow GET can
       // never hijack the active tab after an explicit click.
       this.hydrationGen += 1;
       this.hydrating = false;
+      this.pageNotFoundMessage = undefined;
       if (this.viewMode !== "note") {
         this.viewMode = "note";
         this.renderActiveTab();
-        this.focusNoteAfterPick();
+        if (focus) this.focusNoteAfterPick();
+        try {
+          await this.refreshActiveFromDisk();
+        } catch {
+          if (!this.disposed) this.setStatus("Offline");
+        }
+      } else if (opts?.forceRefresh) {
+        if (focus) this.focusNoteAfterPick();
         try {
           await this.refreshActiveFromDisk();
         } catch {
@@ -1979,6 +2272,8 @@ export class NotesDrawer {
     ) return;
     if (!this.tabs.some((t) => t.key === key)) return;
     this.cancelRename();
+    this.pageNotFoundMessage = undefined;
+    this.activeLineRange = undefined;
     this.activeTabKey = key;
     this.viewMode = "note";
     const nextTab = this.activeTab();
@@ -1989,7 +2284,7 @@ export class NotesDrawer {
     this.persistScopeTabs();
     this.renderTabs();
     this.renderActiveTab();
-    this.focusNoteAfterPick();
+    if (focus) this.focusNoteAfterPick();
     try {
       await this.refreshActiveFromDisk();
     } catch {
@@ -1997,16 +2292,188 @@ export class NotesDrawer {
     }
   }
 
-  private async openExistingNote(realm: string, name: string): Promise<void> {
+  private measureEditorOffsetTop(textBeforeCaret: string): number | undefined {
+    const host = this.editorEl.parentElement;
+    const width = this.editorEl.clientWidth;
+    if (!host || width <= 0) return undefined;
+    this.measureWidthPx = width;
+    this.syncDynamicStyles();
+    const mirror = this.doc.createElement("div");
+    mirror.className = "persea-notes__measure";
+    mirror.dataset.font = this.editorPrefs.font;
+    mirror.dataset.wrap = String(this.editorPrefs.wrap);
+    mirror.setAttribute("aria-hidden", "true");
+    mirror.append(this.doc.createTextNode(textBeforeCaret));
+    const marker = this.doc.createElement("span");
+    marker.textContent = "\u200b";
+    mirror.append(marker);
+    host.append(mirror);
+    const top = marker.offsetTop;
+    mirror.remove();
+    return Number.isFinite(top) ? top : undefined;
+  }
+
+  private revealEditorLines(line: number, endLine?: number, focus = true): void {
+    const tab = this.activeTab();
+    if (!tab || this.viewMode !== "note") return;
+    if (this.mode !== "edit") {
+      this.setMode("edit");
+    }
+    if (this.editorEl.hidden) return;
+    if (this.editorEl.value !== tab.content) {
+      this.editorEl.value = tab.content;
+    }
+    const sel = computeLineSelectionOffsets(this.editorEl.value, line, endLine);
+    const shouldFocusEditor = focus && !this.isNarrowOrCoarseViewport();
+    const prevActive = this.doc.activeElement;
+    if (shouldFocusEditor) {
+      this.editorEl.focus({ preventScroll: true });
+    }
+    try {
+      this.editorEl.setSelectionRange(sel.start, sel.end);
+    } catch { /* ignore */ }
+    // WebKit can implicitly focus a textarea on setSelectionRange(); preserve
+    // caller focus (terminal or non-keyboard phone surface) when not requested.
+    if (!shouldFocusEditor && this.doc.activeElement === this.editorEl) {
+      if (prevActive instanceof HTMLElement && prevActive !== this.editorEl && this.doc.contains(prevActive)) {
+        prevActive.focus({ preventScroll: true });
+      } else {
+        this.editorEl.blur();
+      }
+    }
+    const viewportHeight = this.editorEl.clientHeight || 240;
+    const measuredTop = this.measureEditorOffsetTop(this.editorEl.value.slice(0, sel.start));
+    if (measuredTop !== undefined) {
+      this.editorEl.scrollTop = Math.max(0, Math.round(measuredTop - viewportHeight / 3));
+    } else {
+      const computed = this.win.getComputedStyle?.(this.editorEl);
+      const parsedLH = computed ? Number.parseFloat(computed.lineHeight) : NaN;
+      const lineHeight = Number.isFinite(parsedLH) && parsedLH > 0 ? parsedLH : this.editorPrefs.fontSizePx * 1.5;
+      this.editorEl.scrollTop = Math.max(0, Math.round((sel.clampedLine - 1) * lineHeight - viewportHeight / 3));
+    }
+    if (sel.exceeded) {
+      this.setStatus(`Line ${line} exceeds note length (${sel.totalLines} lines)`);
+    }
+    this.activeLineRange = Object.freeze({
+      key: tab.key,
+      line: sel.clampedLine,
+      ...(sel.clampedEndLine > sel.clampedLine ? { endLine: sel.clampedEndLine } : {}),
+    });
+    this.notifyActiveNoteChanged(tab);
+  }
+
+  private async hydrateRemainingSavedTabsInBackground(
+    scope: string,
+    savedKeys: readonly string[],
+  ): Promise<void> {
+    if (this.isPageMode || this.scopeHydrated || this.disposed || this.currentScope !== scope) return;
+    const bgGen = ++this.bgHydrationGen;
+    const candidateKeys = savedKeys.slice(0, MAX_TABS_PER_SCOPE);
+    for (const k of candidateKeys) {
+      if (!this.closedBeforeHydration.has(k) && !this.tabs.some((t) => t.key === k)) {
+        this.unresolvedSavedTabs.add(k);
+      }
+    }
+    const restored: TabState[] = [];
+    const consumedParked: TabState[] = [];
+    const parkedForScope = this.parkedScopeTabs.get(scope);
+
+    for (const savedKey of candidateKeys) {
+      if (this.disposed || this.currentScope !== scope || this.bgHydrationGen !== bgGen) return;
+      if (this.closedBeforeHydration.has(savedKey)) {
+        this.unresolvedSavedTabs.delete(savedKey);
+        continue;
+      }
+      if (this.tabs.some((t) => t.key === savedKey) || restored.some((t) => t.key === savedKey)) {
+        this.unresolvedSavedTabs.delete(savedKey);
+        continue;
+      }
+      if (this.tabs.length + restored.length >= MAX_TABS_PER_SCOPE) break;
+      const parsed = parseTabKey(savedKey);
+      if (!parsed || !this.options.realms.includes(parsed.realm)) {
+        this.unresolvedSavedTabs.delete(savedKey);
+        continue;
+      }
+      const parked = parkedForScope?.get(savedKey);
+      if (parked && this.isTabPendingOrDirty(parked)) {
+        restored.push(parked);
+        consumedParked.push(parked);
+        this.unresolvedSavedTabs.delete(savedKey);
+        continue;
+      }
+      const loaded = await this.loadNoteIntoTabResult(parsed.realm, parsed.name, { scope, bgGen });
+      if (this.disposed || this.currentScope !== scope || this.bgHydrationGen !== bgGen) return;
+      if (this.closedBeforeHydration.has(savedKey) || this.tabs.some((t) => t.key === savedKey)) {
+        this.unresolvedSavedTabs.delete(savedKey);
+        continue;
+      }
+      if (loaded.status === "ok") {
+        restored.push(loaded.tab);
+        this.unresolvedSavedTabs.delete(savedKey);
+      } else if (loaded.status === "not_found") {
+        // Confirmed deleted on server with no local draft backup.
+        this.unresolvedSavedTabs.delete(savedKey);
+      }
+      // On transient "error" (503 / offline), keep `savedKey` in
+      // `this.unresolvedSavedTabs` so `persistScopeTabs()` preserves it.
+    }
+
+    if (this.disposed || this.currentScope !== scope || this.bgHydrationGen !== bgGen) return;
+    const toInsert = restored.filter(
+      (t) => !this.closedBeforeHydration.has(t.key) && !this.tabs.some((existing) => existing.key === t.key),
+    );
+    const room = Math.max(0, MAX_TABS_PER_SCOPE - this.tabs.length);
+    const fitting = toInsert.slice(0, room);
+    if (fitting.length > 0) {
+      const currentBucket = this.parkedScopeTabs.get(scope);
+      if (currentBucket) {
+        for (const p of consumedParked) {
+          if (fitting.includes(p) && currentBucket.get(p.key) === p) {
+            currentBucket.delete(p.key);
+          }
+        }
+        if (currentBucket.size === 0) this.parkedScopeTabs.delete(scope);
+      }
+      this.tabs.unshift(...fitting);
+    }
+    this.scopeHydrated = true;
+    this.closedBeforeHydration.clear();
+    this.persistScopeTabs();
+    this.renderTabs();
+  }
+
+  private async openExistingNote(
+    realm: string,
+    name: string,
+    opts?: Readonly<{ line?: number; endLine?: number; focus?: boolean; forceRefresh?: boolean }>,
+  ): Promise<void> {
     this.dictation?.reset();
-    const interactionAtStart = ++this.userInteractionSeq;
+    const focus = opts?.focus !== false;
     const key = tabKey(realm, name);
     const existing = this.tabs.find((t) => t.key === key);
     if (existing) {
       this.closePopovers();
-      await this.selectTab(key);
+      const localEditBefore = existing.lastLocalEditAt;
+      const selectPromise = this.selectTab(key, {
+        ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+        focus: opts?.line === undefined ? focus : false,
+      });
+      const interactionAfterStart = this.userInteractionSeq;
+      await selectPromise;
+      if (
+        !this.disposed
+        && this.activeTabKey === key
+        && this.viewMode === "note"
+        && opts?.line !== undefined
+        && this.userInteractionSeq === interactionAfterStart
+        && existing.lastLocalEditAt === localEditBefore
+      ) {
+        this.revealEditorLines(opts.line, opts.endLine, focus);
+      }
       return;
     }
+    const wasHydrating = this.hydrating;
+    const interactionAtStart = ++this.userInteractionSeq;
     // Supersede pending initial hydration AND fence against workspace-scope changes while awaiting,
     // adopting any parked drafts for this scope first so opening an existing note never drops them.
     const openGen = ++this.hydrationGen;
@@ -2015,6 +2482,7 @@ export class NotesDrawer {
     const adoptedTarget = this.tabs.find((t) => t.key === key);
     if (adoptedTarget) {
       this.cancelRename();
+      this.pageNotFoundMessage = undefined;
       this.activeTabKey = adoptedTarget.key;
       this.viewMode = "note";
       if (this.options.realms.includes(adoptedTarget.realm)) {
@@ -2025,10 +2493,33 @@ export class NotesDrawer {
       this.persistScopeTabs();
       this.renderTabs();
       this.renderActiveTab();
-      this.focusNoteAfterPick();
+      const localEditBefore = adoptedTarget.lastLocalEditAt;
+      if (opts?.forceRefresh) {
+        try {
+          await this.refreshActiveFromDisk();
+        } catch {
+          if (!this.disposed) this.setStatus("Offline");
+        }
+        if (
+          this.disposed
+          || this.hydrationGen !== openGen
+          || this.userInteractionSeq !== interactionAtStart
+          || this.activeTabKey !== adoptedTarget.key
+          || this.viewMode !== "note"
+          || adoptedTarget.lastLocalEditAt !== localEditBefore
+        ) return;
+      }
+      if (opts?.line !== undefined) {
+        this.revealEditorLines(opts.line, opts.endLine, focus);
+      } else if (focus) {
+        this.focusNoteAfterPick();
+      }
       return;
     }
     const scopeAtStart = this.currentScope;
+    const savedKeysBeforeOpen = !this.isPageMode && !this.scopeHydrated
+      ? (this.readAllScopeTabs()[scopeAtStart]?.open ?? [])
+      : [];
     this.flushPendingDraftBackup();
     await this.flushActiveSave();
     if (
@@ -2037,29 +2528,79 @@ export class NotesDrawer {
       || this.userInteractionSeq !== interactionAtStart
       || this.currentScope !== scopeAtStart
     ) return;
-    const tab = await this.loadNoteIntoTab(realm, name);
+    const loaded = await this.loadNoteIntoTabResult(realm, name);
     if (
       this.disposed
       || this.hydrationGen !== openGen
       || this.userInteractionSeq !== interactionAtStart
       || this.currentScope !== scopeAtStart
     ) return;
-    if (!tab) {
-      this.setStatus("Could not open note");
-      this.options.onToast?.("Could not open note — it may have been deleted or the server is unreachable.");
-      if (this.viewMode === "library") {
-        void this.refreshAllList();
+    if (loaded.status !== "ok") {
+      const shortStatus = loaded.status === "not_found" ? "Note not found or deleted." : "Could not open note";
+      const msg = loaded.status === "not_found"
+        ? "Note not found or deleted."
+        : "Could not open note — the server is unreachable.";
+      this.options.onToast?.(msg);
+      if (this.isPageMode && this.tabs.length === 0) {
+        this.pageNotFoundMessage = msg;
+        this.renderActiveTab();
+      } else if ((wasHydrating || !this.scopeHydrated) && this.tabs.length === 0) {
+        // Hydrate the scope so the drawer never stays stuck on "Loading notes…"
+        // or empty after a cold/mid-load deleted-note click, then show status.
+        void this.ensureScopeHydrated().finally(() => {
+          if (!this.disposed && this.userInteractionSeq === interactionAtStart) {
+            this.setStatus(shortStatus);
+          }
+        });
+      } else {
+        this.renderActiveTab();
+        if (this.viewMode === "library") {
+          void this.refreshAllList().finally(() => {
+            if (!this.disposed && this.userInteractionSeq === interactionAtStart) {
+              this.setStatus(shortStatus);
+            }
+          });
+        } else {
+          this.setStatus(shortStatus);
+        }
       }
       return;
     }
+    const tab = loaded.tab;
     const dup = this.tabs.find((t) => t.key === tab.key);
     if (dup) {
       this.closePopovers();
-      await this.selectTab(dup.key);
+      const localEditBefore = dup.lastLocalEditAt;
+      const selectPromise = this.selectTab(dup.key, {
+        ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+        focus: opts?.line === undefined ? focus : false,
+      });
+      const interactionAfterStart = this.userInteractionSeq;
+      await selectPromise;
+      if (
+        !this.disposed
+        && this.activeTabKey === dup.key
+        && this.viewMode === "note"
+        && opts?.line !== undefined
+        && this.userInteractionSeq === interactionAfterStart
+        && dup.lastLocalEditAt === localEditBefore
+      ) {
+        this.revealEditorLines(opts.line, opts.endLine, focus);
+      }
       return;
     }
     if (!this.makeRoomForNewTab()) return;
     this.cancelRename();
+    this.pageNotFoundMessage = undefined;
+    this.closedBeforeHydration.delete(tab.key);
+    this.unresolvedSavedTabs.delete(tab.key);
+    this.activeLineRange = opts?.line !== undefined
+      ? Object.freeze({
+        key: tab.key,
+        line: opts.line,
+        ...(opts.endLine !== undefined && opts.endLine > opts.line ? { endLine: opts.endLine } : {}),
+      })
+      : undefined;
     this.tabs.push(tab);
     this.activeTabKey = tab.key;
     this.viewMode = "note";
@@ -2071,7 +2612,19 @@ export class NotesDrawer {
     this.persistScopeTabs();
     this.renderTabs();
     this.renderActiveTab();
-    this.focusNoteAfterPick();
+    if (opts?.line !== undefined) {
+      this.revealEditorLines(opts.line, opts.endLine, focus);
+    } else if (focus) {
+      this.focusNoteAfterPick();
+    }
+    if (!this.isPageMode && !this.scopeHydrated) {
+      if (savedKeysBeforeOpen.length > 0) {
+        void this.hydrateRemainingSavedTabsInBackground(scopeAtStart, savedKeysBeforeOpen);
+      } else {
+        this.scopeHydrated = true;
+        this.closedBeforeHydration.clear();
+      }
+    }
   }
 
   private async closeTab(key: string, skipSave = false): Promise<boolean> {
@@ -2187,6 +2740,13 @@ export class NotesDrawer {
     const currentIdx = this.tabs.indexOf(target);
     if (currentIdx < 0) return false;
     this.tabs.splice(currentIdx, 1);
+    this.unresolvedSavedTabs.delete(target.key);
+    if (this.activeLineRange?.key === target.key) {
+      this.activeLineRange = undefined;
+    }
+    if (!this.scopeHydrated) {
+      this.closedBeforeHydration.add(target.key);
+    }
     if (this.activeTabKey === target.key) {
       const next = this.tabs[Math.min(currentIdx, this.tabs.length - 1)];
       this.activeTabKey = next?.key;
@@ -2197,7 +2757,7 @@ export class NotesDrawer {
     this.persistScopeTabs();
     this.renderTabs();
     this.renderActiveTab();
-    if (this.tabs.length === 0 && this.drawer.isOpen) {
+    if (this.tabs.length === 0 && this.isSurfaceOpen()) {
       void this.refreshAllList();
     }
     return true;
@@ -2241,6 +2801,9 @@ export class NotesDrawer {
       return;
     }
     this.userInteractionSeq += 1;
+    if (this.activeLineRange?.key === tab.key) {
+      this.activeLineRange = undefined;
+    }
     this.dictation?.edited();
     tab.content = this.editorEl.value;
     tab.editRev += 1;
@@ -2356,7 +2919,72 @@ export class NotesDrawer {
       const slash = tab.path.lastIndexOf("/");
       if (slash > 0) return tab.path.slice(0, slash);
     }
-    return this.realmNotesDir.get(tab.realm);
+    return this.realmNotesDir.get(tab.realm) ?? (this.notesRoot ? `${this.notesRoot}/${tab.realm}` : undefined);
+  }
+
+  private notesRootForTab(tab: TabState): string | undefined {
+    if (this.notesRoot) return this.notesRoot;
+    const dir = this.notesDirForTab(tab);
+    if (!dir) return undefined;
+    const suffix = `/${tab.realm}`;
+    if (!dir.endsWith(suffix)) return undefined;
+    return normalizeNotesRoot(dir.slice(0, -suffix.length));
+  }
+
+  private handlePreviewLink(tab: TabState, rawHref: string): void {
+    const dir = this.notesDirForTab(tab);
+    const basePath = tab.path || (dir ? `${dir}/${tab.name}` : undefined);
+    if (!basePath) return;
+    const resolved = resolveMarkdownLocalHref(basePath, rawHref);
+    if (!resolved) return;
+    const notesRoot = this.notesRootForTab(tab);
+    // Classify unnormalized `rawPath` so encoded/raw traversal like `.trash/%2e%2e/b.md`
+    // or `<notesRoot>/other/%2e%2e/local/a.md` fails closed.
+    const classified = classifyNotesPath(resolved.rawPath, tab.realm, {
+      ...(notesRoot ? { notesRoot } : {}),
+      noteRealms: this.options.realms,
+    });
+    if (classified.kind === "note") {
+      this.openNote({
+        realm: classified.realm,
+        name: classified.name,
+        ...(resolved.line !== undefined ? { line: resolved.line } : {}),
+        ...(resolved.endLine !== undefined ? { endLine: resolved.endLine } : {}),
+      }, { focus: true });
+      return;
+    }
+    if (classified.kind === "noteAsset") {
+      const assetTarget: NoteImageTarget = Object.freeze({
+        realm: classified.realm,
+        name: classified.name,
+        path: resolved.path,
+      });
+      if (this.options.onOpenNoteAsset?.(assetTarget)) {
+        return;
+      }
+      if (!this.fallbackImageLightbox) {
+        this.fallbackImageLightbox = new NoteImageLightbox({
+          win: this.win,
+          ...(this.options.onToast ? { onToast: this.options.onToast } : {}),
+        });
+      }
+      this.fallbackImageLightbox.open(assetTarget);
+      return;
+    }
+    if (classified.kind === "restricted") {
+      this.options.onToast?.(restrictedNotesMessage(classified.reason));
+      return;
+    }
+    if (this.options.onOpenExternalFile) {
+      const opened = this.options.onOpenExternalFile(Object.freeze({
+        realm: tab.realm,
+        path: resolved.path,
+        ...(resolved.line !== undefined ? { line: resolved.line } : {}),
+        ...(resolved.endLine !== undefined ? { endLine: resolved.endLine } : {}),
+      }));
+      if (opened) return;
+    }
+    this.options.onToast?.("File links require File Browser to be enabled for this realm.");
   }
 
   private resolvePreviewImageSrc(tab: TabState, rawSrc: string): string | undefined {
@@ -2391,7 +3019,7 @@ export class NotesDrawer {
     editAt?: number,
   ): Readonly<{ start: number; end: number; replacedText: string }> | undefined {
     if (this.disposed || tab.locked) return undefined;
-    if (this.drawer.isOpen && this.activeTab() === tab && this.mode === "edit" && !this.editorEl.hidden) {
+    if (this.isSurfaceOpen() && this.activeTab() === tab && this.mode === "edit" && !this.editorEl.hidden) {
       const currentVal = this.editorEl.value;
       const len = currentVal.length;
       if (caret) {
@@ -2534,7 +3162,7 @@ export class NotesDrawer {
     } = {
       rev: targetTab.editRev,
       content: targetTab.content,
-      caret: this.drawer.isOpen && this.mode === "edit" && !this.editorEl.hidden
+      caret: this.isSurfaceOpen() && this.mode === "edit" && !this.editorEl.hidden
         ? { start: this.editorEl.selectionStart ?? targetTab.content.length, end: this.editorEl.selectionEnd ?? targetTab.content.length }
         : undefined,
     };
@@ -4565,7 +5193,7 @@ export class NotesDrawer {
   // --- Library view, popovers & menus ---
 
   private focusNoteAfterPick(): void {
-    if (!this.drawer.isOpen || this.viewMode !== "note") return;
+    if (!this.isSurfaceOpen() || this.viewMode !== "note") return;
     if (this.isNarrowOrCoarseViewport()) {
       this.rootEl.focus({ preventScroll: true });
       return;
@@ -4580,7 +5208,7 @@ export class NotesDrawer {
   }
 
   private focusLibrarySurface(): void {
-    if (!this.drawer.isOpen || this.viewMode !== "library") return;
+    if (!this.isSurfaceOpen() || this.viewMode !== "library") return;
     if (this.isNarrowOrCoarseViewport()) {
       this.libraryViewEl.focus({ preventScroll: true });
     } else {
@@ -4591,6 +5219,7 @@ export class NotesDrawer {
   private async toggleLibraryView(): Promise<void> {
     this.closePopovers();
     this.userInteractionSeq += 1;
+    this.pageNotFoundMessage = undefined;
     if (this.viewMode === "library" && this.activeTab()) {
       this.hydrationGen += 1;
       this.viewMode = "note";
@@ -5012,17 +5641,30 @@ export class NotesDrawer {
         this.closePopovers();
         this.setMode(this.mode === "edit" ? "preview" : "edit");
       });
-      const sendMenuBtn = this.makeBtn(
-        "Send to terminal\u2026",
-        "Send note path or text to terminal Composer",
-        "persea-notes__btn persea-notes__menu-action",
-      );
-      sendMenuBtn.dataset.menuKey = "open-send";
-      sendMenuBtn.disabled = !tab;
-      sendMenuBtn.addEventListener("click", () => {
-        void this.togglePopover("send");
+      actionsSection.append(previewToggleBtn);
+      if (this.options.composerBridge) {
+        const sendMenuBtn = this.makeBtn(
+          "Send to terminal\u2026",
+          "Send note path or text to terminal Composer",
+          "persea-notes__btn persea-notes__menu-action",
+        );
+        sendMenuBtn.dataset.menuKey = "open-send";
+        sendMenuBtn.disabled = !tab;
+        sendMenuBtn.addEventListener("click", () => {
+          void this.togglePopover("send");
+        });
+        actionsSection.append(sendMenuBtn);
+      }
+    }
+    if (!this.options.composerBridge) {
+      const copyPathBtn = this.makeBtn("Copy path", "Copy absolute path to clipboard", "persea-notes__btn persea-notes__menu-action");
+      copyPathBtn.dataset.menuKey = "copy-path";
+      copyPathBtn.disabled = !tab;
+      copyPathBtn.addEventListener("click", () => {
+        this.closePopovers(true);
+        void this.copyActivePath();
       });
-      actionsSection.append(previewToggleBtn, sendMenuBtn);
+      actionsSection.append(copyPathBtn);
     }
     const renameBtn = this.makeBtn("Rename title…", "Set custom display title", "persea-notes__btn persea-notes__menu-action");
     renameBtn.dataset.menuKey = "rename";
@@ -5101,24 +5743,6 @@ export class NotesDrawer {
 
     fontSection.append(fontLabel, fontRow, pasteRow);
 
-    // Dock & width (desktop)
-    const dockSection = this.doc.createElement("div");
-    dockSection.className = "persea-notes__menu-section persea-notes__dock-section";
-    const dockLabel = this.doc.createElement("div");
-    dockLabel.className = "persea-notes__menu-label";
-    dockLabel.textContent = "Drawer layout";
-    const dockRow = this.doc.createElement("div");
-    dockRow.className = "persea-notes__menu-row";
-    for (const pct of DRAWER_WIDTH_PRESETS) {
-      const pctBtn = this.makeBtn(`${pct}%`, `Set drawer width to ${pct}%`, "persea-notes__btn");
-      pctBtn.dataset.widthPct = String(pct);
-      pctBtn.dataset.menuKey = `width:${pct}`;
-      pctBtn.setAttribute("aria-pressed", String(this.drawer.widthPct === pct));
-      pctBtn.addEventListener("click", () => this.drawer.setWidthPct(pct, true));
-      dockRow.append(pctBtn);
-    }
-    dockSection.append(dockLabel, dockRow);
-
     // Danger zone: Delete
     const dangerSection = this.doc.createElement("div");
     dangerSection.className = "persea-notes__menu-section";
@@ -5128,7 +5752,27 @@ export class NotesDrawer {
     deleteBtn.addEventListener("click", () => { void this.deleteActiveNote(); });
     dangerSection.append(deleteBtn);
 
-    this.overflowPopover.append(actionsSection, fontSection, dockSection, dangerSection);
+    if (this.drawer) {
+      const dockSection = this.doc.createElement("div");
+      dockSection.className = "persea-notes__menu-section persea-notes__dock-section";
+      const dockLabel = this.doc.createElement("div");
+      dockLabel.className = "persea-notes__menu-label";
+      dockLabel.textContent = "Drawer layout";
+      const dockRow = this.doc.createElement("div");
+      dockRow.className = "persea-notes__menu-row";
+      for (const pct of DRAWER_WIDTH_PRESETS) {
+        const pctBtn = this.makeBtn(`${pct}%`, `Set drawer width to ${pct}%`, "persea-notes__btn");
+        pctBtn.dataset.widthPct = String(pct);
+        pctBtn.dataset.menuKey = `width:${pct}`;
+        pctBtn.setAttribute("aria-pressed", String(this.drawer.widthPct === pct));
+        pctBtn.addEventListener("click", () => this.drawer?.setWidthPct(pct, true));
+        dockRow.append(pctBtn);
+      }
+      dockSection.append(dockLabel, dockRow);
+      this.overflowPopover.append(actionsSection, fontSection, dockSection, dangerSection);
+    } else {
+      this.overflowPopover.append(actionsSection, fontSection, dangerSection);
+    }
     if (hadFocus || focusKey) {
       const match = activeMenuKey
         ? Array.from(this.overflowPopover.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.dataset.menuKey === activeMenuKey)
@@ -5246,6 +5890,18 @@ export class NotesDrawer {
       this.renderBanners();
       return;
     }
+    if (this.isPageMode && !tab && this.pageNotFoundMessage) {
+      this.clearPreviewEnhancements();
+      this.libraryViewEl.hidden = true;
+      this.editorEl.hidden = true;
+      this.previewEl.hidden = true;
+      this.emptyEl.hidden = false;
+      this.emptyEl.textContent = this.pageNotFoundMessage;
+      this.pathEl.textContent = "";
+      this.setStatus(this.pageNotFoundMessage);
+      this.renderBanners();
+      return;
+    }
     if (showLibrary) {
       this.viewMode = "library";
       this.syncAllButtonLabel();
@@ -5257,6 +5913,7 @@ export class NotesDrawer {
       this.renderAllList();
       this.updateLibraryFooter();
       this.renderBanners();
+      this.notifyActiveNoteChanged(undefined);
       return;
     }
     this.libraryViewEl.hidden = true;
@@ -5277,6 +5934,31 @@ export class NotesDrawer {
       this.renderPreviewIfVisible();
     }
     this.renderBanners();
+    this.notifyActiveNoteChanged(tab);
+  }
+
+  private notifyActiveNoteChanged(tab: TabState | undefined): void {
+    if (!this.options.onActiveNoteChanged) return;
+    const realm = tab?.realm ?? this.activeRealm;
+    const range = tab && this.activeLineRange?.key === tab.key ? this.activeLineRange : undefined;
+    const sig = tab
+      ? `${tab.realm}\0${tab.name}\0${tab.path}\0${tab.displayTitle}\0${range?.line ?? ""}\0${range?.endLine ?? ""}`
+      : `lib\0${realm}`;
+    if (sig === this.lastReportedActiveNoteKey) return;
+    this.lastReportedActiveNoteKey = sig;
+    if (!tab) {
+      this.options.onActiveNoteChanged(Object.freeze({ realm }));
+      return;
+    }
+    const dir = this.notesDirForTab(tab);
+    const path = tab.path || (dir ? `${dir}/${tab.name}` : undefined);
+    this.options.onActiveNoteChanged(Object.freeze({
+      realm: tab.realm,
+      name: tab.name,
+      ...(path ? { path } : {}),
+      displayTitle: tab.displayTitle,
+      ...(range ? { line: range.line, ...(range.endLine !== undefined ? { endLine: range.endLine } : {}) } : {}),
+    }));
   }
 
   private renderPreviewIfVisible(): void {
@@ -5294,6 +5976,7 @@ export class NotesDrawer {
     }
     this.previewEl.append(renderSafeMarkdown(tab.content, {
       doc: this.doc,
+      onRelativeLink: (href) => this.handlePreviewLink(tab, href),
       resolveImageSrc: (rawSrc) => this.resolvePreviewImageSrc(tab, rawSrc),
     }));
     const abort = new AbortController();
@@ -5347,6 +6030,11 @@ export class NotesDrawer {
     }
   }
 
+  private syncDynamicStyles(): void {
+    const measureDecl = this.measureWidthPx !== undefined ? ` --notes-measure-width: ${this.measureWidthPx}px;` : "";
+    this.fontStyleEl.textContent = `.persea-notes[data-notes-id="${this.notesId}"] { --notes-editor-size: ${this.editorPrefs.fontSizePx}px;${measureDecl} }`;
+  }
+
   private applyEditorPrefs(): void {
     this.editorEl.dataset.font = this.editorPrefs.font;
     this.editorEl.dataset.wrap = String(this.editorPrefs.wrap);
@@ -5354,7 +6042,7 @@ export class NotesDrawer {
     this.editorEl.spellcheck = prose;
     this.editorEl.setAttribute("autocorrect", prose ? "on" : "off");
     this.editorEl.setAttribute("autocapitalize", prose ? "sentences" : "off");
-    this.fontStyleEl.textContent = `.persea-notes[data-notes-id="${this.notesId}"] { --notes-editor-size: ${this.editorPrefs.fontSizePx}px; }`;
+    this.syncDynamicStyles();
   }
 
   private readEditorPrefs(): NotesEditorPrefs {
@@ -5451,12 +6139,32 @@ export class NotesDrawer {
   }
 
   private persistScopeTabs(): void {
+    if (this.isPageMode) return;
     const all = this.readAllScopeTabs();
     // Retain persisted tabs AND unsaved dirty drafts (so offline new notes survive reload).
     const keptKeys = this.tabs.filter((t) => t.persisted || t.dirty).map((t) => t.key);
+    let merged = keptKeys;
+    // Preserve unhydrated saved tabs AND any saved tabs whose background fetch
+    // hit a transient error (503 / offline) so temporary failures never drop
+    // previously open tabs from localStorage.
+    if (!this.scopeHydrated || this.unresolvedSavedTabs.size > 0) {
+      const preserved = this.scopeHydrated
+        ? Array.from(this.unresolvedSavedTabs)
+        : (all[this.currentScope]?.open ?? []);
+      const filteredPreserved = preserved.filter((k) => !this.closedBeforeHydration.has(k));
+      const combined: string[] = [];
+      const seen = new Set<string>();
+      for (const k of [...filteredPreserved, ...keptKeys]) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          combined.push(k);
+        }
+      }
+      merged = combined.slice(-MAX_TABS_PER_SCOPE);
+    }
     all[this.currentScope] = Object.freeze({
-      open: keptKeys,
-      ...(this.activeTabKey && keptKeys.includes(this.activeTabKey) ? { active: this.activeTabKey } : {}),
+      open: merged,
+      ...(this.activeTabKey && merged.includes(this.activeTabKey) ? { active: this.activeTabKey } : {}),
     });
     this.writeAllScopeTabs(all);
   }

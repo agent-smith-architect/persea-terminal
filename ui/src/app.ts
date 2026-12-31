@@ -40,10 +40,13 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { startComposerSync } from "./composer_sync";
 import { composerSync } from "./composer_sync_port";
-import { mountFilePage } from "./file_page";
+import { mountFilePage, type FilePageHandle } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
+import { NoteImageLightbox } from "./note_image_preview";
 import { NotesDrawer } from "./notes_drawer";
+import { classifyNotesPath, restrictedNotesMessage, type NoteTargetActivation, type NotesLinkContext } from "./notes_links";
+import type { FileLinkTarget, FileOpenAnchor } from "./terminal_links";
 import { syncAgentCommands } from "./agent_commands";
 import { claimSide, estimatePanelWidthPx, placeOnOpen, type HorizontalSide, type SidePanelAdapter } from "./panel_placement";
 import {
@@ -148,6 +151,7 @@ type ActiveTerminalMount = Readonly<{
 
 let activeTerminalMount: ActiveTerminalMount | undefined;
 let activeWorkspaceRouter: WorkspaceBootHandle | undefined;
+let activeFilePageRouter: FilePageHandle | undefined;
 let activeRouteCleanup: (() => void) | undefined;
 let terminalMountGeneration = 0;
 let routeBootGeneration = 0;
@@ -157,6 +161,8 @@ function disposeAllRouteMounts(): void {
   terminalMountGeneration += 1;
   activeWorkspaceRouter?.dispose();
   activeWorkspaceRouter = undefined;
+  activeFilePageRouter?.dispose();
+  activeFilePageRouter = undefined;
   activeTerminalMount?.cleanup();
   activeTerminalMount = undefined;
   activeRouteCleanup?.();
@@ -504,13 +510,149 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     });
   };
 
+  const notesLinkCtx: NotesLinkContext = Object.freeze({
+    ...(capabilities.notesRoot ? { notesRoot: capabilities.notesRoot } : {}),
+    noteRealms: capabilities.noteRealms,
+  });
+  const noteImageLightbox = capabilities.noteRealms.length > 0
+    ? new NoteImageLightbox({ win: window, onToast: showStandaloneToast })
+    : undefined;
+  let localActivationSeq = 0;
+  let lastLocalActivation: Readonly<{ seq: number; fileToken?: number; noteToken?: number }> | undefined;
+  const invalidateLocalActivation = (): void => {
+    localActivationSeq += 1;
+    lastLocalActivation = undefined;
+  };
+  const beginLocalActivation = (): number => {
+    const seq = ++localActivationSeq;
+    lastLocalActivation = Object.freeze({
+      seq,
+      ...(fileDrawer ? { fileToken: fileDrawer.beginActivation() } : {}),
+      ...(notesDrawer ? { noteToken: notesDrawer.beginActivation() } : {}),
+    });
+    return seq;
+  };
+
+  const openNoteTargetFromSurface = (
+    target: NoteTargetActivation,
+    opts?: Readonly<{ focus?: boolean }>,
+  ): boolean => {
+    if (target.kind === "noteAsset") {
+      return noteImageLightbox?.open({ realm: target.realm, name: target.name, path: target.path }) ?? false;
+    }
+    if (!notesDrawer || !capabilities.noteRealms.includes(target.realm)) return false;
+    const preferredSide = !notesDrawer.isOpen
+      ? placeStandaloneSidePanel(
+        "notes",
+        notesDrawer.homeSide,
+        estimatePanelWidthPx(notesDrawer.widthPct, 320, 0.85, window.innerWidth || 0),
+      )
+      : undefined;
+    notesDrawer.openNote({
+      realm: target.realm,
+      name: target.name,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+    }, {
+      ...(preferredSide ? { preferredSide } : {}),
+      focus: opts?.focus === true,
+    });
+    return true;
+  };
+
+  const openLocalTarget = (
+    target: FileLinkTarget,
+    anchor?: FileOpenAnchor,
+    fromQuickShell = false,
+  ): boolean => {
+    let fileToken: number | undefined;
+    let noteToken: number | undefined;
+    if (anchor?.activationToken !== undefined) {
+      if (!lastLocalActivation || lastLocalActivation.seq !== anchor.activationToken) {
+        return true;
+      }
+      fileToken = lastLocalActivation.fileToken;
+      noteToken = lastLocalActivation.noteToken;
+    }
+    const oppositeQuickShellSide = (): "left" | "right" | undefined => (
+      fromQuickShell
+      && quickShellDrawer?.isOpen
+      && !quickShellDrawer.isPhone
+      && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")
+        ? (quickShellDrawer.dock === "left" ? "right" : "left")
+        : undefined
+    );
+    if (capabilities.notesRoot) {
+      const classified = classifyNotesPath(target.path, target.realm ?? "", notesLinkCtx);
+      if (classified.kind === "restricted") {
+        showStandaloneToast(restrictedNotesMessage(classified.reason));
+        return true;
+      }
+      if (classified.kind === "noteAsset") {
+        if (!noteImageLightbox) return false;
+        noteImageLightbox.open({
+          realm: classified.realm,
+          name: classified.name,
+          path: target.path,
+        });
+        return true;
+      }
+      if (classified.kind === "note") {
+        if (!notesDrawer) return false;
+        const preferredSide = !notesDrawer.isOpen
+          ? (oppositeQuickShellSide() ?? placeStandaloneSidePanel(
+            "notes",
+            notesDrawer.homeSide,
+            estimatePanelWidthPx(notesDrawer.widthPct, 320, 0.85, window.innerWidth || 0),
+            anchor?.clientX,
+          ))
+          : undefined;
+        notesDrawer.openNote({
+          realm: classified.realm,
+          name: classified.name,
+          ...(target.line !== undefined ? { line: target.line } : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        }, {
+          ...(preferredSide ? { preferredSide } : {}),
+          focus: anchor?.focus === true,
+          ...(noteToken !== undefined ? { activationToken: noteToken } : {}),
+        });
+        return true;
+      }
+    }
+    if (!fileDrawer || !target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
+    const preferredSide = !fileDrawer.isOpen
+      ? (oppositeQuickShellSide() ?? placeStandaloneSidePanel(
+        "files",
+        fileDrawer.homeSide,
+        estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0),
+        anchor?.clientX,
+      ))
+      : undefined;
+    fileDrawer.open({
+      realm: target.realm,
+      path: target.path,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+    }, {
+      ...(fileToken !== undefined ? { activationToken: fileToken } : {}),
+      ...(anchor?.focus ? { focus: true } : {}),
+      ...(preferredSide ? { preferredSide } : {}),
+    });
+    return true;
+  };
+
   fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
       reviewRealms: capabilities.reviewRealms,
+      noteRealms: capabilities.noteRealms,
+      ...(capabilities.notesRoot ? { notesRoot: capabilities.notesRoot } : {}),
+      onOpenNoteTarget: (target) => openNoteTargetFromSurface(target, { focus: true }),
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
       onOpenChange: (open) => {
+        invalidateLocalActivation();
         if (!open) return;
         mountedController?.closeHeaderMenus();
         if (fileDrawer) claimSide(sidePanelAdapters(), "files", fileDrawer.side, "open");
@@ -529,10 +671,12 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ? new NotesDrawer({
       speechToText: capabilities.speechToText,
       realms: capabilities.noteRealms,
+      ...(capabilities.notesRoot ? { notesRoot: capabilities.notesRoot } : {}),
       imageMaxBytes: capabilities.noteImageMaxBytes,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
       onOpenChange: (open) => {
+        invalidateLocalActivation();
         if (!open) return;
         mountedController?.closeHeaderMenus();
         if (notesDrawer) claimSide(sidePanelAdapters(), "notes", notesDrawer.side, "open");
@@ -543,10 +687,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         }
       },
       onToast: showStandaloneToast,
+      onOpenNoteAsset: (asset) => noteImageLightbox?.open(asset) ?? false,
+      onOpenExternalFile: (target) => openLocalTarget(target, { focus: true }),
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => notesDrawer) } : {}),
       insertEditors,
     })
     : undefined;
+  const canOpenLocalLinks = Boolean(fileDrawer || (notesDrawer && capabilities.notesRoot));
   let modeSwitchAbort: AbortController | undefined;
   let promoteAbort: AbortController | undefined;
   let promoting = false;
@@ -623,6 +770,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         speechToText: capabilities.speechToText,
         ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
         ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
+        ...(capabilities.noteRealms.length > 0 ? { noteRealms: capabilities.noteRealms } : {}),
+        ...(capabilities.notesRoot ? { notesRoot: capabilities.notesRoot } : {}),
         topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
         getSourceContext: () => {
           const activeScope = currentScope ? sessionScopeIdentity(currentScope) : undefined;
@@ -712,28 +861,11 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           if (phoneQuickShellTakeover) quickShellDrawer?.minimize();
           mountedController?.openAgentSettings();
         },
+        ...(canOpenLocalLinks ? {
+          beginFileActivation: () => beginLocalActivation(),
+          onOpenFile: (target, anchor) => openLocalTarget(target, anchor, true),
+        } : {}),
         ...(fileDrawer ? {
-          beginFileActivation: () => fileDrawer.beginActivation(),
-          onOpenFile: (target, anchor) => {
-            if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
-            const preferredSide = !fileDrawer.isOpen
-              ? (quickShellDrawer?.isOpen && !quickShellDrawer.isPhone
-                && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")
-                ? (quickShellDrawer.dock === "left" ? "right" : "left")
-                : placeStandaloneSidePanel("files", fileDrawer.homeSide, estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0)))
-              : undefined;
-            fileDrawer.open({
-              realm: target.realm,
-              path: target.path,
-              ...(target.line !== undefined ? { line: target.line } : {}),
-              ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-            }, {
-              ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
-              ...(anchor?.focus ? { focus: true } : {}),
-              ...(preferredSide ? { preferredSide } : {}),
-            });
-            return true;
-          },
           onBrowseFiles: (realm: string, startPath?: string) => {
             if (!capabilities.fileBrowserRealms.includes(realm)) return false;
             const preferredSide = !fileDrawer.isOpen
@@ -870,33 +1002,15 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
     ...(capabilities.noteRealms.length > 0 ? { noteRealms: capabilities.noteRealms } : {}),
+    ...(capabilities.notesRoot ? { notesRoot: capabilities.notesRoot } : {}),
     ...(decodedScope?.realm || boundImageRealm ? { paneRealm: decodedScope?.realm ?? boundImageRealm } : {}),
     ...(params.identityVerified && params.panePath ? { panePath: params.panePath } : {}),
     ...(params.identityVerified && params.panePathKnown ? { panePathKnown: true } : {}),
+    ...(canOpenLocalLinks ? {
+      beginFileActivation: () => beginLocalActivation(),
+      onOpenFile: (target, anchor) => openLocalTarget(target, anchor, false),
+    } : {}),
     ...(fileDrawer ? {
-      beginFileActivation: () => fileDrawer.beginActivation(),
-      onOpenFile: (target, anchor) => {
-        if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
-        const preferredSide = !fileDrawer.isOpen
-          ? placeStandaloneSidePanel(
-            "files",
-            fileDrawer.homeSide,
-            estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0),
-            anchor?.clientX,
-          )
-          : undefined;
-        fileDrawer.open({
-          realm: target.realm,
-          path: target.path,
-          ...(target.line !== undefined ? { line: target.line } : {}),
-          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-        }, {
-          ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
-          ...(anchor?.focus ? { focus: true } : {}),
-          ...(preferredSide ? { preferredSide } : {}),
-        });
-        return true;
-      },
       onBrowseFiles: (realm: string) => {
         const preferredSide = !fileDrawer.isOpen
           ? placeStandaloneSidePanel("files", fileDrawer.homeSide, estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0))
@@ -1089,6 +1203,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     root.inert = false;
     fileDrawer?.dispose();
     notesDrawer?.dispose();
+    noteImageLightbox?.dispose();
   };
 
   activeTerminalMount = Object.freeze({
@@ -1497,7 +1612,7 @@ async function bootCurrentRoute(): Promise<void> {
   // Standalone built-in file preview & mini-browser route: never opens a
   // terminal WebSocket, acquires a control lease, or needs terminal style nonces.
   if (window.location.pathname === "/file") {
-    activeRouteCleanup = mountFilePage(root);
+    activeFilePageRouter = mountFilePage(root);
     return;
   }
   const styleNonce = documentStyleNonce();
@@ -1668,6 +1783,10 @@ async function boot(): Promise<void> {
     window.addEventListener("popstate", () => {
       if (window.location.pathname === "/workspace" && activeWorkspaceRouter) {
         activeWorkspaceRouter.syncLocation();
+        return;
+      }
+      if (window.location.pathname === "/file" && activeFilePageRouter) {
+        activeFilePageRouter.syncLocation();
         return;
       }
       void bootCurrentRoute().catch((error: unknown) => {

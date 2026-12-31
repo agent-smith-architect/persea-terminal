@@ -217,6 +217,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.reviewRealms = [];
     state.reviewDocs = new Map();
     state.noteRealms = [];
+    state.notesRoot = "/var/lib/persea-terminal-notes";
     state.speechToText = options.speechToText;
     state.speechPolicies = [];
     state.noteImageMaxBytes = 10 * 1024 * 1024;
@@ -503,12 +504,21 @@ function startWorkspaceFixture(ui, options = {}) {
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
         if (input.clearReviews) state.reviewDocs.clear();
         if (Array.isArray(input.noteRealms)) state.noteRealms = input.noteRealms.map(String);
+        if (typeof input.notesRoot === "string" && input.notesRoot.startsWith("/")) {
+          state.notesRoot = input.notesRoot.replace(/\/+$/, "");
+        }
         if ("speechToText" in input) state.speechToText = input.speechToText;
         if (typeof input.noteImageMaxBytes === "number") state.noteImageMaxBytes = input.noteImageMaxBytes;
         if (input.clearNotes) {
           state.noteDocs.clear();
           state.noteTrash.clear();
           state.noteAssets.clear();
+        }
+        if (input.deleteNote && typeof input.deleteNote === "object") {
+          const { realm, name } = input.deleteNote;
+          if (typeof realm === "string" && typeof name === "string") {
+            state.noteDocs.delete(`${realm}/${name}`);
+          }
         }
         if (input.seedNote && typeof input.seedNote === "object") {
           const { realm, name, content, title } = input.seedNote;
@@ -517,12 +527,18 @@ function startWorkspaceFixture(ui, options = {}) {
             state.noteDocs.set(`${realm}/${name}`, {
               realm,
               name,
-              path: `/var/lib/persea-terminal-notes/${realm}/${name}`,
+              path: `${state.notesRoot}/${realm}/${name}`,
               title: typeof title === "string" ? title : "",
               content,
               sha256: sha,
               mtime_ms: Date.now(),
             });
+          }
+        }
+        if (input.seedNoteAsset && typeof input.seedNoteAsset === "object") {
+          const { realm, name, mime, base64 } = input.seedNoteAsset;
+          if (typeof realm === "string" && typeof name === "string" && typeof mime === "string" && typeof base64 === "string") {
+            state.noteAssets.set(`${realm}/${name}`, { mime, bytes: Buffer.from(base64, "base64") });
           }
         }
         // Registry records of agents that ended.
@@ -1195,7 +1211,7 @@ function startWorkspaceFixture(ui, options = {}) {
             return { name: d.name, path: d.path, ...(d.title ? { title: d.title } : {}), derived_title: d.derived_title, display_title: d.display_title, size: d.size, mtime_ms: d.mtime_ms };
           });
         response.setHeader("Content-Type", "application/json");
-        response.end(JSON.stringify({ realm, notes_dir: `/var/lib/persea-terminal-notes/${realm}`, items }));
+        response.end(JSON.stringify({ realm, notes_dir: `${state.notesRoot}/${realm}`, items }));
         return;
       }
       if (request.method === "GET" && url.pathname === "/api/notes/doc") {
@@ -1240,7 +1256,7 @@ function startWorkspaceFixture(ui, options = {}) {
             return;
           }
           const sha = crypto.createHash("sha256").update(content, "utf8").digest("hex");
-          const rec = { realm, name, path: `/var/lib/persea-terminal-notes/${realm}/${name}`, title: "", content, sha256: sha, mtime_ms: Date.now() };
+          const rec = { realm, name, path: `${state.notesRoot}/${realm}/${name}`, title: "", content, sha256: sha, mtime_ms: Date.now() };
           state.noteDocs.set(key, rec);
           response.writeHead(201, { "Content-Type": "application/json", ETag: `"${sha}"` });
           response.end(JSON.stringify(toDoc(rec)));
@@ -1383,7 +1399,7 @@ function startWorkspaceFixture(ui, options = {}) {
         response.end(JSON.stringify({
           name,
           rel_path: `assets/${name}`,
-          path: `/var/lib/persea-terminal-notes/${realm}/assets/${name}`,
+          path: `${state.notesRoot}/${realm}/assets/${name}`,
           mime,
           size: body.length,
           ...(deduplicated ? { deduplicated: true } : {}),
@@ -2055,6 +2071,7 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (state.noteRealms.length > 0) {
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-note-realms" content="${state.noteRealms.join(",")}"></head>`);
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-notes-root" content="${state.notesRoot}"></head>`);
         if (state.noteImageMaxBytes > 0) {
           htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-note-image-max-bytes" content="${state.noteImageMaxBytes}"></head>`);
         }

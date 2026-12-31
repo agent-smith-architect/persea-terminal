@@ -1,4 +1,5 @@
 import { boundedFetch } from "./bounded_fetch";
+import { normalizeNotesRoot } from "./notes_links";
 import { parseSafeHttpUrl } from "./terminal_links";
 
 const REALM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -67,6 +68,7 @@ export type DocumentCapabilities = Readonly<{
   fileBrowserRealms: readonly string[];
   reviewRealms: readonly string[];
   noteRealms: readonly string[];
+  notesRoot?: string;
   noteImageMaxBytes: number;
   usageGauge: boolean;
   ephemeralApi: boolean;
@@ -119,6 +121,10 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     }
     return Object.freeze(out);
   };
+  const noteRealms = parseRealmList("persea-note-realms");
+  const notesRoot = noteRealms.length > 0
+    ? normalizeNotesRoot(doc.querySelector<HTMLMetaElement>('meta[name="persea-notes-root"]')?.content)
+    : undefined;
   const noteImageMaxRaw = doc.querySelector<HTMLMetaElement>('meta[name="persea-note-image-max-bytes"]')?.content?.trim() ?? "";
   const parsedMax = /^[1-9][0-9]{0,8}$/.test(noteImageMaxRaw) ? Number.parseInt(noteImageMaxRaw, 10) : 0;
   const noteImageMaxBytes = Number.isSafeInteger(parsedMax) && parsedMax > 0
@@ -129,7 +135,8 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
     fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
     reviewRealms: parseRealmList("persea-review-realms"),
-    noteRealms: parseRealmList("persea-note-realms"),
+    noteRealms,
+    ...(notesRoot ? { notesRoot } : {}),
     noteImageMaxBytes,
     usageGauge,
     ephemeralApi,

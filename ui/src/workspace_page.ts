@@ -104,6 +104,8 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu, findLiveSessionForPastRecord, type AgentsMenuPreviewTarget } from "./agents_menu";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
+import { NoteImageLightbox } from "./note_image_preview";
+import { classifyNotesPath, restrictedNotesMessage, type NoteTargetActivation } from "./notes_links";
 import { behindDialog, EDITOR_INSERT_DISABLED_TITLE, InsertEditors } from "./insert_editors";
 import { QUICK_SHELL_INSERT_DISABLED_TITLE, type AgentInsertTarget, type AgentPaneState, type AgentRefInsertResult } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
@@ -1291,10 +1293,14 @@ export class WorkspacePage {
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private reviewRealms: readonly string[] = Object.freeze([]);
   private noteRealms: readonly string[] = Object.freeze([]);
+  private notesRoot?: string;
   private noteImageMaxBytes = 0;
   private fileDrawer?: FilePreviewDrawer;
   private filesButton?: HTMLButtonElement;
   private notesDrawer?: NotesDrawer;
+  private noteImageLightbox?: NoteImageLightbox;
+  private localActivationSeq = 0;
+  private lastLocalActivation?: Readonly<{ seq: number; fileToken?: number; noteToken?: number }>;
   private notesButton?: HTMLButtonElement;
   private quickShellDrawer?: QuickShellDrawer;
   /**
@@ -1427,6 +1433,7 @@ export class WorkspacePage {
     this.fileBrowserRealms = caps.fileBrowserRealms;
     this.reviewRealms = caps.reviewRealms;
     this.noteRealms = caps.noteRealms;
+    this.notesRoot = caps.notesRoot;
     this.noteImageMaxBytes = caps.noteImageMaxBytes;
   }
 
@@ -6031,8 +6038,8 @@ export class WorkspacePage {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
       onHandleConsumed: (handle: string, generation: number) => this.inventory.markHandleConsumed(handle, generation),
-      ...(this.fileBrowserRealms.length > 0 ? {
-        beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+      ...(this.canOpenLocalLinks() ? {
+        beginFileActivation: () => this.beginLocalActivation(),
         onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       onSleepPane: () => this.sleepPane(pane),
@@ -6490,11 +6497,13 @@ export class WorkspacePage {
       speechToText: this.speechToText,
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
       ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
+      ...(this.noteRealms.length > 0 ? { noteRealms: this.noteRealms } : {}),
+      ...(this.notesRoot ? { notesRoot: this.notesRoot } : {}),
       paneRealm: session.realm,
       ...(resolvablePanePath(session) ? { panePath: resolvablePanePath(session) } : {}),
       panePathKnown: true,
-      ...(this.fileBrowserRealms.length > 0 ? {
-        beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+      ...(this.canOpenLocalLinks() ? {
+        beginFileActivation: () => this.beginLocalActivation(),
         onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       onSleepPane: () => this.sleepPane(pane),
@@ -10419,6 +10428,8 @@ export class WorkspacePage {
         speechToText: this.speechToText,
         ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
         ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
+        ...(this.noteRealms.length > 0 ? { noteRealms: this.noteRealms } : {}),
+        ...(this.notesRoot ? { notesRoot: this.notesRoot } : {}),
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         getSourceContext: () => {
           const activePane = this.designated ? this.panes.get(this.designated) : undefined;
@@ -10502,13 +10513,14 @@ export class WorkspacePage {
         },
         onOpenAgentSettings: () => this.openAgentSettings(),
         onToast: (message, long) => this.showQuickShellToast(message, long),
-        ...(this.fileBrowserRealms.length > 0 ? {
-          beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+        ...(this.canOpenLocalLinks() ? {
+          beginFileActivation: () => this.beginLocalActivation(),
           onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => {
             const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
-            if (!activePane) return false;
             return this.openFileInDrawer(activePane, target, anchor, this.quickShellHorizontalRect());
           },
+        } : {}),
+        ...(this.fileBrowserRealms.length > 0 ? {
           onBrowseFiles: (realm: string, startPath?: string) => {
             const fd = this.ensureFileDrawer();
             if (!fd || !this.fileBrowserRealms.includes(realm)) return false;
@@ -10837,15 +10849,76 @@ export class WorkspacePage {
     });
   }
 
+  private canOpenLocalLinks(): boolean {
+    return this.fileBrowserRealms.length > 0 || (this.noteRealms.length > 0 && Boolean(this.notesRoot));
+  }
+
+  private invalidateLocalActivation(): void {
+    this.localActivationSeq += 1;
+    this.lastLocalActivation = undefined;
+  }
+
+  private beginLocalActivation(): number {
+    const seq = ++this.localActivationSeq;
+    this.lastLocalActivation = Object.freeze({
+      seq,
+      ...(this.fileDrawer ? { fileToken: this.fileDrawer.beginActivation() } : {}),
+      ...(this.notesDrawer ? { noteToken: this.notesDrawer.beginActivation() } : {}),
+    });
+    return seq;
+  }
+
+  private ensureNoteImageLightbox(): NoteImageLightbox | undefined {
+    if (this.torndown || this.noteRealms.length === 0) return undefined;
+    if (!this.noteImageLightbox) {
+      this.noteImageLightbox = new NoteImageLightbox({
+        win: this.win,
+        onToast: (message) => this.showQuickShellToast(message),
+      });
+    }
+    return this.noteImageLightbox;
+  }
+
+  private openNoteTargetFromSurface(target: NoteTargetActivation): boolean {
+    if (target.kind === "noteAsset") {
+      return this.ensureNoteImageLightbox()?.open({
+        realm: target.realm,
+        name: target.name,
+        path: target.path,
+      }) ?? false;
+    }
+    const drawer = this.ensureNotesDrawer();
+    if (!drawer || !this.noteRealms.includes(target.realm)) return false;
+    const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
+    const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+    const preferredSide = !drawer.isOpen
+      ? this.placeSidePanelOnOpen("notes", drawer.homeSide, est, activePane ? { pane: activePane } : undefined)
+      : undefined;
+    drawer.openNote({
+      realm: target.realm,
+      name: target.name,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+    }, {
+      ...(preferredSide ? { preferredSide } : {}),
+      focus: true,
+    });
+    return true;
+  }
+
   private ensureFileDrawer(): FilePreviewDrawer | undefined {
     if (this.torndown || this.fileBrowserRealms.length === 0) return undefined;
     if (!this.fileDrawer) {
       this.fileDrawer = new FilePreviewDrawer({
         realms: this.fileBrowserRealms,
         reviewRealms: this.reviewRealms,
+        noteRealms: this.noteRealms,
+        ...(this.notesRoot ? { notesRoot: this.notesRoot } : {}),
+        onOpenNoteTarget: (target) => this.openNoteTargetFromSurface(target),
         win: this.win,
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
+          this.invalidateLocalActivation();
           this.filesButton?.setAttribute("aria-pressed", String(open));
           if (open) this.yieldHeaderMenusToDrawer();
           if (open && this.fileDrawer) claimSide(this.sidePanelAdapters(), "files", this.fileDrawer.side, "open");
@@ -10869,10 +10942,12 @@ export class WorkspacePage {
       this.notesDrawer = new NotesDrawer({
         speechToText: this.speechToText,
         realms: this.noteRealms,
+        ...(this.notesRoot ? { notesRoot: this.notesRoot } : {}),
         imageMaxBytes: this.noteImageMaxBytes,
         win: this.win,
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
+          this.invalidateLocalActivation();
           this.notesButton?.setAttribute("aria-pressed", String(open));
           if (open) this.yieldHeaderMenusToDrawer();
           if (open && this.notesDrawer) claimSide(this.sidePanelAdapters(), "notes", this.notesDrawer.side, "open");
@@ -10884,6 +10959,11 @@ export class WorkspacePage {
           }
         },
         onToast: (message) => this.showQuickShellToast(message),
+        onOpenNoteAsset: (asset) => this.ensureNoteImageLightbox()?.open(asset) ?? false,
+        onOpenExternalFile: (target) => {
+          const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+          return this.openFileInDrawer(activePane, target, { focus: true });
+        },
         composerBridge: this.buildWorkspaceComposerBridge(() => this.notesDrawer),
         insertEditors: this.insertEditors,
       });
@@ -11644,11 +11724,63 @@ export class WorkspacePage {
   }
 
   private openFileInDrawer(
-    pane: PaneRuntime,
+    pane: PaneRuntime | undefined,
     target: FileLinkTarget,
     anchor?: FileOpenAnchor,
     sourceRect?: HorizontalRect,
   ): boolean {
+    let fileToken: number | undefined;
+    let noteToken: number | undefined;
+    if (anchor?.activationToken !== undefined) {
+      if (!this.lastLocalActivation || this.lastLocalActivation.seq !== anchor.activationToken) {
+        return true;
+      }
+      fileToken = this.lastLocalActivation.fileToken;
+      noteToken = this.lastLocalActivation.noteToken;
+    }
+    if (this.notesRoot) {
+      const classified = classifyNotesPath(target.path, target.realm ?? "", {
+        notesRoot: this.notesRoot,
+        noteRealms: this.noteRealms,
+      });
+      if (classified.kind === "restricted") {
+        this.showQuickShellToast(restrictedNotesMessage(classified.reason));
+        return true;
+      }
+      if (classified.kind === "noteAsset") {
+        const lb = this.ensureNoteImageLightbox();
+        if (!lb) return false;
+        lb.open({
+          realm: classified.realm,
+          name: classified.name,
+          path: target.path,
+        });
+        return true;
+      }
+      if (classified.kind === "note") {
+        const drawer = this.ensureNotesDrawer();
+        if (!drawer) return false;
+        const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
+        const preferredSide = !drawer.isOpen
+          ? this.placeSidePanelOnOpen("notes", drawer.homeSide, est, {
+            ...(pane ? { pane } : {}),
+            ...(sourceRect ? { sourceRect } : {}),
+            ...(anchor?.clientX !== undefined ? { anchorClientX: anchor.clientX } : {}),
+          })
+          : undefined;
+        drawer.openNote({
+          realm: classified.realm,
+          name: classified.name,
+          ...(target.line !== undefined ? { line: target.line } : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        }, {
+          ...(preferredSide ? { preferredSide } : {}),
+          ...(noteToken !== undefined ? { activationToken: noteToken } : {}),
+          focus: anchor?.focus === true,
+        });
+        return true;
+      }
+    }
     if (!target.realm || !this.fileBrowserRealms.includes(target.realm)) return false;
     const drawer = this.ensureFileDrawer();
     if (!drawer) return false;
@@ -11657,7 +11789,7 @@ export class WorkspacePage {
     const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
     const preferredSide = !drawer.isOpen
       ? this.placeSidePanelOnOpen("files", drawer.homeSide, est, {
-        pane,
+        ...(pane ? { pane } : {}),
         ...(sourceRect ? { sourceRect } : {}),
         ...(anchor?.clientX !== undefined ? { anchorClientX: anchor.clientX } : {}),
       })
@@ -11669,7 +11801,7 @@ export class WorkspacePage {
       ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
     }, {
       ...(preferredSide ? { preferredSide } : {}),
-      ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+      ...(fileToken !== undefined ? { activationToken: fileToken } : {}),
       ...(anchor?.focus ? { focus: true } : {}),
     });
     return true;
@@ -11786,6 +11918,8 @@ export class WorkspacePage {
     this.filesButton = undefined;
     this.notesDrawer?.dispose();
     this.notesDrawer = undefined;
+    this.noteImageLightbox?.dispose();
+    this.noteImageLightbox = undefined;
     this.notesButton = undefined;
     this.quickShellDrawer?.dispose();
     this.quickShellDrawer = undefined;

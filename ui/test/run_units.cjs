@@ -13,7 +13,7 @@ const entries = [
   "copy_feedback_style", "dashboard", "dashboard_cohesion", "dashboard_recent",
   "dictation_controller", "dictation_insertion", "ephemeral_agents", "file_browser",
   "formatted_preview", "frozen_terminal_snapshot", "geometry_availability", "ios_backspace_router",
-  "keyboard_preferences", "long_press_activation", "markdown_math", "notes_paste",
+  "keyboard_preferences", "long_press_activation", "markdown_math", "notes_links", "notes_paste",
   "operator_preferences", "panel_placement", "preferences", "quick_shell_client", "quick_shell_keep",
   "quick_shell_layout", "quick_shell_slots", "quick_shell_tab_order", "session_list_model", "session_memory",
   "session_rename_client", "session_switcher", "sleep_snapshot", "snippet_client", "staged_text", "terminal_actions",

@@ -1,5 +1,6 @@
 import type { IBuffer, IBufferLine } from "@xterm/xterm";
 import type { FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
+import { classifyNotesPath, isNotesDirPath } from "./notes_links";
 
 /** Maximum physical rows walked in either direction when joining soft wraps. */
 export const MAX_LINK_WRAP_ROWS = 16;
@@ -58,6 +59,10 @@ export type LinkResolveOptions = Readonly<{
   realm?: string;
   /** Realms advertising built-in `/api/files/*` file-browser support. */
   fileBrowserRealms?: readonly string[];
+  /** Realms advertising durable `/api/notes*` Markdown notes support. */
+  noteRealms?: readonly string[];
+  /** Absolute host root directory containing per-realm Notes directories (`<notesRoot>/<realm>`). */
+  notesRoot?: string;
   /** Optional active pane working directory used to resolve relative file path candidates. */
   panePath?: string;
   /** Realm home directory used to expand own-home `~/...` candidates. */
@@ -250,6 +255,37 @@ function resolveFileDestination(
   target: FileLinkTarget,
   options?: LinkResolveOptions,
 ): Readonly<{ url: string; file: FileLinkTarget }> | undefined {
+  if (options?.notesRoot) {
+    const classified = classifyNotesPath(target.path, options.realm ?? "", {
+      notesRoot: options.notesRoot,
+      ...(options.noteRealms ? { noteRealms: options.noteRealms } : {}),
+    });
+    if (classified.kind === "restricted") {
+      // Recognized Notes store paths (metadata, trash, traversal, cross-realm,
+      // disabled realm) must never fall through to `/api/files/*` or an
+      // external preview URL.
+      return undefined;
+    }
+    if (classified.kind === "note" || classified.kind === "noteAsset") {
+      if (target.expectDir) return undefined;
+      const normalizedTarget: FileLinkTarget = classified.kind === "noteAsset"
+        ? Object.freeze({ path: target.path, realm: classified.realm })
+        : Object.freeze({
+          path: target.path,
+          realm: classified.realm,
+          ...(target.line !== undefined ? { line: target.line } : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        });
+      const builtIn = buildBuiltInFileUrl(classified.realm, normalizedTarget);
+      if (builtIn) {
+        return Object.freeze({
+          url: builtIn,
+          file: normalizedTarget,
+        });
+      }
+      return undefined;
+    }
+  }
   if (options?.realm && options.fileBrowserRealms?.includes(options.realm)) {
     const builtIn = buildBuiltInFileUrl(options.realm, target);
     if (builtIn) {
@@ -271,10 +307,13 @@ function resolveFileDestination(
   return undefined;
 }
 
-/** Returns true when `options` enables built-in or external file link resolution. */
+/** Returns true when `options` enables built-in file, Notes, or external file link resolution. */
 export function hasFileLinkDestination(options?: LinkResolveOptions): boolean {
   if (!options) return false;
   if (options.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)) {
+    return true;
+  }
+  if (options.realm && REALM_NAME_RE.test(options.realm) && options.notesRoot && options.noteRealms?.includes(options.realm)) {
     return true;
   }
   return Boolean(options.filePreviewUrl && parseSafeHttpUrl(options.filePreviewUrl));
@@ -406,6 +445,8 @@ function validateUnixPath(pathValue: string, allowSpaces = false, minSegments = 
 function splitPathAndAnchor(raw: string, allowSpaces = false): FileLinkTarget | undefined {
   const { base, line, endLine, col, malformed } = splitLineAnchor(raw);
   if (malformed || hasEllipsisSegment(base)) return undefined;
+  const trailingSlash = base.endsWith("/");
+  if (trailingSlash && line !== undefined) return undefined;
   const validPath = validateUnixPath(base, allowSpaces);
   if (!validPath) return undefined;
   return Object.freeze({
@@ -413,6 +454,7 @@ function splitPathAndAnchor(raw: string, allowSpaces = false): FileLinkTarget | 
     ...(line !== undefined ? { line } : {}),
     ...(endLine !== undefined ? { endLine } : {}),
     ...(col !== undefined ? { col } : {}),
+    ...(trailingSlash ? { expectDir: true as const } : {}),
   });
 }
 
@@ -1975,6 +2017,9 @@ function resolveLinkInLogicalText(
   const builtInRealm = options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)
     ? options.realm
     : undefined;
+  const notesRealm = options?.realm && REALM_NAME_RE.test(options.realm) && options.notesRoot && options.noteRealms?.includes(options.realm)
+    ? options.realm
+    : undefined;
   const homeDir = builtInRealm ? normalizeAbsoluteDirPath(options?.homeDir) : undefined;
   if (homeDir) {
     LITERAL_HOME_PATH_RE.lastIndex = 0;
@@ -2009,7 +2054,10 @@ function resolveLinkInLogicalText(
       }
     }
   }
-  const baseDir = builtInRealm ? normalizeAbsoluteDirPath(options?.panePath) : undefined;
+  const normalizedPanePath = normalizeAbsoluteDirPath(options?.panePath);
+  const baseDir = builtInRealm
+    ? normalizedPanePath
+    : (notesRealm && isNotesDirPath(normalizedPanePath, notesRealm, options) ? normalizedPanePath : undefined);
   if (!baseDir) return undefined;
 
   const overlapsAnyReserved = (start: number, end: number): boolean =>
@@ -2035,6 +2083,13 @@ function resolveLinkInLogicalText(
     if (!allowRelative && (charRow[matchStart] === charRow[matchEnd - 1] || !hasKnownFileLeaf(trimmed))) continue;
     const file = parseRelativePathCandidate(trimmed, baseDir);
     if (!file) continue;
+    // On a Notes-only realm, relative candidates inside the Notes directory
+    // must resolve exclusively to Notes documents/assets (never escaping via
+    // `../../...` to an external `filePreviewUrl`).
+    if (!builtInRealm && notesRealm) {
+      const classified = classifyNotesPath(file.path, notesRealm, options);
+      if (classified.kind !== "note" && classified.kind !== "noteAsset") continue;
+    }
     const dest = resolveFileDestination(file, options);
     if (!dest) continue;
     const segments = buildSegments(matchStart, matchEnd, charRow, charStartCol, charEndCol);
@@ -2078,7 +2133,14 @@ export function resolveLinkAt(
   if (anchor.text.length === 0) return undefined;
 
   const anchorEdges = inspectLineEdgeTokens(anchor.text);
-  const allowRelativeLinks = Boolean(options?.realm && options.fileBrowserRealms?.includes(options.realm) && options.panePath);
+  const allowRelativeLinks = Boolean(
+    options?.realm
+    && options.panePath
+    && (
+      options.fileBrowserRealms?.includes(options.realm)
+      || isNotesDirPath(normalizeAbsoluteDirPath(options.panePath), options.realm, options)
+    ),
+  );
 
   if (anchorEdges) {
     const colInTokenRange = (startIdx: number, endIdx: number): boolean => {
@@ -2331,12 +2393,30 @@ export function resolveSingleSelectedLink(
     ? parseSafeFileUri(candidate)
     : parseSafeUnixPathCandidate(pathCandidate);
   let home = false;
-  if (!file && options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)) {
-    file = parseHomePathCandidate(pathCandidate, options.homeDir);
-    if (file) home = true;
-    else if (options.panePath) {
-      file = parseRelativePathCandidate(pathCandidate, options.panePath);
-      if (file) relative = true;
+  if (!file && options?.realm && REALM_NAME_RE.test(options.realm)) {
+    const hasFileBrowser = Boolean(options.fileBrowserRealms?.includes(options.realm));
+    if (hasFileBrowser) {
+      file = parseHomePathCandidate(pathCandidate, options.homeDir);
+      if (file) home = true;
+    }
+    if (
+      !file
+      && options.panePath
+      && (hasFileBrowser || isNotesDirPath(normalizeAbsoluteDirPath(options.panePath), options.realm, options))
+    ) {
+      const rel = parseRelativePathCandidate(pathCandidate, options.panePath);
+      if (rel) {
+        if (!hasFileBrowser) {
+          const classified = classifyNotesPath(rel.path, options.realm, options);
+          if (classified.kind === "note" || classified.kind === "noteAsset") {
+            file = rel;
+            relative = true;
+          }
+        } else {
+          file = rel;
+          relative = true;
+        }
+      }
     }
   }
   if (!file) return undefined;

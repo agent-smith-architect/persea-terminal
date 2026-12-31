@@ -82,6 +82,7 @@ import { TerminalHistoryBackdrop, applyFrozenCellStyle, setCellText, type CellTy
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { LinkHoverCellCache, MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkHoverCacheKey, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { classifyNotesPath, isNotesDirPath, normalizeNotesRoot, restrictedNotesMessage } from "./notes_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
 import { ensureRealmHomeDirLoaded, getRealmHomeDir } from "./realm_home_dirs";
@@ -406,6 +407,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private noteRealms: readonly string[] = Object.freeze([]);
+  private notesRoot?: string;
   private paneRealm?: string;
   private panePath?: string;
   private panePathUpdatedAtMs = 0;
@@ -2166,6 +2168,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
     this.fileBrowserRealms = options.fileBrowserRealms ? Object.freeze([...options.fileBrowserRealms]) : Object.freeze([]);
     this.noteRealms = options.noteRealms ? Object.freeze([...options.noteRealms]) : Object.freeze([]);
+    this.notesRoot = normalizeNotesRoot(options.notesRoot);
+    this.relativeStatVerifier.setNotesContext(this.notesRoot
+      ? Object.freeze({ notesRoot: this.notesRoot, noteRealms: this.noteRealms })
+      : undefined);
     this.paneRealm = options.paneRealm;
     this.beginFileActivationCb = options.beginFileActivation;
     const initialPanePath = normalizeAbsoluteDirPath(options.panePath);
@@ -8123,6 +8129,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (activationToken === undefined) {
       this.relativeActionToken += 1;
     }
+    if (item.kind === "file" && item.file && this.notesRoot) {
+      const classified = classifyNotesPath(item.file.path, item.file.realm ?? this.currentPaneRealm() ?? "", {
+        notesRoot: this.notesRoot,
+        noteRealms: this.noteRealms,
+      });
+      if (classified.kind === "restricted") {
+        this.showToast(restrictedNotesMessage(classified.reason), 2_200);
+        return true;
+      }
+    }
     if (item.kind === "file" && item.file?.realm && this.onOpenFileCb) {
       const anchor = clientX !== undefined || activationToken !== undefined || focus
         ? Object.freeze({
@@ -8203,14 +8219,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private linkResolveOptions(): LinkResolveOptions | undefined {
     const realm = this.currentPaneRealm();
     const hasBuiltIn = Boolean(realm && this.fileBrowserRealms.includes(realm));
-    if (!hasBuiltIn && !this.filePreviewUrl) return undefined;
+    const hasNotes = Boolean(realm && this.notesRoot && this.noteRealms.includes(realm));
+    if (!hasBuiltIn && !hasNotes && !this.filePreviewUrl) return undefined;
     const homeDir = hasBuiltIn && realm ? getRealmHomeDir(realm) : undefined;
     if (hasBuiltIn && realm && !homeDir) {
       void ensureRealmHomeDirLoaded(realm);
     }
+    const notesCtx = this.notesRoot ? { notesRoot: this.notesRoot, noteRealms: this.noteRealms } : undefined;
+    const allowPanePath = Boolean(
+      this.panePath
+      && (hasBuiltIn || (hasNotes && isNotesDirPath(this.panePath, realm, notesCtx))),
+    );
     return Object.freeze({
-      ...(hasBuiltIn && realm ? { realm, fileBrowserRealms: this.fileBrowserRealms } : {}),
-      ...(hasBuiltIn && this.panePath ? { panePath: this.panePath } : {}),
+      ...((hasBuiltIn || hasNotes) && realm ? { realm } : {}),
+      ...(hasBuiltIn ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
+      ...(this.notesRoot ? { notesRoot: this.notesRoot, noteRealms: this.noteRealms } : {}),
+      ...(allowPanePath && this.panePath ? { panePath: this.panePath } : {}),
       ...(homeDir ? { homeDir } : {}),
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
     });
@@ -8251,7 +8275,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   > {
     if (this.closed || item.kind !== "file" || !item.file?.realm) return Object.freeze({ kind: "missing" as const });
     const realm = item.file.realm;
-    if (!this.fileBrowserRealms.includes(realm)) return Object.freeze({ kind: "missing" as const });
+    const hasFiles = this.fileBrowserRealms.includes(realm);
+    const hasNotes = Boolean(this.notesRoot && this.noteRealms.includes(realm));
+    if (!hasFiles && !hasNotes) return Object.freeze({ kind: "missing" as const });
 
     let activeFile: FileLinkTarget = item.file;
     let refreshedThisCall = false;
@@ -8279,11 +8305,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (this.closed) return Object.freeze({ kind: "aborted" as const });
     }
 
-    const verifyOnce = (target: FileLinkTarget): Promise<StatVerifyResult> =>
-      this.relativeStatVerifier.verify(realm, target.path, {
+    const isAllowedForRealmCapabilities = (target: FileLinkTarget): boolean => {
+      if (hasFiles) return true;
+      if (!this.notesRoot) return false;
+      const classified = classifyNotesPath(target.path, realm, {
+        notesRoot: this.notesRoot,
+        noteRealms: this.noteRealms,
+      });
+      return classified.kind === "note" || classified.kind === "noteAsset";
+    };
+
+    const verifyOnce = (target: FileLinkTarget): Promise<StatVerifyResult> => {
+      if (!isAllowedForRealmCapabilities(target)) {
+        return Promise.resolve("missing");
+      }
+      return this.relativeStatVerifier.verify(realm, target.path, {
         bypassMissCache: allowRefresh,
         priority: allowRefresh ? "action" : "hover",
       });
+    };
 
     let statResult = await verifyOnce(activeFile);
     if (this.closed || statResult === "aborted") return Object.freeze({ kind: "aborted" as const });
@@ -8308,6 +8348,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         if (statResult === "error") return Object.freeze({ kind: "error" as const });
         if (statResult === "forbidden") return Object.freeze({ kind: "forbidden" as const });
+      }
+    }
+
+    // After any working-directory refresh retry, if a missing relative target
+    // still resolves to a valid Note in this realm's Notes directory, route it
+    // to NotesDrawer so it can recover local drafts or report "Note not found or deleted."
+    if (allowRefresh && statResult === "missing" && this.notesRoot) {
+      const classified = classifyNotesPath(activeFile.path, realm, {
+        notesRoot: this.notesRoot,
+        noteRealms: this.noteRealms,
+      });
+      if (classified.kind === "note") {
+        const resolved = this.buildResolvedRelativeTarget(realm, activeFile);
+        if (resolved) return Object.freeze({ kind: "ok" as const, resolved });
       }
     }
     return Object.freeze({ kind: "missing" as const });
@@ -12212,7 +12266,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private linkResolveOptionsKey(options: LinkResolveOptions | undefined): string {
     if (!options) return "";
-    return `${options.filePreviewUrl ?? ""}\0${options.realm ?? ""}\0${options.panePath ?? ""}\0${options.homeDir ?? ""}\0${options.fileBrowserRealms?.join(",") ?? ""}`;
+    return `${options.filePreviewUrl ?? ""}\0${options.realm ?? ""}\0${options.panePath ?? ""}\0${options.homeDir ?? ""}\0${options.fileBrowserRealms?.join(",") ?? ""}\0${options.notesRoot ?? ""}\0${options.noteRealms?.join(",") ?? ""}`;
   }
 
   private activeOscHoverKey(): string {

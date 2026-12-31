@@ -808,6 +808,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	if noteRealms := s.noteRealms(); len(noteRealms) > 0 {
 		metaTag := []byte(`<meta name="persea-note-realms" content="` + html.EscapeString(strings.Join(noteRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+		if notesRoot := filepath.Clean(s.effectiveNotesRoot()); notesRoot != "" && filepath.IsAbs(notesRoot) && notesRoot != "/" {
+			rootTag := []byte(`<meta name="persea-notes-root" content="` + html.EscapeString(notesRoot) + `">`)
+			body = bytes.Replace(body, []byte("</head>"), append(rootTag, []byte("</head>")...), 1)
+		}
 		if s.cfg.ImageUploadMaxBytes > 0 {
 			maxTag := []byte(`<meta name="persea-note-image-max-bytes" content="` + strconv.Itoa(s.cfg.ImageUploadMaxBytes) + `">`)
 			body = bytes.Replace(body, []byte("</head>"), append(maxTag, []byte("</head>")...), 1)

@@ -453,6 +453,7 @@ async function main() {
     await context.close();
 
     await verifyPanelAutoShift(browser, fixture, controlFixture, readFixtureState, errors, cspViolations);
+    await verifyNativeNotesLinkRouting(browser, fixture, controlFixture, readFixtureState, errors, cspViolations);
 
     assert.deepEqual(cspViolations, [], `CSP violations: ${cspViolations.join(", ")}`);
     assert.deepEqual(errors, [], `Console/page errors: ${errors.join("\n")}`);
@@ -893,6 +894,929 @@ async function verifyPanelAutoShift(browser, fixture, controlFixture, readFixtur
   const stViolations = await stPage.evaluate(() => window.__cspViolations || []);
   cspViolations.push(...stViolations);
   await stCtx.close();
+}
+
+// 1x1 transparent PNG
+const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const TEST_ASSET_HASH = "0123456789abcdef0123456789abcdef";
+
+async function findTerminalTextCoords(page, cellIndex, targetText, offsetChars = 6) {
+  return page.evaluate(({ cellIdx, target, off }) => {
+    const cell = document.querySelectorAll(".ws-cell")[cellIdx];
+    if (!cell) return null;
+    const rows = Array.from(cell.querySelectorAll(".xterm-rows > div"));
+    const rowEl = rows.find((el) => (el.textContent || "").includes(target));
+    if (!rowEl) return null;
+    const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const idx = (node.nodeValue || "").indexOf(target);
+      if (idx >= 0) {
+        const range = document.createRange();
+        const start = Math.min((node.nodeValue || "").length - 1, idx + off);
+        const end = Math.min((node.nodeValue || "").length, start + 4);
+        if (end > start) {
+          range.setStart(node, start);
+          range.setEnd(node, end);
+          const rect = range.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+          }
+        }
+      }
+    }
+    const geo = cell.querySelector(".persea-unified-geometry")?.textContent || "";
+    const m = geo.match(/(\d+)[x×](\d+)/);
+    const cols = m ? Number(m[1]) : 80;
+    const screen = cell.querySelector(".xterm-screen")?.getBoundingClientRect() ?? rowEl.getBoundingClientRect();
+    const cellW = screen.width / cols;
+    const r = rowEl.getBoundingClientRect();
+    const idx = (rowEl.textContent || "").indexOf(target);
+    return { x: r.left + (idx + off) * cellW, y: r.top + r.height / 2 };
+  }, { cellIdx: cellIndex, target: targetText, off: offsetChars });
+}
+
+async function ctrlClickPoint(page, pt) {
+  await page.keyboard.down("Control");
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.up("Control");
+}
+
+async function verifyNativeNotesLinkRouting(browser, fixture, controlFixture, readFixtureState, errors, cspViolations) {
+  const customRoot = "/srv/custom-notes";
+  const assetName = `${TEST_ASSET_HASH}.png`;
+  const notePath = `${customRoot}/local/agent-plan.md`;
+  const noteRangeToken = `${notePath}:3-4`;
+  const assetPath = `${customRoot}/local/assets/${assetName}`;
+  const siblingPath = `${customRoot}/local/sibling.md`;
+  const deletedPath = `${customRoot}/local/deleted-note.md`;
+  const deletedDraftPath = `${customRoot}/local/deleted-draft.md`;
+  const metaPath = `${customRoot}/local/.titles.json`;
+  const otherRealmPath = `${customRoot}/other/secret.md`;
+
+  // --- Phase 1: Notes-only realm (FileBrowser disabled!) with custom NotesRoot ---
+  await controlFixture({
+    reset: true,
+    sessions: ["ws01"],
+    fileBrowserRealms: [],
+    noteRealms: ["local", "other"],
+    notesRoot: customRoot,
+    clearNotes: true,
+    seedNote: {
+      realm: "local",
+      name: "agent-plan.md",
+      content: "# Agent Plan\n\nLine three\nLine four\n[See sibling](sibling.md#L2)\n",
+    },
+    workspace: {
+      name: "NotesOnlyWS",
+      tree: { kind: "leaf", session: { realm: "local", server: "private", name: "ws01" }, on_missing: "offer" },
+    },
+  });
+  await controlFixture({
+    seedNote: {
+      realm: "local",
+      name: "sibling.md",
+      title: "Sibling Doc",
+      content: "# Sibling\nTarget line two\nLine three\n",
+    },
+  });
+  await controlFixture({
+    seedNote: {
+      realm: "other",
+      name: "secret.md",
+      title: "Other Secret",
+      content: "# Secret\nOther realm only.\n",
+    },
+  });
+  await controlFixture({
+    seedNoteAsset: {
+      realm: "local",
+      name: assetName,
+      mime: "image/png",
+      base64: TINY_PNG_BASE64,
+    },
+  });
+
+  const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page1 = await ctx1.newPage();
+  const filesApiHits1 = [];
+  page1.on("request", (req) => {
+    if (req.url().includes("/api/files/")) filesApiHits1.push(req.url());
+  });
+  page1.on("pageerror", (e) => errors.push(`notes-links-p1 pageerror: ${e}`));
+  page1.on("console", (m) => {
+    if (m.type() !== "error") return;
+    if (/Failed to load resource:.*404\b/.test(m.text()) && expected404Active1) return;
+    errors.push(`notes-links-p1 console.error: ${m.text()}`);
+  });
+  let expected404Active1 = false;
+  await page1.addInitScript(() => {
+    window.__cspViolations = [];
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__cspViolations.push(`nl1:${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+
+  await page1.goto(`${fixture.origin}/workspace?engine=unified-dev#name=NotesOnlyWS`, { waitUntil: "domcontentloaded" });
+  await page1.evaluate(() => {
+    // Seed a recoverable local draft for a note deleted on disk.
+    localStorage.setItem("persea-notes-drafts-v1", JSON.stringify({
+      "local/deleted-draft.md": {
+        content: "# Recovered Draft\n\nStill saved locally.",
+        baseSha: "a".repeat(64),
+        updatedAt: Date.now(),
+      },
+    }));
+  });
+  await page1.locator(".ws-landing__open").click();
+  await page1.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+
+  await controlFixture({
+    session: "ws01",
+    writeLive: [
+      "",
+      `NOTE ${notePath}`,
+      `RANGE ${noteRangeToken}`,
+      `IMG ${assetPath}`,
+      `META ${metaPath}`,
+      `OTHER ${otherRealmPath}`,
+      `GONE ${deletedPath}`,
+      `RECOVER ${deletedDraftPath}`,
+      "",
+    ].join("\r\n"),
+  });
+  await page1.waitForFunction((tok) => (document.querySelector(".xterm-rows")?.textContent || "").includes(tok), deletedDraftPath);
+
+  // 1a. Ctrl-click valid agent-created note in Notes-only realm -> opens NotesDrawer with derived title.
+  const ptNote = await findTerminalTextCoords(page1, 0, notePath);
+  assert.ok(ptNote, "Expected note path in terminal");
+  await ctrlClickPoint(page1, ptNote);
+  await page1.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page1.waitForFunction(() => document.querySelector(".persea-notes__tab-label")?.textContent === "Agent Plan");
+  assert.ok((await page1.inputValue(".persea-notes__editor")).includes("Line three"));
+
+  // 1b. Switch to Preview and test sibling note link inside Notes Preview.
+  await page1.click(".persea-notes__preview-toggle");
+  await page1.waitForSelector('.persea-notes__preview:not([hidden]) .persea-md-rel-link');
+  await page1.click('.persea-notes__preview .persea-md-rel-link:has-text("See sibling")');
+  await page1.waitForFunction(() => document.querySelector('.persea-notes__tab[data-active="true"] .persea-notes__tab-label')?.textContent === "Sibling Doc");
+  const sibSel = await page1.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? ed.value.slice(ed.selectionStart, ed.selectionEnd) : "";
+  });
+  assert.equal(sibSel, "Target line two", "Sibling link #L2 must open editor mode and select line 2");
+
+  // 1c. Re-open agent-plan.md, switch to Preview, externally update it on disk, then Ctrl-click :3-4 while already active!
+  await page1.click('.persea-notes__tab-select:has-text("Agent Plan")');
+  await page1.waitForFunction(() => document.querySelector('.persea-notes__tab[data-active="true"] .persea-notes__tab-label')?.textContent === "Agent Plan");
+  await page1.click(".persea-notes__preview-toggle");
+  await page1.waitForSelector('.persea-notes__preview:not([hidden])');
+  await controlFixture({
+    seedNote: {
+      realm: "local",
+      name: "agent-plan.md",
+      content: "# Agent Plan\n\nUpdated line three\nUpdated line four\nFooter\n",
+    },
+  });
+  const ptRange = await findTerminalTextCoords(page1, 0, noteRangeToken);
+  assert.ok(ptRange, "Expected note range path in terminal");
+  await ctrlClickPoint(page1, ptRange);
+  await page1.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && !ed.hidden && ed.value.includes("Updated line three");
+  });
+  const rangeSel = await page1.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? ed.value.slice(ed.selectionStart, ed.selectionEnd) : "";
+  });
+  assert.equal(rangeSel, "Updated line three\nUpdated line four", "Clicking :3-4 on active tab must refresh via ETag, switch to Edit, and select lines 3-4");
+
+  // 1d. Dirty existing tab must not be clobbered on re-click after external mid-document edit.
+  await page1.fill(".persea-notes__editor", "# Agent Plan\n\nLocal dirty change\nUpdated line four\nFooter\n");
+  await controlFixture({
+    seedNote: {
+      realm: "local",
+      name: "agent-plan.md",
+      content: "# Agent Plan\n\nRemote conflicting change\nUpdated line four\nFooter\n",
+    },
+  });
+  await ctrlClickPoint(page1, ptNote);
+  await page1.waitForSelector('.persea-notes__conflict:not([hidden])');
+  assert.ok((await page1.inputValue(".persea-notes__editor")).includes("Local dirty change"), "Dirty tab must retain local edits on conflict");
+  // Resolve by reloading disk so subsequent checks stay clean.
+  await page1.click('.persea-notes__conflict button:has-text("Reload disk")');
+  await page1.waitForFunction(() => document.querySelector(".persea-notes__conflict")?.hidden === true);
+
+  // 1e. Deleted note with NO draft shows honest "Note not found or deleted."
+  const ptGone = await findTerminalTextCoords(page1, 0, deletedPath);
+  assert.ok(ptGone, "Expected deleted note path in terminal");
+  expected404Active1 = true;
+  await ctrlClickPoint(page1, ptGone);
+  await page1.waitForFunction(() => (document.querySelector(".persea-notes__status")?.textContent || "").includes("Note not found or deleted"));
+
+  // 1f. Deleted note WITH local draft preserves recoverable draft!
+  const ptRecover = await findTerminalTextCoords(page1, 0, deletedDraftPath);
+  assert.ok(ptRecover, "Expected recoverable deleted note path in terminal");
+  await ctrlClickPoint(page1, ptRecover);
+  await page1.waitForSelector('.persea-notes__deleted:not([hidden])');
+  expected404Active1 = false;
+  assert.ok((await page1.inputValue(".persea-notes__editor")).includes("Still saved locally."), "Recoverable local draft must be preserved when note was deleted");
+
+  // Close Notes drawer before testing image lightbox and restricted paths.
+  await page1.click(".persea-notes__close");
+  await page1.waitForFunction(() => !document.querySelector('.persea-notes-drawer[data-open="true"]'));
+
+  // 1g. Ctrl-click Note image asset -> opens dedicated modal lightbox backed by /api/notes/asset.
+  const ptImg = await findTerminalTextCoords(page1, 0, assetPath);
+  assert.ok(ptImg, "Expected note asset path in terminal");
+  await ctrlClickPoint(page1, ptImg);
+  await page1.waitForSelector("dialog.persea-note-image-dialog[open]");
+  await page1.waitForFunction(() => {
+    const img = document.querySelector("dialog.persea-note-image-dialog .persea-note-image__img");
+    return Boolean(img && img.complete && img.naturalWidth === 1 && img.getAttribute("src")?.startsWith("/api/notes/asset?"));
+  });
+  await page1.click("dialog.persea-note-image-dialog .persea-note-image__zoom");
+  assert.equal(await page1.getAttribute("dialog.persea-note-image-dialog .persea-note-image__img", "data-zoom"), "full");
+  await page1.click("dialog.persea-note-image-dialog .persea-note-image__close");
+  await page1.waitForFunction(() => !document.querySelector("dialog.persea-note-image-dialog[open]"));
+
+  // 1h. Restricted paths (.titles.json and other realm's note) must NOT open NotesDrawer or lightbox.
+  for (const restricted of [metaPath, otherRealmPath]) {
+    const pt = await findTerminalTextCoords(page1, 0, restricted);
+    assert.ok(pt, `Expected restricted path ${restricted} in terminal`);
+    await ctrlClickPoint(page1, pt);
+  }
+  await page1.waitForTimeout(150);
+  assert.equal(await page1.locator('.persea-notes-drawer[data-open="true"]').count(), 0, "Restricted Notes paths must not open NotesDrawer");
+  assert.equal(await page1.locator("dialog.persea-note-image-dialog[open]").count(), 0, "Restricted Notes paths must not open image lightbox");
+  assert.deepEqual(filesApiHits1, [], `Notes-only realm must make ZERO /api/files/* requests, got: ${filesApiHits1.join(", ")}`);
+
+  cspViolations.push(...(await page1.evaluate(() => window.__cspViolations || [])));
+  await ctx1.close();
+
+  // --- Phase 2: Files + Notes enabled — Reader Split + File Preview Markdown links ---
+  const now = new Date().toISOString();
+  const readmeMd = [
+    "# Repo Readme",
+    "",
+    `[Open Note](${notePath}#L2)`,
+    `[Open Note Range](${notePath}:2-3)`,
+    `[Repo Image](assets/repo.png)`,
+    `[Cross Realm](${otherRealmPath})`,
+    `[Internal Meta](${metaPath})`,
+    `[Encoded Escape](${customRoot}/other/%2e%2e/local/agent-plan.md)`,
+    "",
+  ].join("\n");
+  await controlFixture({
+    reset: true,
+    sessions: ["ws01"],
+    fileBrowserRealms: ["local"],
+    noteRealms: ["local", "other"],
+    notesRoot: customRoot,
+    clearNotes: true,
+    seedNote: {
+      realm: "local",
+      name: "agent-plan.md",
+      content: "# Agent Plan\nSecond line target\nThird line\n",
+    },
+    seedNoteAsset: {
+      realm: "local",
+      name: assetName,
+      mime: "image/png",
+      base64: TINY_PNG_BASE64,
+    },
+    fileBrowserData: {
+      local: {
+        roots: [{ label: "repo", path: "/srv/repo" }],
+        entries: {
+          "/srv/repo": {
+            stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo", rel_path: "", name: "repo", kind: "dir", size: 0, mod_time: now },
+            list: {
+              root_label: "repo",
+              root_path: "/srv/repo",
+              path: "/srv/repo",
+              parent_path: "",
+              truncated: false,
+              entries: [
+                { name: "README.md", path: "/srv/repo/README.md", kind: "file", size: readmeMd.length, mod_time: now },
+                { name: "assets", path: "/srv/repo/assets", kind: "dir", size: 0, mod_time: now },
+              ],
+            },
+          },
+          "/srv/repo/README.md": {
+            stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/README.md", rel_path: "README.md", name: "README.md", kind: "file", size: readmeMd.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+            content: readmeMd,
+          },
+          "/srv/repo/assets": {
+            stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/assets", rel_path: "assets", name: "assets", kind: "dir", size: 0, mod_time: now },
+            list: {
+              root_label: "repo",
+              root_path: "/srv/repo",
+              path: "/srv/repo/assets",
+              parent_path: "/srv/repo",
+              truncated: false,
+              entries: [
+                { name: "repo.png", path: "/srv/repo/assets/repo.png", kind: "file", size: 68, mod_time: now },
+              ],
+            },
+          },
+          "/srv/repo/assets/repo.png": {
+            stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/assets/repo.png", rel_path: "assets/repo.png", name: "repo.png", kind: "file", size: 68, mod_time: now, sniffed_mime: "image/png", is_binary: true },
+            rawBase64: TINY_PNG_BASE64,
+            contentType: "image/png",
+          },
+        },
+      },
+    },
+    workspace: {
+      name: "FilesAndNotesWS",
+      tree: { kind: "leaf", session: { realm: "local", server: "private", name: "ws01" }, on_missing: "offer" },
+    },
+  });
+
+  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page2 = await ctx2.newPage();
+  const filesApiNotesHits2 = [];
+  page2.on("request", (req) => {
+    const u = req.url();
+    if (u.includes("/api/files/") && decodeURIComponent(u).includes(customRoot)) {
+      filesApiNotesHits2.push(u);
+    }
+  });
+  page2.on("pageerror", (e) => errors.push(`notes-links-p2 pageerror: ${e}`));
+  page2.on("console", (m) => {
+    if (m.type() === "error") errors.push(`notes-links-p2 console.error: ${m.text()}`);
+  });
+  await page2.addInitScript(() => {
+    window.__cspViolations = [];
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__cspViolations.push(`nl2:${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+
+  await page2.goto(`${fixture.origin}/workspace?engine=unified-dev#name=FilesAndNotesWS`, { waitUntil: "domcontentloaded" });
+  await page2.locator(".ws-landing__open").click();
+  await page2.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+  await controlFixture({
+    session: "ws01",
+    writeLive: `\r\nDOC /srv/repo/README.md\r\nREADER ${notePath}\r\n`,
+  });
+  await page2.waitForFunction((tok) => (document.querySelector(".xterm-rows")?.textContent || "").includes(tok), notePath);
+
+  // 2a. Open /srv/repo/README.md in FilePreviewDrawer, click Markdown link to Note -> opens NotesDrawer at line 2.
+  const ptReadme = await findTerminalTextCoords(page2, 0, "/srv/repo/README.md");
+  assert.ok(ptReadme, "Expected README.md path in terminal");
+  await ctrlClickPoint(page2, ptReadme);
+  await page2.waitForSelector('.persea-file-drawer[data-open="true"] .persea-fb__markdown');
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Open Note")');
+  await page2.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page2.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && !ed.hidden && ed.value.slice(ed.selectionStart, ed.selectionEnd) === "Second line target";
+  });
+  await page2.click(".persea-notes__close");
+  await page2.waitForFunction(() => !document.querySelector('.persea-notes-drawer[data-open="true"]'));
+
+  // 2b. Click cross-realm, internal, and encoded-traversal Notes links inside repo README -> refused cleanly (zero /api/files/* requests for customRoot!).
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Cross Realm")');
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Internal Meta")');
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Encoded Escape")');
+  await page2.waitForTimeout(100);
+  assert.equal(await page2.locator('.persea-notes-drawer[data-open="true"]').count(), 0);
+
+  // 2b2. Colon line range `plan.md:2-3` inside repo README opens NotesDrawer at lines 2-3 (M4).
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Open Note Range")');
+  await page2.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page2.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && !ed.hidden && ed.value.slice(ed.selectionStart, ed.selectionEnd) === "Second line target\nThird line";
+  });
+  await page2.click(".persea-notes__close");
+  await page2.waitForFunction(() => !document.querySelector('.persea-notes-drawer[data-open="true"]'));
+
+  // 2c. Repo-relative `assets/repo.png` stays a repository asset inside FilePreviewDrawer!
+  await page2.click('.persea-fb__markdown .persea-md-rel-link:has-text("Repo Image")');
+  await page2.waitForSelector('.persea-file-drawer[data-open="true"] .persea-fb__image');
+  await page2.click(".persea-file-drawer__close");
+  await page2.waitForFunction(() => !document.querySelector('.persea-file-drawer[data-open="true"]'));
+
+  // 2d. Reader Split: Ctrl-click Note path inside Reader Split opens NotesDrawer!
+  const pane0 = page2.locator(".persea-unified-terminal").first();
+  await pane0.locator(".persea-unified-quick-actions").click();
+  await pane0.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+  await pane0.locator(".persea-unified-reader").waitFor({ state: "visible" });
+  const readerPt = await page2.evaluate((target) => {
+    const reader = document.querySelector(".persea-unified-reader");
+    if (!reader) return null;
+    const rows = Array.from(reader.querySelectorAll(".persea-unified-history__row"));
+    const rowEl = rows.find((el) => (el.textContent || "").includes(target));
+    if (!rowEl) return null;
+    const text = rowEl.textContent || "";
+    const idx = text.indexOf(target);
+    const range = document.createRange();
+    const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
+    let offset = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+      const len = node.nodeValue.length;
+      if (idx + 6 >= offset && idx + 6 < offset + len) {
+        range.setStart(node, idx + 6 - offset);
+        range.setEnd(node, Math.min(len, idx + 10 - offset));
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      }
+      offset += len;
+    }
+    const r = rowEl.getBoundingClientRect();
+    return { x: r.left + 80, y: r.top + r.height / 2 };
+  }, notePath);
+  assert.ok(readerPt, "Expected note path inside Reader Split");
+  await ctrlClickPoint(page2, readerPt);
+  await page2.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page2.waitForFunction(() => document.querySelector(".persea-notes__tab-label")?.textContent === "Agent Plan");
+  assert.deepEqual(filesApiNotesHits2, [], `No /api/files/* request allowed for Notes root, got: ${filesApiNotesHits2.join(", ")}`);
+
+  cspViolations.push(...(await page2.evaluate(() => window.__cspViolations || [])));
+  await ctx2.close();
+
+  // --- Phase 3: Standalone `/file?realm=...&path=...` URLs ---
+  const ctx3 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page3 = await ctx3.newPage();
+  const filesApiHits3 = [];
+  const notesApiHits3 = [];
+  let allow404OnPage3 = false;
+  let allow503OnPage3 = false;
+  page3.on("request", (req) => {
+    if (req.url().includes("/api/files/")) filesApiHits3.push(req.url());
+    if (req.url().includes("/api/notes")) notesApiHits3.push(req.url());
+  });
+  page3.on("pageerror", (e) => errors.push(`notes-links-p3 pageerror: ${e}`));
+  page3.on("console", (m) => {
+    if (m.type() !== "error") return;
+    if (allow404OnPage3 && /Failed to load resource:.*404\b/.test(m.text())) return;
+    if (allow503OnPage3 && /Failed to load resource:.*503\b/.test(m.text())) return;
+    errors.push(`notes-links-p3 console.error: ${m.text()}`);
+  });
+  await page3.exposeBinding("__recordCsp3", (_src, detail) => {
+    cspViolations.push(`nl3:${detail}`);
+  });
+  await page3.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__recordCsp3?.(`${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+
+  // 3a. Standalone note URL with line anchor + hidden drawer buttons + Escape + image lightbox + sibling URL #L2 + bare :line + encoded traversal refusal
+  await controlFixture({
+    seedNote: {
+      realm: "local",
+      name: "agent-plan.md",
+      content: [
+        "# Agent Plan",
+        "Second line target",
+        "Third line",
+        `[Diagram](assets/${assetName})`,
+        "[Sibling Hash](sibling.md#L2)",
+        "[Sibling Colon](sibling.md:2)",
+        "[Trash Escape](.trash/%2e%2e/sibling.md)",
+        "",
+      ].join("\n"),
+    },
+  });
+  await controlFixture({
+    seedNote: {
+      realm: "local",
+      name: "sibling.md",
+      title: "Sibling Doc",
+      content: "# Sibling\nTarget line two\nLine three\n",
+    },
+  });
+  await page3.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(notePath)}#L2-L3`, { waitUntil: "domcontentloaded" });
+  await page3.waitForSelector(".persea-notes-page .persea-notes__editor:not([hidden])");
+  await page3.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && ed.value.slice(ed.selectionStart, ed.selectionEnd) === "Second line target\nThird line";
+  });
+  assert.deepEqual(filesApiHits3, [], "Standalone /file note URL must issue zero /api/files/* requests");
+  // Hidden drawer-only buttons (Flip, Close, Send) must actually be display:none on standalone page
+  const hiddenBtnDisplays = await page3.evaluate(() => ({
+    flip: getComputedStyle(document.querySelector(".persea-notes__flip")).display,
+    close: getComputedStyle(document.querySelector(".persea-notes__close")).display,
+    send: getComputedStyle(document.querySelector(".persea-notes__send")).display,
+  }));
+  assert.deepEqual(hiddenBtnDisplays, { flip: "none", close: "none", send: "none" }, "Drawer-only buttons must not be visible on standalone note page");
+  // Escape closes overflow menu on standalone note page
+  await page3.click(".persea-notes__overflow");
+  await page3.waitForSelector('.persea-notes__popover:not([hidden])');
+  await page3.keyboard.press("Escape");
+  await page3.waitForFunction(() => document.querySelectorAll(".persea-notes__popover:not([hidden])").length === 0);
+  // Clicking an image link inside standalone note opens modal lightbox over the note (keeps note intact)
+  await page3.click(".persea-notes__preview-toggle");
+  await page3.waitForSelector('.persea-notes__preview:not([hidden]) .persea-md-rel-link');
+  await page3.click('.persea-notes__preview .persea-md-rel-link:has-text("Diagram")');
+  await page3.waitForSelector("dialog.persea-note-image-dialog[open]");
+  await page3.click("dialog.persea-note-image-dialog .persea-note-image__close");
+  await page3.waitForFunction(() => !document.querySelector("dialog.persea-note-image-dialog[open]"));
+  assert.equal(await page3.locator(".persea-notes-page").count(), 1, "Closing lightbox must keep standalone note mounted");
+  // Encoded traversal `.trash/%2e%2e/sibling.md` must NOT open sibling.md!
+  await page3.click('.persea-notes__preview .persea-md-rel-link:has-text("Trash Escape")');
+  await page3.waitForTimeout(80);
+  assert.equal(await page3.locator(".persea-notes__tab").count(), 1, "Encoded traversal link inside Note preview must be refused");
+  // Bare colon anchor `sibling.md:2` must render clickable and propagate `#L2` to standalone URL!
+  await page3.click('.persea-notes__preview .persea-md-rel-link:has-text("Sibling Colon")');
+  await page3.waitForFunction(() => document.querySelector('.persea-notes__tab[data-active="true"] .persea-notes__tab-label')?.textContent === "Sibling Doc");
+  await page3.waitForFunction(() => window.location.hash === "#L2");
+  const sibStandaloneSel = await page3.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? ed.value.slice(ed.selectionStart, ed.selectionEnd) : "";
+  });
+  assert.equal(sibStandaloneSel, "Target line two");
+
+  // 3b. Standalone note asset URL + missing asset hides broken <img> cleanly
+  await page3.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(assetPath)}`, { waitUntil: "domcontentloaded" });
+  await page3.waitForSelector(".persea-note-image-page .persea-note-image__img");
+  await page3.waitForFunction(() => {
+    const img = document.querySelector(".persea-note-image-page .persea-note-image__img");
+    return Boolean(img && img.complete && img.naturalWidth === 1 && img.getAttribute("src")?.startsWith("/api/notes/asset?"));
+  });
+  await page3.click(".persea-note-image-page .persea-note-image__zoom");
+  assert.equal(await page3.getAttribute(".persea-note-image-page .persea-note-image__img", "data-zoom"), "full");
+  assert.deepEqual(filesApiHits3, [], "Standalone /file note asset URL must issue zero /api/files/* requests");
+
+  const missingAssetPath = `${customRoot}/local/assets/fedcba9876543210fedcba9876543210.png`;
+  await page3.route("**/api/notes/asset*", (route) => {
+    if (route.request().url().includes("fedcba9876543210fedcba9876543210")) {
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "note_not_found" }) });
+    }
+    return route.continue();
+  });
+  allow404OnPage3 = true;
+  await page3.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(missingAssetPath)}`, { waitUntil: "domcontentloaded" });
+  await page3.waitForSelector('.persea-note-image__error:not([hidden])');
+  allow404OnPage3 = false;
+  const brokenImgDisplay = await page3.evaluate(() => getComputedStyle(document.querySelector(".persea-note-image__img")).display);
+  assert.equal(brokenImgDisplay, "none", "Missing note image must hide broken <img> element cleanly");
+  await page3.unroute("**/api/notes/asset*");
+
+  // 3c. Standalone cross-realm and internal metadata URLs -> Access refused with zero API calls
+  notesApiHits3.length = 0;
+  for (const blockedPath of [otherRealmPath, metaPath]) {
+    await page3.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(blockedPath)}`, { waitUntil: "domcontentloaded" });
+    await page3.waitForSelector(".persea-notes-restricted-card");
+  }
+  assert.deepEqual(filesApiHits3, [], "Restricted /file URLs must issue zero /api/files/* requests");
+  assert.deepEqual(notesApiHits3, [], "Restricted /file URLs must issue zero /api/notes* requests");
+
+  // 3d. Standalone /file repo Markdown -> click Note link pushes history, Back flushes >300 KiB edits before leaving,
+  //     and failed save cancels Back retaining the unsaved editor intact!
+  await page3.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent("/srv/repo/README.md")}`, { waitUntil: "domcontentloaded" });
+  await page3.waitForSelector('.persea-fb__markdown .persea-md-rel-link');
+  await page3.click('.persea-fb__markdown .persea-md-rel-link:has-text("Cross Realm")');
+  await page3.waitForFunction(() => (document.querySelector(".persea-fb__toast")?.textContent || "").includes("another realm"));
+  await page3.click('.persea-fb__markdown .persea-md-rel-link:has-text("Open Note")');
+  await page3.waitForSelector(".persea-notes-page .persea-notes__editor:not([hidden])");
+  const largeBody = `# Large Note\n${"x".repeat(300_000)}\nTAIL_MARKER`;
+  await page3.fill(".persea-notes__editor", largeBody);
+  // First simulate a 503 save failure on Back -> Back must stay on the note with unsaved edits intact!
+  allow503OnPage3 = true;
+  await page3.route("**/api/notes/doc*", (route) => {
+    if (route.request().method() === "PUT") {
+      return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "io_error" }) });
+    }
+    return route.continue();
+  });
+  await page3.goBack();
+  await page3.waitForFunction(() => (document.querySelector(".persea-notes__status")?.textContent || "").includes("resolve before leaving"));
+  await page3.waitForFunction(() => window.location.search.includes("agent-plan.md"));
+  assert.equal(await page3.locator(".persea-notes-page").count(), 1, "Failed save on Back must retain standalone note editor");
+  assert.ok((await page3.inputValue(".persea-notes__editor")).endsWith("TAIL_MARKER"), "Unsaved >300 KiB note edits must remain intact after failed Back");
+  await page3.unroute("**/api/notes/doc*");
+  allow503OnPage3 = false;
+  // Now Back succeeds: flushes 300 KiB note via regular PUT before mounting FileBrowserView, and Forward restores it!
+  await page3.goBack();
+  await page3.waitForSelector('.persea-fb__markdown');
+  await page3.goForward();
+  await page3.waitForSelector(".persea-notes-page .persea-notes__editor:not([hidden])");
+  await page3.waitForFunction(() => (document.querySelector(".persea-notes__editor")?.value || "").endsWith("TAIL_MARKER"));
+
+  await ctx3.close();
+
+  // --- Phase 4: Focus isolation, slow-refresh edit guard, background saved-tab hydration
+  //     (including transient 503 retention), wrapped-line scroll (wide + narrow desktop),
+  //     Quick Shell Notes-only routing, and mobile/phone ergonomics ---
+  const longPara = `${"lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(40)}\n`;
+  const wrappedContent = Array.from({ length: 18 }, (_, i) => `P${i + 1}: ${longPara}`).join("") + "TARGET_WRAPPED_LINE\nEnd.\n";
+  await controlFixture({
+    reset: true,
+    sessions: ["ws01"],
+    fileBrowserRealms: [],
+    noteRealms: ["local"],
+    notesRoot: customRoot,
+    canCreateEphemeral: true,
+    clearNotes: true,
+    seedNote: { realm: "local", name: "saved-a.md", title: "Saved A", content: "# Saved A\nBody A\n" },
+    workspace: {
+      name: "NotesRegWS",
+      tree: { kind: "leaf", session: { realm: "local", server: "private", name: "ws01" }, on_missing: "offer" },
+    },
+  });
+  await controlFixture({
+    seedNote: { realm: "local", name: "wrapped.md", title: "Wrapped Note", content: wrappedContent },
+  });
+  await controlFixture({
+    seedNote: { realm: "local", name: "focus-check.md", title: "Focus Check", content: "# Focus Check\nKeep this line intact\nLine three\n" },
+  });
+
+  const ctx4 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page4 = await ctx4.newPage();
+  page4.on("pageerror", (e) => errors.push(`notes-links-p4 pageerror: ${e}`));
+  page4.on("console", (m) => {
+    if (m.type() === "error") errors.push(`notes-links-p4 console.error: ${m.text()}`);
+  });
+  await page4.addInitScript(() => {
+    window.__cspViolations = [];
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__cspViolations.push(`nl4:${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+
+  const focusPath = `${customRoot}/local/focus-check.md`;
+  const wrappedPath = `${customRoot}/local/wrapped.md`;
+  await page4.goto(`${fixture.origin}/workspace?engine=unified-dev#name=NotesRegWS`, { waitUntil: "domcontentloaded" });
+  await page4.evaluate(() => {
+    localStorage.setItem("persea-notes-tabs-v1", JSON.stringify({
+      shared: { open: ["local/saved-a.md"], active: "local/saved-a.md" },
+    }));
+  });
+  await page4.locator(".ws-landing__open").click();
+  await page4.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+  await controlFixture({
+    session: "ws01",
+    writeLive: `\r\nFOCUS ${focusPath}:2\r\nWRAP ${wrappedPath}:19\r\n`,
+  });
+  await page4.waitForFunction((tok) => (document.querySelector(".xterm-rows")?.textContent || "").includes(tok), `${wrappedPath}:19`);
+
+  // 4a. Focus stays in terminal after Ctrl-clicking a note line link (#1); typing must NOT overwrite note!
+  //     AND saved tab `Saved A` hydrates in background alongside `Focus Check` (#3)!
+  await page4.locator(".ws-cell .xterm-screen").click();
+  const ptFocus = await findTerminalTextCoords(page4, 0, `${focusPath}:2`);
+  assert.ok(ptFocus, "Expected focus-check.md:2 path in terminal");
+  await ctrlClickPoint(page4, ptFocus);
+  await page4.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page4.waitForFunction(() => document.querySelector(".persea-notes__editor")?.value.includes("Keep this line intact"));
+  // Wait for background hydration of Saved A!
+  await page4.waitForFunction(() => document.querySelectorAll(".persea-notes__tab").length === 2);
+  const putsBeforeType = (await readFixtureState()).counters.notePuts;
+  await page4.keyboard.type("ls");
+  await page4.waitForTimeout(150);
+  assert.ok((await page4.inputValue(".persea-notes__editor")).includes("Keep this line intact"), "Typing after terminal note link click must NOT overwrite selected line");
+  assert.equal((await readFixtureState()).counters.notePuts, putsBeforeType, "Typing in terminal must NOT trigger note save");
+
+  // 4b. Closing Focus Check persists removal cleanly (does not resurrect on reload, #3).
+  await page4.click('.persea-notes__tab[data-note-key="local/focus-check.md"] .persea-notes__tab-close');
+  await page4.waitForFunction(() => document.querySelectorAll(".persea-notes__tab").length === 1);
+  const storedTabsAfterClose = await page4.evaluate(() => JSON.parse(localStorage.getItem("persea-notes-tabs-v1") || "{}"));
+  assert.deepEqual(storedTabsAfterClose.shared?.open, ["local/saved-a.md"], "Closing a link-opened tab must not resurrect it in localStorage");
+
+  // 4c. Wrapped-note line jump scrolls near actual visual offset (#6).
+  const ptWrap = await findTerminalTextCoords(page4, 0, `${wrappedPath}:19`);
+  assert.ok(ptWrap, "Expected wrapped.md:19 path in terminal");
+  await ctrlClickPoint(page4, ptWrap);
+  await page4.waitForFunction(() => document.querySelector(".persea-notes__editor")?.value.includes("TARGET_WRAPPED_LINE"));
+  const wrapMetrics = await page4.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? {
+      sel: ed.value.slice(ed.selectionStart, ed.selectionEnd),
+      scrollTop: ed.scrollTop,
+      scrollHeight: ed.scrollHeight,
+      clientHeight: ed.clientHeight,
+    } : null;
+  });
+  assert.equal(wrapMetrics?.sel, "TARGET_WRAPPED_LINE");
+  assert.ok(wrapMetrics && wrapMetrics.scrollTop > wrapMetrics.scrollHeight * 0.5, `Wrapped line jump should scroll near bottom of long wrapped doc, got ${JSON.stringify(wrapMetrics)}`);
+
+  // 4d. Slow refresh must NOT clobber user typing/selection when user starts editing during refresh.
+  let slowDocStartedResolve;
+  const slowDocStarted = new Promise((resolve) => { slowDocStartedResolve = resolve; });
+  let releaseSlowDoc;
+  const slowDocGate = new Promise((resolve) => { releaseSlowDoc = resolve; });
+  await page4.route("**/api/notes/doc*", async (route) => {
+    if (route.request().url().includes("name=wrapped.md") && route.request().method() === "GET") {
+      slowDocStartedResolve();
+      await slowDocGate;
+    }
+    return route.continue();
+  });
+  await ctrlClickPoint(page4, ptWrap);
+  await slowDocStarted;
+  await page4.locator(".persea-notes__editor").click();
+  await page4.keyboard.press("End");
+  await page4.keyboard.type("USER_TYPED");
+  releaseSlowDoc();
+  await page4.waitForTimeout(150);
+  const afterSlowRefresh = await page4.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? { sel: ed.value.slice(ed.selectionStart, ed.selectionEnd), val: ed.value } : null;
+  });
+  assert.notEqual(afterSlowRefresh?.sel, "TARGET_WRAPPED_LINE", "Slow refresh must not re-select cited line after user started typing");
+  assert.ok(afterSlowRefresh?.val.includes("USER_TYPED"), "User edits during slow refresh must stay intact");
+  await page4.unroute("**/api/notes/doc*");
+
+  // 4d2. Delayed relative note verification must NOT hijack focus/tab when operator resumes typing in open Note A!
+  await controlFixture({
+    session: "ws01",
+    panePath: `${customRoot}/local`,
+    writeLive: "\r\nREL_NOTE focus-check.md\r\n",
+  });
+  await page4.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("REL_NOTE focus-check.md"));
+  let relCheckStartedResolve;
+  const relCheckStarted = new Promise((resolve) => { relCheckStartedResolve = resolve; });
+  let releaseRelCheck;
+  const relCheckGate = new Promise((resolve) => { releaseRelCheck = resolve; });
+  await page4.route("**/api/notes/doc*", async (route) => {
+    if (route.request().url().includes("name=focus-check.md") && route.request().method() === "GET") {
+      relCheckStartedResolve();
+      await relCheckGate;
+    }
+    return route.continue();
+  });
+  const ptRel = await findTerminalTextCoords(page4, 0, "focus-check.md", 3);
+  assert.ok(ptRel, "Expected relative focus-check.md in terminal");
+  await ctrlClickPoint(page4, ptRel);
+  await relCheckStarted;
+  // Resume typing in the already-open wrapped.md tab while relative verification is in flight!
+  await page4.locator(".persea-notes__editor").click();
+  await page4.keyboard.type("KEEP_IN_WRAPPED");
+  releaseRelCheck();
+  await page4.waitForTimeout(180);
+  const activeTabAfterRel = await page4.evaluate(() => document.querySelector('.persea-notes__tab[data-active="true"]')?.dataset.noteKey);
+  assert.equal(activeTabAfterRel, "local/wrapped.md", "Delayed relative link must not switch away from tab after operator typed");
+  await page4.unroute("**/api/notes/doc*");
+
+  // 4e. Quick Shell terminal opens Note link cleanly in Notes-only realm!
+  await page4.click(".persea-notes__close");
+  await page4.waitForFunction(() => !document.querySelector('.persea-notes-drawer[data-open="true"]'));
+  await page4.click(".ws-workspace-quick-shell");
+  await page4.waitForSelector('.persea-quick-shell[data-open="true"]');
+  await page4.waitForFunction(() => (document.querySelector(".persea-quick-shell .xterm-rows")?.textContent || "").includes("quick-shell"));
+  await waitPanelSettled(page4, ".persea-quick-shell");
+  const ephemName4 = (await readFixtureState()).ephemeralShells[0].name;
+  await controlFixture({ session: ephemName4, writeLive: `\r\nQS_NOTE ${focusPath}:2\r\n` });
+  await page4.waitForFunction((tok) => (document.querySelector(".persea-quick-shell .xterm-rows")?.textContent || "").includes(tok), `${focusPath}:2`);
+  const qsNotePt = await page4.evaluate((target) => {
+    const rows = Array.from(document.querySelectorAll(".persea-quick-shell .xterm-rows > div"));
+    const rowEl = rows.find((el) => (el.textContent || "").includes(target));
+    if (!rowEl) return null;
+    const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const idx = (node.nodeValue || "").indexOf(target);
+      if (idx >= 0) {
+        const range = document.createRange();
+        range.setStart(node, idx + 4);
+        range.setEnd(node, idx + 8);
+        const rect = range.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      }
+    }
+    return null;
+  }, `${focusPath}:2`);
+  assert.ok(qsNotePt, "Expected focus-check.md:2 inside Quick Shell");
+  await ctrlClickPoint(page4, qsNotePt);
+  await page4.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page4.waitForFunction(() => document.querySelector(".persea-notes__editor")?.value.includes("Keep this line intact"));
+
+  cspViolations.push(...(await page4.evaluate(() => window.__cspViolations || [])));
+  await ctx4.close();
+
+  // 4f. Phone & narrow-desktop checks:
+  //     - standalone /file note line link does not auto-focus textarea on phone
+  //     - standalone mobile overflow menu omits "Send to terminal…" (no composerBridge)
+  //     - narrow 510px fine-pointer wrapped-line scroll lands accurately near bottom
+  //     - 320px image preview header has no badge/button overlap and visible title
+  const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, ignoreHTTPSErrors: true });
+  const phonePage = await phoneCtx.newPage();
+  phonePage.on("pageerror", (e) => errors.push(`notes-links-phone pageerror: ${e}`));
+  phonePage.on("console", (m) => {
+    if (m.type() === "error") errors.push(`notes-links-phone console.error: ${m.text()}`);
+  });
+  await phonePage.exposeBinding("__recordPhoneCsp", (_src, detail) => {
+    cspViolations.push(`nl-phone:${detail}`);
+  });
+  await phonePage.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__recordPhoneCsp?.(`${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+  await phonePage.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(focusPath)}#L2`, { waitUntil: "domcontentloaded" });
+  await phonePage.waitForSelector(".persea-notes-page .persea-notes__editor:not([hidden])");
+  await phonePage.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && ed.value.slice(ed.selectionStart, ed.selectionEnd) === "Keep this line intact";
+  });
+  const phoneActiveTag = await phonePage.evaluate(() => document.activeElement?.tagName || "");
+  assert.notEqual(phoneActiveTag, "TEXTAREA", "Line link on phone viewport must not auto-focus editor textarea");
+  // Overflow menu on standalone mobile page must omit "Send to terminal…"
+  await phonePage.click(".persea-notes__overflow");
+  await phonePage.waitForSelector('.persea-notes__popover:not([hidden])');
+  const overflowLabels = await phonePage.evaluate(() =>
+    Array.from(document.querySelectorAll(".persea-notes__popover button")).map((b) => b.textContent || ""),
+  );
+  assert.equal(overflowLabels.some((l) => l.includes("Send to terminal")), false, `Standalone mobile overflow must omit Send to terminal, got: ${overflowLabels.join(", ")}`);
+  assert.equal(overflowLabels.some((l) => l.includes("Copy path")), true, "Standalone overflow should expose Copy path");
+  await phoneCtx.close();
+
+  // Narrow fine-pointer (510px) wrapped-line scroll accuracy + 320px image header non-overlap
+  const narrowCtx = await browser.newContext({ viewport: { width: 510, height: 700 }, ignoreHTTPSErrors: true });
+  const narrowPage = await narrowCtx.newPage();
+  narrowPage.on("pageerror", (e) => errors.push(`notes-links-narrow pageerror: ${e}`));
+  narrowPage.on("console", (m) => {
+    if (m.type() === "error") errors.push(`notes-links-narrow console.error: ${m.text()}`);
+  });
+  await narrowPage.exposeBinding("__recordNarrowCsp", (_src, detail) => {
+    cspViolations.push(`nl-narrow:${detail}`);
+  });
+  await narrowPage.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__recordNarrowCsp?.(`${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
+  await narrowPage.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(wrappedPath)}#L19`, { waitUntil: "domcontentloaded" });
+  await narrowPage.waitForSelector(".persea-notes-page .persea-notes__editor:not([hidden])");
+  await narrowPage.waitForFunction(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed && ed.value.slice(ed.selectionStart, ed.selectionEnd) === "TARGET_WRAPPED_LINE";
+  });
+  const narrowWrap = await narrowPage.evaluate(() => {
+    const ed = document.querySelector(".persea-notes__editor");
+    return ed ? { scrollTop: ed.scrollTop, scrollHeight: ed.scrollHeight, clientHeight: ed.clientHeight } : null;
+  });
+  assert.ok(
+    narrowWrap && narrowWrap.scrollTop >= (narrowWrap.scrollHeight - narrowWrap.clientHeight) * 0.75,
+    `Narrow 510px fine-pointer wrapped jump must scroll close to bottom, got ${JSON.stringify(narrowWrap)}`,
+  );
+
+  // 320px image preview header layout check (non-overlapping badge/actions, visible filename)
+  await controlFixture({
+    seedNoteAsset: { realm: "local", name: assetName, mime: "image/png", base64: TINY_PNG_BASE64 },
+  });
+  await narrowPage.setViewportSize({ width: 320, height: 640 });
+  await narrowPage.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(assetPath)}`, { waitUntil: "domcontentloaded" });
+  await narrowPage.waitForSelector(".persea-note-image-page .persea-note-image__img");
+  const imgHeaderBoxes = await narrowPage.evaluate(() => {
+    const badge = document.querySelector(".persea-note-image__badge")?.getBoundingClientRect();
+    const title = document.querySelector(".persea-note-image__title")?.getBoundingClientRect();
+    const zoom = document.querySelector(".persea-note-image__zoom")?.getBoundingClientRect();
+    return {
+      titleWidth: title?.width ?? 0,
+      zoomHeight: zoom?.height ?? 0,
+      overlap: Boolean(badge && zoom && !(badge.right <= zoom.left || zoom.right <= badge.left || badge.bottom <= zoom.top || zoom.bottom <= badge.top)),
+    };
+  });
+  assert.ok(imgHeaderBoxes.titleWidth > 40, `Expected visible filename at 320px, got ${JSON.stringify(imgHeaderBoxes)}`);
+  assert.equal(imgHeaderBoxes.overlap, false, `Badge and Zoom must not overlap at 320px: ${JSON.stringify(imgHeaderBoxes)}`);
+  assert.ok(imgHeaderBoxes.zoomHeight >= 44, `Expected >=44px touch target at 320px, got ${JSON.stringify(imgHeaderBoxes)}`);
+  await narrowCtx.close();
+
+  // 4g. Transient 503 during background hydration must retain unresolved saved tab key in localStorage (M3).
+  const ctx5 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page5 = await ctx5.newPage();
+  page5.on("pageerror", (e) => errors.push(`notes-links-p5 pageerror: ${e}`));
+  page5.on("console", (m) => {
+    if (m.type() !== "error") return;
+    if (/Failed to load resource:.*503\b/.test(m.text())) return;
+    errors.push(`notes-links-p5 console.error: ${m.text()}`);
+  });
+  await page5.route("**/api/notes/doc*", (route) => {
+    if (route.request().url().includes("name=saved-a.md")) {
+      return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "io_error" }) });
+    }
+    return route.continue();
+  });
+  await page5.goto(`${fixture.origin}/workspace?engine=unified-dev#name=NotesRegWS`, { waitUntil: "domcontentloaded" });
+  await page5.evaluate(() => {
+    localStorage.setItem("persea-notes-tabs-v1", JSON.stringify({
+      shared: { open: ["local/saved-a.md"], active: "local/saved-a.md" },
+    }));
+  });
+  await page5.locator(".ws-landing__open").click();
+  await page5.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+  await controlFixture({ session: "ws01", writeLive: `\r\nOPEN5 ${focusPath}\r\n` });
+  await page5.waitForFunction((tok) => (document.querySelector(".xterm-rows")?.textContent || "").includes(tok), `OPEN5 ${focusPath}`);
+  const pt5 = await findTerminalTextCoords(page5, 0, focusPath);
+  assert.ok(pt5);
+  await ctrlClickPoint(page5, pt5);
+  await page5.waitForSelector('.persea-notes-drawer[data-open="true"]');
+  await page5.waitForFunction(() => document.querySelector(".persea-notes__editor")?.value.includes("Keep this line intact"));
+  await page5.waitForTimeout(200);
+  const storedAfter503 = await page5.evaluate(() => JSON.parse(localStorage.getItem("persea-notes-tabs-v1") || "{}"));
+  assert.ok(
+    Array.isArray(storedAfter503.shared?.open) && storedAfter503.shared.open.includes("local/saved-a.md"),
+    `Transient 503 during background hydration must keep saved-a.md in localStorage, got ${JSON.stringify(storedAfter503)}`,
+  );
+  await ctx5.close();
 }
 
 main().catch((err) => {

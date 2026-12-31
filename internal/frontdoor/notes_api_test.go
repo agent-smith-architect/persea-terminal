@@ -63,10 +63,16 @@ func TestNotesAPIEndToEndDecoupledAndConfined(t *testing.T) {
 	}}
 	s := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
 
-	// 1. HTML document advertises persea-note-realms even with FileBrowser=false.
-	docResp := ergoRequest(t, s, http.MethodGet, "http://localhost/workspace", "", nil, nil)
-	if docResp.Code != http.StatusOK || !strings.Contains(docResp.Body.String(), `<meta name="persea-note-realms" content="r">`) {
-		t.Fatalf("missing persea-note-realms meta tag: status=%d body=%s", docResp.Code, docResp.Body.String())
+	// 1. HTML document advertises persea-note-realms and persea-notes-root even with FileBrowser=false.
+	for _, route := range []string{"/", "/terminal", "/workspace", "/file"} {
+		docResp := ergoRequest(t, s, http.MethodGet, "http://localhost"+route, "", nil, nil)
+		if docResp.Code != http.StatusOK || !strings.Contains(docResp.Body.String(), `<meta name="persea-note-realms" content="r">`) {
+			t.Fatalf("missing persea-note-realms meta tag on %s: status=%d body=%s", route, docResp.Code, docResp.Body.String())
+		}
+		wantRootTag := `<meta name="persea-notes-root" content="` + notesParent + `">`
+		if !strings.Contains(docResp.Body.String(), wantRootTag) {
+			t.Fatalf("missing %s on %s: status=%d body=%s", wantRootTag, route, docResp.Code, docResp.Body.String())
+		}
 	}
 
 	// 2. Empty list returns notes_dir under notesParent/r.
@@ -292,5 +298,43 @@ func TestNotesAPIRejectsSpoofedBrokerPath(t *testing.T) {
 	resp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/notes?realm=r", "", nil, nil)
 	if resp.Code != http.StatusBadGateway || bytes.Contains(resp.Body.Bytes(), []byte("/etc/")) {
 		t.Fatalf("expected 502 rejecting spoofed broker path, got status=%d body=%s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestNotesRootMetaDefaultAndOmittedWhenDisabled(t *testing.T) {
+	staticDir := writeTestStaticBundle(t, `<!doctype html><html><head><meta name="persea-style-nonce" content="__PERSEA_STYLE_NONCE__"></head><body></body></html>`)
+
+	// Default NotesRoot is advertised when Notes is enabled and cfg.NotesRoot is empty.
+	enabledCfg := ergoFrontConfig(t)
+	enabledCfg.NotesRoot = ""
+	enabledCfg.Realms = []config.Realm{{
+		Name:                "r",
+		Socket:              "/tmp/unused.sock",
+		BrokerUID:           uint32(os.Getuid()),
+		BrokerUIDConfigured: true,
+		Notes:               true,
+	}}
+	enabledServer := newServer(enabledCfg, staticDir, enabledCfg.Ingress.CanonicalHost)
+	enabledDoc := ergoRequest(t, enabledServer, http.MethodGet, "http://localhost/file", "", nil, nil)
+	wantDefault := `<meta name="persea-notes-root" content="` + config.DefaultNotesRoot + `">`
+	if enabledDoc.Code != http.StatusOK || !strings.Contains(enabledDoc.Body.String(), wantDefault) {
+		t.Fatalf("expected default %s, got status=%d body=%s", wantDefault, enabledDoc.Code, enabledDoc.Body.String())
+	}
+
+	// Omitted entirely when no realm has Notes enabled.
+	disabledCfg := ergoFrontConfig(t)
+	disabledCfg.NotesRoot = "/srv/custom-notes"
+	disabledCfg.Realms = []config.Realm{{
+		Name:                "r",
+		Socket:              "/tmp/unused.sock",
+		BrokerUID:           uint32(os.Getuid()),
+		BrokerUIDConfigured: true,
+		FileBrowser:         true,
+		Notes:               false,
+	}}
+	disabledServer := newServer(disabledCfg, staticDir, disabledCfg.Ingress.CanonicalHost)
+	disabledDoc := ergoRequest(t, disabledServer, http.MethodGet, "http://localhost/workspace", "", nil, nil)
+	if disabledDoc.Code != http.StatusOK || strings.Contains(disabledDoc.Body.String(), "persea-notes-root") {
+		t.Fatalf("expected persea-notes-root omitted when Notes disabled, got status=%d body=%s", disabledDoc.Code, disabledDoc.Body.String())
 	}
 }

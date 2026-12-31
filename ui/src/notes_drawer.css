@@ -45,6 +45,28 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes-drawer {
   font-family: var(--notes-font-prose);
 }
 
+.persea-notes-page {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 100dvh;
+  width: 100%;
+  background: var(--notes-bg);
+  color: var(--notes-text);
+  font-family: var(--notes-font-prose);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+}
+
+.persea-notes-page .persea-notes {
+  flex: 1 1 auto;
+}
+
+.persea-notes__dash-link {
+  text-decoration: none;
+}
+
 .persea-notes {
   display: flex;
   flex-direction: column;
@@ -194,6 +216,10 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes-drawer {
 .persea-notes__btn:hover:not(:disabled) {
   background: var(--notes-surface-hover);
   border-color: var(--notes-border-strong);
+}
+
+.persea-notes__btn[hidden] {
+  display: none;
 }
 
 .persea-notes__btn:disabled {
@@ -570,6 +596,35 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes-drawer {
   display: none;
 }
 
+.persea-notes__measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+  margin: 0;
+  padding: 12px 14px;
+  border: 0;
+  box-sizing: border-box;
+  width: var(--notes-measure-width, 100%);
+  font-family: var(--notes-font-mono);
+  font-size: var(--notes-editor-size, 14px);
+  line-height: 1.55;
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.persea-notes__measure[data-font="prose"] {
+  font-family: var(--notes-font-prose);
+}
+
+.persea-notes__measure[data-wrap="false"] {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
 .persea-notes__preview {
   --md-surface: var(--notes-surface);
   --md-code-bg: var(--notes-surface);
@@ -760,10 +815,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes__editor::placeholder {
   }
 
   .persea-notes__editor,
+  .persea-notes__measure,
   .persea-notes__rename-input,
   .persea-notes__search,
   .persea-notes__realm-select {
     font-size: max(16px, var(--notes-editor-size, 16px));
+  }
+
+  .persea-notes__editor,
+  .persea-notes__rename-input,
+  .persea-notes__search,
+  .persea-notes__realm-select {
     min-height: 40px;
   }
 

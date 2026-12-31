@@ -353,6 +353,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
   noteRealms?: readonly string[];
+  notesRoot?: string;
   paneRealm?: string;
   panePath?: string;
   panePathKnown?: boolean;
@@ -675,6 +676,7 @@ export class UnifiedPaneController {
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
       ...(options.noteRealms && options.noteRealms.length > 0 ? { noteRealms: options.noteRealms } : {}),
+      ...(options.notesRoot ? { notesRoot: options.notesRoot } : {}),
       ...(options.paneRealm ? { paneRealm: options.paneRealm } : {}),
       ...(this.identityVerified && options.panePath ? { panePath: options.panePath } : {}),
       ...(this.identityVerified && options.panePathKnown ? { panePathKnown: true } : {}),

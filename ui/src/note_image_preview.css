@@ -1,0 +1,324 @@
+/* Dedicated zoomable Note image preview (modal <dialog> and standalone /file page).
+ * Zero inline styles (strict CSP compliant). */
+
+.persea-note-image-dialog {
+  --note-img-bg: #11161f;
+  --note-img-surface: #161c27;
+  --note-img-surface-hover: #1e2736;
+  --note-img-border: rgba(148, 163, 184, 0.24);
+  --note-img-border-strong: rgba(148, 163, 184, 0.38);
+  --note-img-fg: #e2e8f0;
+  --note-img-muted: #94a3b8;
+  --note-img-accent: #60a5fa;
+  --note-img-accent-bg: rgba(96, 165, 250, 0.16);
+
+  padding: 0;
+  border: 1px solid var(--note-img-border-strong);
+  border-radius: 10px;
+  background: var(--note-img-bg);
+  color: var(--note-img-fg);
+  width: min(92vw, 1120px);
+  height: min(88dvh, 840px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  font: 400 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.persea-note-image-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.persea-note-image-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.persea-note-image-dialog::backdrop {
+  background: rgba(7, 10, 15, 0.72);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.persea-note-image-page {
+  --note-img-bg: #11161f;
+  --note-img-surface: #161c27;
+  --note-img-surface-hover: #1e2736;
+  --note-img-border: rgba(148, 163, 184, 0.24);
+  --note-img-border-strong: rgba(148, 163, 184, 0.38);
+  --note-img-fg: #e2e8f0;
+  --note-img-muted: #94a3b8;
+  --note-img-accent: #60a5fa;
+  --note-img-accent-bg: rgba(96, 165, 250, 0.16);
+
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 100dvh;
+  background: var(--note-img-bg);
+  color: var(--note-img-fg);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+  font: 400 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-note-image-dialog,
+body[data-persea-theme="rose-pine-dawn"] .persea-note-image-dialog,
+body[data-ws-theme="rose-pine-dawn"] .persea-note-image-page,
+body[data-persea-theme="rose-pine-dawn"] .persea-note-image-page {
+  --note-img-bg: #faf4ed;
+  --note-img-surface: #f2e9e1;
+  --note-img-surface-hover: #eae0d6;
+  --note-img-border: rgba(87, 82, 121, 0.2);
+  --note-img-border-strong: rgba(87, 82, 121, 0.36);
+  --note-img-fg: #575279;
+  --note-img-muted: #625e7c;
+  --note-img-accent: #286983;
+  --note-img-accent-bg: rgba(40, 105, 131, 0.14);
+}
+
+.persea-note-image__surface {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.persea-note-image__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 10px;
+  background: var(--note-img-surface);
+  border-bottom: 1px solid var(--note-img-border);
+  flex: 0 0 auto;
+}
+
+.persea-note-image__title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.persea-note-image__badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--note-img-border);
+  background: var(--note-img-accent-bg);
+  color: var(--note-img-fg);
+  font-size: 11px;
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.persea-note-image__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--note-img-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.persea-note-image__actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 560px) {
+  .persea-note-image__title-group {
+    flex: 1 0 100%;
+  }
+
+  .persea-note-image__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+@media (pointer: coarse), (max-width: 719px) {
+  .persea-note-image__btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+}
+
+.persea-note-image__btn {
+  appearance: none;
+  border: 1px solid var(--note-img-border);
+  background: transparent;
+  color: var(--note-img-fg);
+  border-radius: 6px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-family: inherit;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.persea-note-image__btn:hover {
+  background: var(--note-img-surface-hover);
+  border-color: var(--note-img-border-strong);
+}
+
+.persea-note-image__btn[aria-pressed="true"] {
+  background: var(--note-img-accent-bg);
+  border-color: var(--note-img-accent);
+}
+
+.persea-note-image__stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.persea-note-image__stage[data-zoom="full"] {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.persea-note-image__img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  cursor: zoom-in;
+}
+
+.persea-note-image__img[data-zoom="full"] {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.persea-note-image__img[hidden] {
+  display: none;
+}
+
+.persea-note-image__error {
+  margin: 0;
+  padding: 16px 20px;
+  border-radius: 8px;
+  border: 1px solid var(--note-img-border);
+  background: var(--note-img-surface);
+  color: var(--note-img-muted);
+  text-align: center;
+}
+
+.persea-note-image__error[hidden] {
+  display: none;
+}
+
+.persea-note-image__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--note-img-surface);
+  border-top: 1px solid var(--note-img-border);
+  font-size: 12px;
+  color: var(--note-img-muted);
+  flex: 0 0 auto;
+}
+
+.persea-note-image__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
+
+.persea-note-image__dims {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* Refusal card for restricted /file Notes URLs */
+.persea-notes-restricted-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 24px;
+  box-sizing: border-box;
+  background: #11161f;
+  color: #e2e8f0;
+  font: 400 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-notes-restricted-page,
+body[data-persea-theme="rose-pine-dawn"] .persea-notes-restricted-page {
+  background: #faf4ed;
+  color: #575279;
+}
+
+.persea-notes-restricted-card {
+  max-width: 460px;
+  padding: 20px 24px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(22, 28, 39, 0.92);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-notes-restricted-card,
+body[data-persea-theme="rose-pine-dawn"] .persea-notes-restricted-card {
+  background: #f2e9e1;
+  border-color: rgba(87, 82, 121, 0.24);
+}
+
+.persea-notes-restricted-card h1 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.persea-notes-restricted-card p {
+  margin: 0;
+  opacity: 0.86;
+}
+
+.persea-notes-restricted-card a {
+  align-self: flex-start;
+  color: #60a5fa;
+  text-decoration: none;
+}
+
+.persea-notes-restricted-card a:hover {
+  text-decoration: underline;
+}
