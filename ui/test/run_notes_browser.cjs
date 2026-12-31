@@ -1307,14 +1307,20 @@ async function verifyNativeNotesLinkRouting(browser, fixture, controlFixture, re
   await pane0.locator(".persea-unified-quick-actions").click();
   await pane0.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
   await pane0.locator(".persea-unified-reader").waitFor({ state: "visible" });
-  const readerPt = await page2.evaluate((target) => {
+  await pane0.locator(".persea-unified-sheet").waitFor({ state: "hidden" }).catch(() => {});
+  const measureReaderPt = () => page2.evaluate((target) => {
     const reader = document.querySelector(".persea-unified-reader");
     if (!reader) return null;
+    const scroller = reader.querySelector(".persea-unified-reader__scroller") || reader;
+    const scrollerRect = scroller.getBoundingClientRect();
+    if (scrollerRect.width <= 0 || scrollerRect.height <= 0) return null;
     const rows = Array.from(reader.querySelectorAll(".persea-unified-history__row"));
     const rowEl = rows.find((el) => (el.textContent || "").includes(target));
     if (!rowEl) return null;
     const text = rowEl.textContent || "";
     const idx = text.indexOf(target);
+    let x;
+    let y;
     const range = document.createRange();
     const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
     let offset = 0;
@@ -1325,14 +1331,41 @@ async function verifyNativeNotesLinkRouting(browser, fixture, controlFixture, re
         range.setStart(node, idx + 6 - offset);
         range.setEnd(node, Math.min(len, idx + 10 - offset));
         const rect = range.getBoundingClientRect();
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        if (rect.width > 0 && rect.height > 0) {
+          x = rect.left + rect.width / 2;
+          y = rect.top + rect.height / 2;
+          break;
+        }
       }
       offset += len;
     }
-    const r = rowEl.getBoundingClientRect();
-    return { x: r.left + 80, y: r.top + r.height / 2 };
+    if (x === undefined || y === undefined) {
+      const r = rowEl.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      x = r.left + 80;
+      y = r.top + r.height / 2;
+    }
+    if (x < scrollerRect.left || x >= scrollerRect.right || y < scrollerRect.top || y >= scrollerRect.bottom) {
+      return null;
+    }
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !reader.contains(hit)) return null;
+    return { x, y };
   }, notePath);
-  assert.ok(readerPt, "Expected note path inside Reader Split");
+  let readerPt = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const first = await measureReaderPt();
+    if (first) {
+      await page2.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const second = await measureReaderPt();
+      if (second && Math.hypot(second.x - first.x, second.y - first.y) < 0.5) {
+        readerPt = second;
+        break;
+      }
+    }
+    await page2.waitForTimeout(50);
+  }
+  assert.ok(readerPt, "Expected stable visible note path inside Reader Split");
   await ctrlClickPoint(page2, readerPt);
   await page2.waitForSelector('.persea-notes-drawer[data-open="true"]');
   await page2.waitForFunction(() => document.querySelector(".persea-notes__tab-label")?.textContent === "Agent Plan");
