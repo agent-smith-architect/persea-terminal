@@ -51,6 +51,7 @@ const shards = {
   ],
   "terminal:core:b": [
     run("terminal_touch"), ...both("terminal_position", "POSITION"), ...both("terminal_links", "LINKS"),
+    ...both("reconnect_veil", "VEIL"),
   ],
   "terminal:slow:chromium": [slowChromium, run("unified_recovery")],
   "terminal:slow:webkit": [slowWebKit, ...both("composer_durability")],

@@ -1794,7 +1794,7 @@ async function main() {
       await page.evaluate(() => {
         window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
       });
-      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .persea-unified-scroll .xterm-rows').length === 2);
       const afterBfcache = await snap();
       assert.equal(afterBfcache.counters.websockets, wsBeforeBfcache + 2,
         "persisted pagehide/pageshow must suspend and resume each promoted/sibling pane cleanly once");
@@ -2655,7 +2655,7 @@ async function main() {
         && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
       await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, null, { timeout: 10000 });
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .persea-unified-scroll .xterm-rows').length === 2, null, { timeout: 10000 });
       await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
 
       // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch via workspace

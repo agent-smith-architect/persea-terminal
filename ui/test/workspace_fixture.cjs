@@ -652,6 +652,16 @@ function startWorkspaceFixture(ui, options = {}) {
                 if (entry.session === session.name) state.offers.delete(h);
               }
             }
+            if (input.rotateStream) {
+              nextSessionSerial += 1;
+              const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+              const ch1 = alphabet[Math.floor(nextSessionSerial / 32) % 32];
+              const ch2 = alphabet[nextSessionSerial % 32];
+              session.stream = `ROTATEDSTREAMAAAAAAAAAAA${ch1}${ch2}`;
+              session.streamLog = [];
+              session.streamSeq = 0;
+              session.streamOffset = 0;
+            }
             if (typeof input.writeLive === "string") writeLive(session, input.writeLive);
             if (input.setMode === "CONTROL" || input.setMode === "OBSERVE") {
               for (const attachment of state.attachments) {
