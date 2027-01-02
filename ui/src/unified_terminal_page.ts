@@ -125,6 +125,8 @@ type InputSend = Readonly<{ result: PortSendResult; ordinal: number }>;
 // refused keystroke has to.
 const HISTORY_LOADING_NOTICE = "Loading history…";
 const HISTORY_LOADING_NOTICE_DELAY_MS = 1_000;
+const VEIL_HARD_CAP_MS = 2_500;
+const VEIL_QUIET_ROTATION_MS = 750;
 const TERMINAL_LONG_PRESS_MS = 500;
 const TERMINAL_LONG_PRESS_MOVE_PX = 12;
 
@@ -378,6 +380,7 @@ type XtermNormalBuffer = {
 // buffer, never a second parser or text model.
 export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly terminal: Terminal;
+  private readonly stage: HTMLDivElement;
   private readonly viewport: HTMLDivElement;
   private readonly scrollRange: HTMLDivElement;
   private readonly historyBackdrop: TerminalHistoryBackdrop;
@@ -626,6 +629,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // automated reply from leaping ahead of its own chunk's ACK on the wire.
   private readonly pendingProtocolReplies: Array<Readonly<{ generation: number; source: string; epoch: bigint; data: Uint8Array; isFocus: boolean }>> = [];
   private backlogScrollSyncDeferred = false;
+  // Freeze-frame DOM veil held across non-resumed same-session re-admissions
+  // (e.g. generation_rotated, broker restart) so terminal.reset() never flashes
+  // a blank screen. Engaged only after a completed MODE and released 2 frames
+  // after the replacement MODE drains queued writes (or via hard-cap/guards).
+  private veilEligible = false;
+  private veilEl?: HTMLDivElement;
+  private veilHardTimer?: number;
+  private veilReleaseFrame1?: number;
+  private veilReleaseFrame2?: number;
+  private veilAwaitingSyncOutput = false;
   // Set whenever xterm.js parses output while DEC mode 2026 (synchronized output)
   // is holding canvas/DOM rendering. Deferring backdrop & scroll-range sync until
   // mode 2026 exits (or xterm's 1 s safety flush fires onRender) prevents the
@@ -2120,6 +2133,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // the ResizeObserver watches and can never reach fitFont.
     const stage = document.createElement("div");
     stage.className = "persea-unified-stage";
+    this.stage = stage;
     const quick = this.buildQuickActions(quickActions);
     const readerSplit = new TerminalReaderSplit({
       stage,
@@ -2128,6 +2142,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       getSyncState: () => this.readerSplitSyncState(),
       getZoom: () => this.localZoomFactor(),
       onVisibilityChanged: (open, detail) => {
+        this.dropVeil();
         if (!open) this.clearLinkInteractions();
         this.sheetReaderSplitTile?.setAttribute("aria-pressed", String(open));
         if (this.sheetReaderSplitTile) {
@@ -2984,10 +2999,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.nativeInput === kind) this.nativeInput = undefined;
       }, holdMs);
     };
-    const onWheel = () => markNativeInput("wheel");
+    const onWheel = () => {
+      this.dropVeil();
+      markNativeInput("wheel");
+    };
     // A tap also starts and ends a touch, and does not scroll.
-    const onTouch = (event: TouchEvent) => markNativeInput("touch", 0, event.type === "touchmove");
+    const onTouch = (event: TouchEvent) => {
+      if (event.type === "touchstart") this.dropVeil();
+      markNativeInput("touch", 0, event.type === "touchmove");
+    };
     const onViewportPointerDown = () => {
+      this.dropVeil();
       this.viewportPointerDown = true;
       markNativeInput("pointer", 100, false);
     };
@@ -3282,6 +3304,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           }
           return;
         }
+        if (observedInline !== -1 || observedBlock !== -1) {
+          this.dropVeil();
+        }
         heightOnly = observedInline !== -1 && box.inlineSize === observedInline;
         internalHeightOnly = heightOnly
           && observedShellBlock > 0
@@ -3316,7 +3341,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // still announce themselves), visibility changes, and the pointer medium —
     // and re-derives the state from live readings each time, so no single
     // missed event can strand a pin.
-    const onKeyboardSignal = () => this.evaluateKeyboardState();
+    const onKeyboardSignal = () => {
+      if (document.visibilityState !== "visible") this.dropVeil();
+      this.evaluateKeyboardState();
+    };
     const onDocumentFocusSignal = () => {
       if (this.coarsePointerQuery?.matches === true) this.evaluateKeyboardState();
     };
@@ -5439,6 +5467,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private enterSelectMode(cell?: Readonly<{ row: number; column: number }>): void {
     if (this.closed || this.selectMode || !this.committed || this.replaying) return;
+    this.dropVeil();
     if (this.searchOpen) this.closeSearch(false);
     this.clearLinkInteractions();
     const active = document.activeElement instanceof HTMLElement && this.shell.contains(document.activeElement)
@@ -6355,6 +6384,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.historyNoticeTimer = undefined;
           if (this.connectionStatus.textContent === HISTORY_LOADING_NOTICE) this.connectionStatus.textContent = "";
           this.catchUpFailures = 0;
+          this.veilEligible = true;
           this.options.port.connectionCaughtUp?.(generation);
         }
         this.modeReceived = true;
@@ -6400,6 +6430,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             syncAfterBacklog();
           }
         }
+        if (firstMode && this.veilEl !== undefined) {
+          const readyToReleaseVeil = () => {
+            if (this.closed || generation !== this.generation || this.veilEl === undefined) return;
+            if (this.terminal.modes.synchronizedOutputMode) {
+              this.veilAwaitingSyncOutput = true;
+              return;
+            }
+            this.scheduleVeilReleaseFrames(generation);
+          };
+          if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
+            this.lastQueuedWrite.callbacks.push(readyToReleaseVeil);
+          } else {
+            readyToReleaseVeil();
+          }
+        }
         this.updateGeometryControl();
       };
       // Revoking control (OBSERVE) applies immediately so input seals without
@@ -6435,6 +6480,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.terminal.modes.synchronizedOutputMode) {
           this.syncOutputScrollDeferred = true;
           return;
+        }
+        if (this.veilAwaitingSyncOutput && this.veilEl !== undefined && generation === this.generation) {
+          this.veilAwaitingSyncOutput = false;
+          this.scheduleVeilReleaseFrames(generation);
         }
         const flushingSyncFrame = this.syncOutputScrollDeferred;
         this.syncOutputScrollDeferred = false;
@@ -6508,16 +6557,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
     this.settleVerticalFitSeal();
-	if (reason === "generation_refit") {
-	  const pending = this.pendingRefit;
-	  if (pending && pending.predecessorGeneration === generation && this.prepared?.source === pending.predecessorSource) {
-		pending.awaitingSuccessor = true;
-	  } else {
-		this.settlePendingRefit();
-	  }
-	} else {
-	  this.settlePendingRefit();
-	}
+    if (reason === "generation_refit") {
+      this.veilEligible = false;
+      this.dropVeil();
+      const pending = this.pendingRefit;
+      if (pending && pending.predecessorGeneration === generation && this.prepared?.source === pending.predecessorSource) {
+        pending.awaitingSuccessor = true;
+      } else {
+        this.settlePendingRefit();
+      }
+    } else {
+      this.settlePendingRefit();
+    }
     this.updateGeometryControl();
     switch (closeClass) {
       case "internal":
@@ -6553,6 +6604,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.setControlGranted(false);
           this.showFailureNotice(reason === "subscriber_lagged" ? reason : "reattach_paused");
           return;
+        }
+        if (reason === "generation_rotated" && this.modeReceived) {
+          this.beginQuietResume(VEIL_QUIET_ROTATION_MS);
         }
         this.setTransientConnectionStatus(this.reconnectingText());
         return;
@@ -6682,6 +6736,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.backlogScrollSyncDeferred = false;
         this.syncOutputScrollDeferred = true;
         return;
+      }
+      if (this.veilAwaitingSyncOutput && this.veilEl !== undefined && generation === this.generation) {
+        this.veilAwaitingSyncOutput = false;
+        this.scheduleVeilReleaseFrames(generation);
       }
       const flushingSyncFrame = this.syncOutputScrollDeferred;
       this.syncOutputScrollDeferred = false;
@@ -7204,6 +7262,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private showFailureNotice(reason: string): void {
+    this.dropVeil();
     const code = boundedUnifiedReason(reason);
     this.reconnectButton.hidden = this.options.port.attachAgain === undefined || !UNIFIED_RECONNECTABLE_NOTICES.has(code);
     this.reconnectButton.disabled = false;
@@ -7354,6 +7413,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // settle or inherit that operation's input-drop accounting.
 	this.settlePendingRefit();
     this.replaying = false;
+    this.veilEligible = false;
+    this.dropVeil();
     this.knownSource = undefined;
     this.resumePoint = undefined;
     this.pendingResumeStream = undefined;
@@ -7479,6 +7540,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // closed; disclosure cleanup must run before the page becomes unavailable.
     this.closePresentationOverlays();
     this.closed = true;
+    this.veilEligible = false;
+    this.dropVeil();
     this.hideRefusalNotice(true);
     this.discardBacklogCoalesce();
     window.clearTimeout(this.historyNoticeTimer);
@@ -7730,6 +7793,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // and only the byte decoder holds a cut character.
     this.inOrder(generation, "REPLAY_FAILED", CANCEL, () => {
       if (this.prepared !== frame || this.closed) return;
+      if (this.veilEl !== undefined) {
+        // Keep the original frozen screen and its original hard deadline if a
+        // second disconnect arrives before the previous veil released.
+        this.cancelVeilRelease();
+      } else if (
+        this.veilEligible
+        && this.presented
+        && document.visibilityState === "visible"
+        && !this.selectMode
+        && this.pendingRefit === undefined
+        && this.loadingPanel.hidden
+        && this.noticePanel.hidden
+      ) {
+        this.veilEligible = false;
+        this.engageVeil();
+      } else {
+        this.veilEligible = false;
+      }
       this.resetEvictionTracking();
       this.historyBackdrop.hide();
       this.readerSplit.reset();
@@ -7855,9 +7936,119 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   // A history reload asks for the whole stream again.
   forgetResumePoint(): void {
+    this.veilEligible = false;
+    this.dropVeil();
     this.resumePoint = undefined;
     this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
+  }
+
+  private engageVeil(): void {
+    if (
+      this.closed
+      || !this.presented
+      || document.visibilityState !== "visible"
+      || this.selectMode
+      || this.veilEl !== undefined
+    ) return;
+    try {
+      const vpWidth = this.viewport.clientWidth;
+      const vpHeight = this.viewport.clientHeight;
+      if (vpWidth <= 0 || vpHeight <= 0) return;
+      const liveRows = this.host.querySelector<HTMLElement>(".xterm-rows");
+      if (!liveRows || (liveRows.children.length === 0 && this.historyBackdrop.element.hidden)) return;
+      const zoom = this.localZoomFactor();
+      const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
+      const stageRect = this.stage.getBoundingClientRect();
+      const vpRect = this.viewport.getBoundingClientRect();
+      const vpLeft = (vpRect.left - stageRect.left) / z + this.viewport.clientLeft;
+      const vpTop = (vpRect.top - stageRect.top) / z + this.viewport.clientTop;
+      const scrollTop = this.viewport.scrollTop;
+      const scrollLeft = this.viewport.scrollLeft;
+      const rowsStyle = getComputedStyle(liveRows);
+      const gridWidthVar = getComputedStyle(this.viewport).getPropertyValue("--persea-unified-grid-width").trim();
+
+      const veil = this.viewport.cloneNode(true) as HTMLDivElement;
+      for (const node of Array.from(veil.querySelectorAll(
+        "style, textarea, .xterm-helpers, .xterm-accessibility, .xterm-char-measure-element, .persea-unified-growth-probe, .xterm-scrollable-element > .scrollbar",
+      ))) {
+        node.remove();
+      }
+      veil.removeAttribute("id");
+      veil.removeAttribute("tabindex");
+      for (const el of Array.from(veil.querySelectorAll("[id], [tabindex]"))) {
+        el.removeAttribute("id");
+        el.removeAttribute("tabindex");
+      }
+      veil.classList.remove("persea-unified-scroll");
+      veil.classList.add("persea-unified-veil");
+      for (const screen of Array.from(veil.querySelectorAll(".xterm-screen"))) {
+        screen.classList.remove("xterm-screen");
+        screen.classList.add("persea-unified-veil__screen");
+      }
+      for (const clonedRows of Array.from(veil.querySelectorAll<HTMLElement>(".xterm-rows"))) {
+        clonedRows.style.fontFamily = rowsStyle.fontFamily;
+        clonedRows.style.fontSize = rowsStyle.fontSize;
+        clonedRows.style.lineHeight = rowsStyle.lineHeight;
+        clonedRows.style.letterSpacing = rowsStyle.letterSpacing;
+        clonedRows.style.color = rowsStyle.color;
+      }
+      if (gridWidthVar) {
+        veil.style.setProperty("--persea-unified-grid-width", gridWidthVar);
+      }
+      veil.style.left = `${vpLeft}px`;
+      veil.style.top = `${vpTop}px`;
+      veil.style.width = `${vpWidth}px`;
+      veil.style.height = `${vpHeight}px`;
+      veil.setAttribute("aria-hidden", "true");
+      veil.inert = true;
+      veil.dataset.perseaVeil = "active";
+      this.veilEl = veil;
+      this.stage.append(veil);
+      veil.scrollTop = scrollTop;
+      veil.scrollLeft = scrollLeft;
+      this.veilHardTimer = window.setTimeout(() => this.dropVeil(), VEIL_HARD_CAP_MS);
+    } catch {
+      this.dropVeil();
+    }
+  }
+
+  private cancelVeilRelease(): void {
+    this.veilAwaitingSyncOutput = false;
+    if (this.veilReleaseFrame1 !== undefined) {
+      cancelAnimationFrame(this.veilReleaseFrame1);
+      this.veilReleaseFrame1 = undefined;
+    }
+    if (this.veilReleaseFrame2 !== undefined) {
+      cancelAnimationFrame(this.veilReleaseFrame2);
+      this.veilReleaseFrame2 = undefined;
+    }
+  }
+
+  private scheduleVeilReleaseFrames(generation: number): void {
+    this.cancelVeilRelease();
+    if (this.closed || this.veilEl === undefined || generation !== this.generation) return;
+    this.veilReleaseFrame1 = requestAnimationFrame(() => {
+      this.veilReleaseFrame1 = undefined;
+      if (this.closed || this.veilEl === undefined || generation !== this.generation) return;
+      this.veilReleaseFrame2 = requestAnimationFrame(() => {
+        this.veilReleaseFrame2 = undefined;
+        if (this.closed || this.veilEl === undefined || generation !== this.generation) return;
+        this.dropVeil();
+      });
+    });
+  }
+
+  private dropVeil(): void {
+    this.cancelVeilRelease();
+    if (this.veilHardTimer !== undefined) {
+      window.clearTimeout(this.veilHardTimer);
+      this.veilHardTimer = undefined;
+    }
+    if (this.veilEl !== undefined) {
+      this.veilEl.remove();
+      this.veilEl = undefined;
+    }
   }
 
   private applyTerminalGeometry(columns: number, rows: number): void {
@@ -10041,6 +10232,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.projectedBufferVersion = -1;
     this.projectedDevicePixelRatio = 0;
     if (!presented) {
+      this.dropVeil();
       this.formattedPreview?.close();
       this.saveScrollAnchor();
       this.presented = false;
@@ -10475,6 +10667,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private handleTerminalRender(): void {
     if (this.closed || !this.presented || this.replaying || this.fitting || this.applyingProjection) return;
     if (this.terminal.modes.synchronizedOutputMode) return;
+    if (this.veilAwaitingSyncOutput && this.veilEl !== undefined) {
+      this.veilAwaitingSyncOutput = false;
+      this.scheduleVeilReleaseFrames(this.generation);
+    }
     this.syncFormulaChip();
     if (this.searchOpen && this.searchInput.value.length > 0 && this.searchedBufferVersion !== this.terminalBufferVersion) {
       this.scheduleSearchRefresh();
@@ -10926,6 +11122,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // Local text fitting modes (Both / Width / Height): adjusts THIS pane's font
   // size only — never alters global defaults, sibling panes, or tmux geometry.
   private requestTextFit(fit: TerminalFontFit): void {
+    this.dropVeil();
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
@@ -10947,6 +11144,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // Zoom in / Zoom out: adjusts font size for THIS terminal on THIS device
   // only. Never mutates OperatorPreferencesService or sibling panes.
   private setFontSize(value: number): void {
+    this.dropVeil();
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
@@ -10961,6 +11159,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   // Clears this terminal's local zoom override so it follows the global default.
   private resetFontToDefault(): void {
+    this.dropVeil();
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;

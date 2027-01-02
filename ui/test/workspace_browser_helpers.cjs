@@ -59,7 +59,7 @@ async function openWorkspace(page, origin, panes = 2) {
   await page.goto(`${origin}/workspace?engine=unified-dev#name=Alpha`);
   await page.locator(".ws-landing__open, .ws-workspace-header").first().waitFor();
   if (await page.locator(".ws-landing__open").isVisible()) await page.locator(".ws-landing__open").click();
-  await page.waitForFunction((count) => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === count, panes);
+  await page.waitForFunction((count) => document.querySelectorAll('.ws-cell[data-ws-state="live"] .persea-unified-scroll .xterm-rows').length === count, panes);
   await page.locator("button.ws-workspace-agents").waitFor({ state: "visible" });
 }
 

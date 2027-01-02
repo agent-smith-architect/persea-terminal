@@ -365,6 +365,25 @@
 .persea-unified-loading__identity { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 0.82rem/1.3 ui-monospace, monospace; }
 .persea-unified-loading__detail { opacity: 0.72; font-size: 0.78rem; line-height: 1.3; }
 
+/* Freeze-frame DOM veil held over the terminal viewport across a non-resumed
+   same-session re-admission (e.g. journal generation rotation or broker
+   restart) so terminal.reset() + replay swaps cleanly without a blank flash. */
+.persea-unified-veil {
+  position: absolute;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  background: var(--persea-terminal-bg, #111318);
+  contain: layout style paint;
+}
+.persea-unified-veil__screen {
+  position: relative;
+}
+.persea-unified-scroll:has(~ .persea-unified-veil) :is(.persea-unified-live-search, .persea-unified-live-links) {
+  visibility: hidden;
+}
+
 /* Touch selection is a frozen, selectable sibling above xterm. It owns the
    only scroll surface while active; the live viewport stays the same size
    underneath and is inert/aria-hidden, so entering Select cannot resize or
